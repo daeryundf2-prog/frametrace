@@ -137,6 +137,20 @@ fn export_batch_proxy_is_reusable_by_record_id() {
         r#"{"items":[{"selector":"vid_000001","kind":"video","action":"proxy"}]}"#,
     )
     .unwrap();
+    // A failed first attempt must not leave an empty cache hit ahead of
+    // the retry. Isolate both the executable's tools folder and PATH.
+    let isolated_exe = case.join(exe.file_name().unwrap());
+    std::fs::copy(exe, &isolated_exe).unwrap();
+    let failed = Command::new(&isolated_exe)
+        .arg("export-batch")
+        .arg(&case)
+        .arg(&selection)
+        .isolated()
+        .env("PATH", &folder)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(frametrace::artifacts::find_existing_proxy(&case, "vid_000001").is_none());
     run_binary(
         exe,
         &["export-batch", &case_path, &selection.to_string_lossy()],
