@@ -102,8 +102,8 @@ fn read_file(path: &Path) -> String {
     String::from_utf8_lossy(&std::fs::read(path).expect("read file")).to_string()
 }
 
-fn export_case() -> (PathBuf, PathBuf) {
-    let case = unique_dir("ft_it_export");
+fn export_case(name: &str) -> (PathBuf, PathBuf) {
+    let case = unique_dir(name);
     run_binary(
         Path::new(env!("CARGO_BIN_EXE_frametrace")),
         &["init-case", &case.to_string_lossy()],
@@ -124,7 +124,7 @@ fn export_video_never_publishes_or_logs_a_header_only_clip() {
     if !integration_enabled() {
         return;
     }
-    let (case, source) = export_case();
+    let (case, source) = export_case("ft_it_empty_clip");
     let clips = case.join("artifacts/clips");
     let log = clips.join("export-log.jsonl");
     let export = |format: &str, range: [&str; 2]| {
@@ -176,7 +176,7 @@ fn export_video_preserves_an_existing_burn_in_label() {
     if !integration_enabled() {
         return;
     }
-    let (case, source) = export_case();
+    let (case, source) = export_case("ft_it_burn_in");
     let clips = case.join("artifacts/clips");
     // A previous clip.mp4 and a new clip.avi share the same sidecar name.
     // Stage the old label directly so the test also works without drawtext.
