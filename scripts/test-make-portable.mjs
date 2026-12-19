@@ -440,6 +440,23 @@ try {
     check(blocked.code !== 0 && /AllowUnconfirmedNotices/.test(blocked.out), 'a line-broken "Owner to / confirm" marker blocks the package', blocked.out);
     check(!existsSync(join(root, ZIP)), 'no zip for the line-broken marker');
   }
+  // The project no longer ships a LICENSE. Only a marked test package
+  // can omit it, even when the caller passes -AllowUnconfirmedNotices.
+  {
+    const root = newRepo();
+    unlinkSync(join(root, 'LICENSE'));
+    const extra = ['-AllowUnconfirmedNotices'];
+    const release = await runPortable(root, { extra });
+    check(release.code !== 0 && /LICENSE/.test(release.out) && !existsSync(join(root, ZIP)),
+      'release still requires LICENSE', release.out);
+    writeFileSync(join(root, 'THIRD_PARTY_NOTICES.md'), 'Owner to confirm\n');
+    const test = await runPortable(root, { extra });
+    const zip = join(root, UZIP);
+    const names = existsSync(zip) ? zipNames(readFileSync(zip)) : [];
+    check(test.code === 0 && names.includes(`${PREFIX}UNCONFIRMED.txt`)
+      && names.includes(`${PREFIX}THIRD_PARTY_NOTICES.md`) && !names.includes(`${PREFIX}LICENSE`),
+      'unconfirmed test package works without LICENSE and keeps its notices', test.out);
+  }
   // The real THIRD_PARTY_NOTICES.md: blocked while it carries the marker, and
   // its text (prose about FFmpeg) passes the signature scan as a test package.
   {
