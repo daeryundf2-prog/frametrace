@@ -112,19 +112,12 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
                             detail: format!("would generate proxy from {}", resolved.display()),
                         })
                     } else {
-                        let options = crate::artifacts::ProxyOptions {
-                            output_path: Some(batch_output_path(
-                                case_dir,
-                                "artifacts/proxies",
-                                &item.selector,
-                                "mp4",
-                            )?),
-                            ..crate::artifacts::ProxyOptions::default()
-                        };
+                        // The viewer and transcode queue look up the standard
+                        // proxy name by record id and source path hash.
                         let result = artifacts::generate_proxy(
                             case_dir,
                             &resolved.display().to_string(),
-                            &options,
+                            &artifacts::ProxyOptions::default(),
                         )?;
                         Ok(BatchOutcome {
                             selector: item.selector.clone(),
@@ -172,8 +165,12 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
                     action,
                     status: "skipped",
                     detail: format!(
-                        "action '{}' is not part of export-batch; use validate-batch",
-                        action
+                        "action '{action}' is not part of export-batch; use {}",
+                        if action == "validate" {
+                            "validate-batch"
+                        } else {
+                            "recover-batch"
+                        }
                     ),
                 }),
             }

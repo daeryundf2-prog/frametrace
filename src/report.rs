@@ -307,7 +307,7 @@ const usableLog = (name, rows) => (Array.isArray(rows) ? rows : []).filter(item 
 const exportsLog = usableLog("export", {export_lines});
 const proxyLog = usableLog("proxy", {proxy_lines});
 const thumbnailLog = usableLog("thumbnail", {thumbnail_lines});
-const carveLog = usableLog("carve", {carve_lines});
+const carveLog = usableLog("carve", {carve_lines}).filter(item => item?.event !== "carve-resume");
 const filesystemLog = usableLog("filesystem", {filesystem_lines});
 const validationAll = (rows => Array.isArray(rows) ? rows : [])({validation_lines});
 const validationLog = usableLog("validation", validationAll);
@@ -3377,6 +3377,22 @@ mod tests {
                 rows.contains("ffprobe-video-stream-confirmed"),
                 hash == serde_json::json!("a".repeat(64))
             );
+        }
+    }
+
+    #[test]
+    fn report_does_not_count_carve_resume_as_a_candidate() {
+        let log = [
+            r#"{"event":"carve-file","id":"carve_1","output_path":"artifacts/carved/one.mp4","trust":"sc"}"#,
+            r#"{"event":"carve-resume","run_id":"r1","resumed_artifacts":1,"resumed_scan_offset":4096,"trust":"sc"}"#,
+        ]
+        .join("\n");
+        let elements = rendered_elements(&[("carve", &log)]);
+        assert_eq!(elements["carved"]["textContent"], 1);
+        for section in ["carved-artifacts", "techniques"] {
+            let table = elements[section]["innerHTML"].as_str().unwrap();
+            assert!(table.contains("carve_1"), "{table}");
+            assert_eq!(table.matches("<tr>").count(), 2, "{table}");
         }
     }
 

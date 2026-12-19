@@ -649,7 +649,7 @@ fn creation_time_tags(row: &serde_json::Value) -> Vec<(String, String)> {
     out
 }
 
-/// Parses `YYYY-MM-DD[T ]HH:MM:SS[.frac][Z|±HH[:MM]]` into unix seconds.
+/// Parses `YYYY-MM-DD[T ]HH:MM:SS[.frac][Z|±HH|±HHMM|±HH:MM]` into unix seconds.
 /// Returns `None` for anything unparseable or before the epoch — missing or
 /// malformed timestamps are excluded from the stream, never zeroed.
 ///
@@ -706,22 +706,26 @@ pub fn parse_creation_time(text: &str) -> Option<(u64, bool)> {
     let mut tz_assumed = false;
     match bytes.get(index) {
         None => tz_assumed = true,
-        Some(b'Z') => {}
+        Some(b'Z') if index + 1 == bytes.len() => {}
         Some(sign @ (b'+' | b'-')) => {
-            let digits: String = text
-                .get(index + 1..)?
-                .chars()
-                .filter(|ch| ch.is_ascii_digit())
-                .collect();
-            if digits.len() < 2 {
+            let (hours, rest) = text.get(index + 1..)?.split_at_checked(2)?;
+            let minutes = match rest {
+                "" => "00",
+                _ => rest.strip_prefix(':').unwrap_or(rest),
+            };
+            if minutes.len() != 2
+                || !hours
+                    .bytes()
+                    .chain(minutes.bytes())
+                    .all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
-            let hours: i64 = digits.get(0..2)?.parse().ok()?;
-            let minutes: i64 = if digits.len() >= 4 {
-                digits.get(2..4)?.parse().ok()?
-            } else {
-                0
-            };
+            let hours: i64 = hours.parse().ok()?;
+            let minutes: i64 = minutes.parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
             offset_secs = (hours * 3600 + minutes * 60) * if *sign == b'-' { -1 } else { 1 };
         }
         Some(_) => return None,
@@ -1038,6 +1042,27 @@ mod tests {
             parse_creation_time("2021-01-01T09:00:00+09:00"),
             Some((1_609_459_200, false))
         );
+    }
+
+    #[test]
+    fn malformed_creation_time_zones_do_not_add_timeline_events() {
+        let case_dir = temp_case("bad-zones");
+        let rows = [
+            "+09:60", "-24:00", "+09:3", "+09:30Z", "Z+09:00", "+0930", "+09",
+        ]
+        .map(|zone| {
+            serde_json::json!({"ffprobe":{"format":{"tags":{
+                "creation_time": format!("2021-01-01T09:30:00{zone}")
+            }}}})
+            .to_string()
+        });
+        fs::write(case_dir.join("db/videos.jsonl"), rows.join("\n")).unwrap();
+        let mut events = Vec::new();
+        let skipped = index_events(&case_dir, &mut events).unwrap();
+        let _ = fs::remove_dir_all(&case_dir);
+        let stamps: Vec<_> = events.iter().map(|event| event.ts_unix).collect();
+        assert_eq!(stamps, [1_609_459_200, 1_609_461_000]);
+        assert_eq!(skipped, 5);
     }
 
     #[test]

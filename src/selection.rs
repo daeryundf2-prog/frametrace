@@ -576,7 +576,10 @@ pub fn effective_action(item: &SelectionItem) -> &'static str {
         Some("proxy") => "proxy",
         Some("thumbnail") => "thumbnail",
         Some("validate") => "validate",
+        Some("recover") => "recover",
+        Some("extract") => "extract",
         _ => match item.kind.as_deref() {
+            Some("candidate") => "recover",
             Some("carved") | Some("filesystem") => "validate",
             _ => "export",
         },

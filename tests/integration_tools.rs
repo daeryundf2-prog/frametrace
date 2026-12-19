@@ -120,6 +120,35 @@ fn export_case(name: &str) -> (PathBuf, PathBuf) {
 
 #[test]
 #[ignore = "requires FRAMETRACE_IT=1 and ffmpeg on PATH"]
+fn export_batch_proxy_is_reusable_by_record_id() {
+    if !integration_enabled() {
+        return;
+    }
+    let (case, source) = export_case("ft_it_batch_proxy");
+    let folder = case.join("input");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::rename(source, folder.join("clip.mp4")).unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let case_path = case.to_string_lossy();
+    run_binary(exe, &["scan-folder", &case_path, &folder.to_string_lossy()]);
+    let selection = case.join("selection.json");
+    std::fs::write(
+        &selection,
+        r#"{"items":[{"selector":"vid_000001","kind":"video","action":"proxy"}]}"#,
+    )
+    .unwrap();
+    run_binary(
+        exe,
+        &["export-batch", &case_path, &selection.to_string_lossy()],
+    );
+    let proxy = frametrace::artifacts::find_existing_proxy(&case, "vid_000001")
+        .expect("the proxy created by export-batch must be found without re-encoding");
+    assert!(proxy.metadata().unwrap().len() > 0);
+    std::fs::remove_dir_all(case).unwrap();
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg on PATH"]
 fn export_video_never_publishes_or_logs_a_header_only_clip() {
     if !integration_enabled() {
         return;
