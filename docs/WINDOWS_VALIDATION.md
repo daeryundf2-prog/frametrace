@@ -29,6 +29,15 @@ Then run a smoke case with a small sample video:
 
 ## CI
 
+Pull requests from branches in this repository run lint and tests automatically.
+The macOS job skips PRs limited to `docs/**` and root-level Markdown files.
+
+If `gh pr checks <number>` shows no checks, run
+`gh run list --event pull_request --commit <head-sha>` in the base repository.
+If a fork PR shows `action_required`, a maintainer with write access can
+[approve the workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks)
+after reviewing the changes.
+
 The repository includes `.github/workflows/windows-ci.yml`, which runs format, clippy, tests, and a release build on `windows-latest`.
 
 The current macOS validation can prove Rust behavior and command contracts, but the Windows MSVC release build is only fully closed when the workflow or a local Windows machine passes.
