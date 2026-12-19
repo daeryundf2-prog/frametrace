@@ -1,8 +1,7 @@
 use crate::audit;
 use crate::tool_policy::{command_version, require_case_output_path, resolve_tool_binary};
-use crate::util::{
-    canonicalize_display, json_escape, now_unix, read_to_string, unique_available_path,
-};
+use crate::util::{canonicalize_display, json_escape, now_unix, read_to_string};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -70,10 +69,8 @@ pub fn export_video(
     selector: &str,
     options: &ExportOptions,
 ) -> Result<ExportResult, String> {
-    // Time-range args must be sane BEFORE ffmpeg runs: a negative start
-    // silently exports the full video while the audit log records the
-    // bogus value, and a start past EOF produces a "successful" 0-frame
-    // clip. Reject both instead of handing over mislabeled deliverables.
+    // Reject invalid times before encoding. A start past the last frame
+    // is detected from ffmpeg's output below.
     for (label, value) in [
         ("start", options.start_seconds),
         ("duration", options.duration_seconds),
@@ -85,6 +82,9 @@ pub fn export_video(
                 "invalid {label} seconds {value}: must be a finite non-negative number"
             ));
         }
+    }
+    if options.duration_seconds == Some(0.0) {
+        return Err("duration must be greater than zero".to_string());
     }
     let source_path = resolve_video_source(case_dir, selector)?;
     let export_unix = now_unix()?;
@@ -100,12 +100,15 @@ pub fn export_video(
     } else {
         // Not reserved (no empty placeholder under the final name): the
         // clip is written to a `.part` and published without clobbering.
-        unique_available_path(&case_dir.join("artifacts/clips").join(format!(
-            "{}_{}.{}",
-            sanitize_filename(selector),
-            export_unix,
-            options.format.extension()
-        )))
+        available_clip_path(
+            &case_dir.join("artifacts/clips").join(format!(
+                "{}_{}.{}",
+                sanitize_filename(selector),
+                export_unix,
+                options.format.extension()
+            )),
+            options.burn_in.is_some(),
+        )
     };
 
     if let Some(parent) = output_path.parent() {
@@ -160,6 +163,29 @@ pub fn export_video(
     // version for a clip made with the old one.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let part = crate::join::pid_part_path(&output_path, std::process::id());
+    // clip.mp4 and clip.avi share clip.burn-in.txt. Claim it separately
+    // so a later export cannot change the label of an earlier exhibit.
+    let label = options
+        .burn_in
+        .as_ref()
+        .map(|spec| (burn_in_label_path(&output_path), spec));
+    if let Some((path, spec)) = &label {
+        let info = burn_in_info_text(case_dir, &source_path, spec, label_sha256);
+        let mut file = std::fs::File::create_new(path)
+            .map_err(|err| format!("failed to create burn-in label {}: {err}", path.display()))?;
+        // A UTF-8 BOM keeps every drawtext build on the UTF-8 path.
+        if let Err(err) = write!(file, "\u{feff}{info}") {
+            drop(file);
+            let _ = crate::join::remove_file_retry(path);
+            return Err(format!("failed to write burn-in label file: {err}"));
+        }
+    }
+    let cleanup = || {
+        let _ = crate::join::remove_file_retry(&part);
+        if let Some((path, _)) = &label {
+            let _ = crate::join::remove_file_retry(path);
+        }
+    };
     if let Err(err) = run_ffmpeg_export(
         &ffmpeg,
         case_dir,
@@ -170,20 +196,20 @@ pub fn export_video(
         label_sha256,
         &codecs,
     ) {
-        let _ = crate::join::remove_file_retry(&part);
+        cleanup();
         return Err(err);
     }
     match crate::join::publish_part_as(&part, &output_path) {
         Ok(true) => {}
         Ok(false) => {
-            let _ = crate::join::remove_file_retry(&part);
+            cleanup();
             return Err(format!(
                 "output already exists: {} (choose a new --output path)",
                 output_path.display()
             ));
         }
         Err(err) => {
-            let _ = crate::join::remove_file_retry(&part);
+            cleanup();
             return Err(err);
         }
     }
@@ -247,7 +273,6 @@ fn run_ffmpeg_export(
     if let Some(last) = args.last_mut() {
         *last = audit::path_string(write_path);
     }
-    let final_path = output_path;
     let output_path = write_path;
     // Windows ffmpeg builds neither accept non-ASCII argv text nor resolve
     // absolute font paths inside filter options (any scheme — C:/, /c/ —
@@ -255,29 +280,18 @@ fn run_ffmpeg_export(
     // is written to a UTF-8 sidecar and Malgun Gothic is copied beside the
     // clip; both are referenced by relative name with ffmpeg's cwd pinned
     // to the clips dir, so no path or label byte crosses argv at all.
-    let label_cwd = if let Some(spec) = &options.burn_in {
-        let info = burn_in_info_text(case_dir, source_path, spec, source_sha256);
-        let label_path = burn_in_label_path(final_path);
-        // A UTF-8 BOM keeps every drawtext build on the UTF-8 path.
-        std::fs::write(&label_path, format!("\u{feff}{info}"))
-            .map_err(|err| format!("failed to write burn-in label file: {err}"))?;
-        let clips_dir = label_path.parent().map(Path::to_path_buf);
-        if burn_in_font_available()
-            && let Some(dir) = &clips_dir
-        {
+    let mut command = Command::new(ffmpeg);
+    command.args(&args);
+    if options.burn_in.is_some()
+        && let Some(dir) = write_path.parent()
+    {
+        if burn_in_font_available() {
             let font_dest = dir.join(BURN_IN_FONT_NAME);
             if !font_dest.exists() {
                 std::fs::copy(BURN_IN_FONT_SOURCE, &font_dest)
                     .map_err(|err| format!("failed to stage burn-in font: {err}"))?;
             }
         }
-        clips_dir
-    } else {
-        None
-    };
-    let mut command = Command::new(ffmpeg);
-    command.args(&args);
-    if let Some(dir) = &label_cwd {
         command.current_dir(dir);
     }
     let output =
@@ -290,7 +304,6 @@ fn run_ffmpeg_export(
         })?;
 
     if !output.status.success() {
-        let _ = std::fs::remove_file(output_path);
         return Err(format!(
             "ffmpeg export failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
@@ -303,11 +316,20 @@ fn run_ffmpeg_export(
         .map(|meta| meta.len())
         .unwrap_or(0);
     if size == 0 {
-        let _ = std::fs::remove_file(output_path);
         return Err(format!(
             "ffmpeg reported success but wrote no output bytes: {}",
             output_path.display()
         ));
+    }
+    // A header or trailing audio can produce a nonempty file with no
+    // video. Check the mapped video frame count from ffmpeg's progress
+    // stream, allowing clips where the optional audio ends first.
+    let has_frames = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("frame="))
+        .any(|count| count.trim().parse::<u64>().is_ok_and(|n| n > 0));
+    if !has_frames {
+        return Err("ffmpeg reported no video frames for the requested range".to_string());
     }
     Ok(())
 }
@@ -327,6 +349,9 @@ fn ffmpeg_export_args(
         // exited 0, which produced 0-byte deliverables logged as success.)
         "-y".to_string(),
         "-hide_banner".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-nostats".to_string(),
         "-i".to_string(),
         audit::path_string(source_path),
     ];
@@ -391,6 +416,14 @@ fn ffmpeg_export_args(
     );
     args.push(audit::path_string(output_path));
     args
+}
+
+// A cancelled export can leave a label without a clip. Automatic names
+// skip that pair, while explicit outputs are still claimed exclusively.
+pub(crate) fn available_clip_path(path: &Path, burn_in: bool) -> PathBuf {
+    crate::util::unique_path_where(path, |candidate| {
+        !candidate.exists() && (!burn_in || !burn_in_label_path(candidate).exists())
+    })
 }
 
 /// The UTF-8 sidecar that carries the burn-in info line to drawtext's

@@ -421,7 +421,7 @@ pub fn write_text(path: &Path, text: &str) -> io::Result<()> {
 /// Callers overwrite the placeholder through their normal create/open,
 /// which is safe because only the reserving process can hold this name.
 pub fn unique_path(path: &Path) -> PathBuf {
-    unique_path_impl(path, true)
+    unique_path_where(path, reserve_file)
 }
 
 /// Same naming scheme without the placeholder reservation, for callers
@@ -431,17 +431,10 @@ pub fn unique_path(path: &Path) -> PathBuf {
 /// sites create the real artifact immediately after the check and accept
 /// the tiny check-to-create window instead.
 pub fn unique_available_path(path: &Path) -> PathBuf {
-    unique_path_impl(path, false)
+    unique_path_where(path, |candidate| !candidate.exists())
 }
 
-fn unique_path_impl(path: &Path, reserve: bool) -> PathBuf {
-    let claim = |candidate: &Path| -> bool {
-        if reserve {
-            reserve_file(candidate)
-        } else {
-            !candidate.exists()
-        }
-    };
+pub(crate) fn unique_path_where(path: &Path, claim: impl Fn(&Path) -> bool) -> PathBuf {
     if claim(path) {
         return path.to_path_buf();
     }
@@ -449,7 +442,7 @@ fn unique_path_impl(path: &Path, reserve: bool) -> PathBuf {
     let candidate = unique_path_suffixes(
         path,
         &mut (1..10_000).map(|index| format!("_{index:03}")),
-        claim,
+        &claim,
     );
     if let Some(candidate) = candidate {
         return candidate;

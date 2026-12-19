@@ -264,6 +264,50 @@ fn validate_batch_resume_reuses_pending_computed_results() {
     let _ = std::fs::remove_dir_all(case_dir.parent().unwrap());
 }
 
+#[test]
+fn validate_batch_rechecks_computed_content_with_unchanged_size_and_mtime() {
+    let (case_dir, selection, target, _) = validate_batch_fixture("changed-computed");
+    let result = crate::validation::compute_validation(
+        &case_dir,
+        &target.to_string_lossy(),
+        &ValidationOptions::default(),
+        &std::collections::HashMap::new(),
+    )
+    .unwrap();
+    let modified = fs::metadata(&target).unwrap().modified().unwrap();
+    {
+        let mut checkpoint = RunCheckpoint::begin(
+            &case_dir.join("db/validate-batch-progress.jsonl"),
+            "validate-batch",
+            &validate_batch_fingerprint(&selection),
+            ResumeMode::Auto,
+        )
+        .unwrap();
+        checkpoint
+            .append_line(&crate::validation::checkpoint_line(0, &result))
+            .unwrap();
+    }
+    // A replacement copy can preserve both byte length and timestamp.
+    let mut bytes = fs::read(&target).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&target, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let digest = audit::digest_file(&target).unwrap();
+    assert_ne!(result.target_sha256, digest);
+
+    // Synthetic bytes may fail probing. The log must describe the current file.
+    let _ = validate_batch(&case_dir, &selection, ResumeMode::Auto);
+    let log = fs::read_to_string(case_dir.join("evidence/logs/validation-log.jsonl")).unwrap();
+    let first: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(first["target_sha256"], digest);
+    fs::remove_dir_all(case_dir.parent().unwrap()).unwrap();
+}
+
 /// A checkpoint recorded against a different selection file must not
 /// skip anything: the fingerprint mismatch resets the run.
 #[test]

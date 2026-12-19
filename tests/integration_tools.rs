@@ -102,6 +102,109 @@ fn read_file(path: &Path) -> String {
     String::from_utf8_lossy(&std::fs::read(path).expect("read file")).to_string()
 }
 
+fn export_case() -> (PathBuf, PathBuf) {
+    let case = unique_dir("ft_it_export");
+    run_binary(
+        Path::new(env!("CARGO_BIN_EXE_frametrace")),
+        &["init-case", &case.to_string_lossy()],
+    );
+    let source = case.join("source.mp4");
+    make_video(
+        &ffmpeg_binary().expect("ffmpeg on PATH"),
+        &source,
+        "blue",
+        1,
+    );
+    (case, source)
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg on PATH"]
+fn export_video_never_publishes_or_logs_a_header_only_clip() {
+    if !integration_enabled() {
+        return;
+    }
+    let (case, source) = export_case();
+    let clips = case.join("artifacts/clips");
+    let log = clips.join("export-log.jsonl");
+    let export = |format: &str, range: [&str; 2]| {
+        Command::new(env!("CARGO_BIN_EXE_frametrace"))
+            .arg("export-video")
+            .arg(&case)
+            .arg(&source)
+            .args(["--format", format, "--output"])
+            .arg(clips.join(format!("clip.{format}")))
+            .args(range)
+            .isolated()
+            .output()
+            .unwrap()
+    };
+    for format in ["mp4", "avi"] {
+        for range in [["--start", "2"], ["--duration", "0"]] {
+            let result = export(format, range);
+            assert!(!result.status.success(), "accepted {format} {range:?}");
+            assert!(!clips.join(format!("clip.{format}")).exists());
+            assert!(!log.exists());
+        }
+    }
+    // A video-only tail must work, while an audio-only tail is not a clip.
+    for (video, audio) in [(1, 3), (3, 1)] {
+        let made = Command::new(ffmpeg_binary().unwrap())
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("color=c=blue:s=320x240:r=12:d={video}"))
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency=900:duration={audio}"))
+            .args(["-c:v", "libx264", "-c:a", "aac"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let result = export("mp4", ["--start", "2"]);
+        assert_eq!(result.status.success(), video > 2, "{result:?}");
+        assert_eq!(clips.join("clip.mp4").is_file(), video > 2);
+        assert_eq!(log.exists(), video > 2);
+    }
+    let result = export("avi", ["--duration", "0.5"]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(read_file(&log).lines().count(), 2);
+    let _ = std::fs::remove_dir_all(case);
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg on PATH"]
+fn export_video_preserves_an_existing_burn_in_label() {
+    if !integration_enabled() {
+        return;
+    }
+    let (case, source) = export_case();
+    let clips = case.join("artifacts/clips");
+    // A previous clip.mp4 and a new clip.avi share the same sidecar name.
+    // Stage the old label directly so the test also works without drawtext.
+    let label = clips.join("clip.burn-in.txt");
+    std::fs::write(&label, "First exhibit").unwrap();
+    let clip = clips.join("clip.avi");
+    let mut export = Command::new(env!("CARGO_BIN_EXE_frametrace"));
+    export
+        .arg("export-video")
+        .arg(&case)
+        .arg(&source)
+        .args(["--format", "avi", "--exhibit", "Second exhibit", "--output"])
+        .arg(&clip)
+        .isolated();
+    let result = export.output().unwrap();
+    assert_eq!(read_file(&label), "First exhibit");
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("clip.burn-in.txt"));
+    // A failed attempt must release its own label so a retry is possible.
+    std::fs::remove_file(&label).unwrap();
+    let failed = export.args(["--start", "2"]).output().unwrap();
+    assert!(!failed.status.success());
+    assert!(!label.exists());
+    assert!(!clip.exists());
+    assert!(!clips.join("export-log.jsonl").exists());
+    let _ = std::fs::remove_dir_all(case);
+}
+
 #[test]
 #[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
 fn full_lifecycle_with_real_ffmpeg() {

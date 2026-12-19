@@ -340,6 +340,17 @@ pub fn validate_batch(
             computed.insert(index, result);
         }
     }
+    // A pending result can outlive a replacement with the same size and
+    // mtime. Check only results that weren't superseded by a done line.
+    computed.retain(|&index, result| {
+        result.selector == selection.items[index].selector
+            && validation::checkpoint_target_is_current(
+                case_dir,
+                &result.selector,
+                &result.target_path,
+                &result.target_sha256,
+            )
+    });
     let replayed_done = done.len();
     let mut replayed_computed = 0usize;
 
@@ -632,7 +643,7 @@ pub fn export_marks(case_dir: &Path, output: Option<&Path>) -> Result<(), String
         .iter()
         .map(|mark| {
             format!(
-                "{{\"id\":\"{}\",\"status\":\"{}\",\"marked_unix\":{}{}{}}}",
+                "{{\"id\":\"{}\",\"status\":\"{}\",\"marked_unix\":{}{}{}{}}}",
                 crate::util::json_escape(&mark.record_id),
                 crate::util::json_escape(&mark.status),
                 mark.marked_unix,
@@ -643,6 +654,9 @@ pub fn export_marks(case_dir: &Path, output: Option<&Path>) -> Result<(), String
                 mark.note
                     .as_deref()
                     .map(|note| format!(",\"note\":\"{}\"", crate::util::json_escape(note)))
+                    .unwrap_or_default(),
+                mark.range
+                    .map(|range| format!(",\"range\":{}", serde_json::json!(range)))
                     .unwrap_or_default(),
             )
         })

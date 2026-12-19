@@ -189,6 +189,36 @@ fn review_annotations_roundtrip_and_explicit_removals_preserve_unrelated_rows() 
 }
 
 #[test]
+fn export_marks_restores_full_and_one_sided_ranges() {
+    let root = unique_temp_dir("marks-ranges");
+    let case_dir = root.join("case");
+    assert_success(&run(&["init-case", path(&case_dir)]));
+    let input = root.join("marks.json");
+    let seed = serde_json::json!({"schema_version":2,"marks":[
+        {"id":"a","status":"important","range":{"in":1.25,"out":3.5}},
+        {"id":"b","status":"noted","range":{"in":0.0,"out":null}},
+        {"id":"c","status":"noted","range":{"in":null,"out":2.75}}
+    ]});
+    fs::write(&input, seed.to_string()).unwrap();
+    assert_success(&run(&["import-marks", path(&case_dir), path(&input)]));
+    let original = frametrace::case_db::load_review_marks(&case_dir).unwrap();
+    assert_success(&run(&["export-marks", path(&case_dir)]));
+
+    // Re-importing over existing rows would mask an omitted range (keep old).
+    fs::write(
+        &input,
+        r#"{"schema_version":2,"protocol":"patch-v1","marks":[],"deleted_ids":["a","b","c"]}"#,
+    )
+    .unwrap();
+    assert_success(&run(&["import-marks", path(&case_dir), path(&input)]));
+    let exported = case_dir.join("db/review-marks.json");
+    assert_success(&run(&["import-marks", path(&case_dir), path(&exported)]));
+    let restored = frametrace::case_db::load_review_marks(&case_dir).unwrap();
+    assert_eq!(restored, original);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn anomaly_rehash_reports_coverage_in_log_and_stdout() {
     let root = unique_temp_dir("anomaly-coverage");
     let case_dir = root.join("case");
