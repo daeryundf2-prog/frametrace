@@ -189,6 +189,36 @@ fn review_annotations_roundtrip_and_explicit_removals_preserve_unrelated_rows() 
 }
 
 #[test]
+fn export_marks_restores_full_and_one_sided_ranges() {
+    let root = unique_temp_dir("marks-ranges");
+    let case_dir = root.join("case");
+    assert_success(&run(&["init-case", path(&case_dir)]));
+    let input = root.join("marks.json");
+    let seed = serde_json::json!({"schema_version":2,"marks":[
+        {"id":"a","status":"important","range":{"in":1.25,"out":3.5}},
+        {"id":"b","status":"noted","range":{"in":0.0,"out":null}},
+        {"id":"c","status":"noted","range":{"in":null,"out":2.75}}
+    ]});
+    fs::write(&input, seed.to_string()).unwrap();
+    assert_success(&run(&["import-marks", path(&case_dir), path(&input)]));
+    let original = frametrace::case_db::load_review_marks(&case_dir).unwrap();
+    assert_success(&run(&["export-marks", path(&case_dir)]));
+
+    // Re-importing over existing rows would mask an omitted range (keep old).
+    fs::write(
+        &input,
+        r#"{"schema_version":2,"protocol":"patch-v1","marks":[],"deleted_ids":["a","b","c"]}"#,
+    )
+    .unwrap();
+    assert_success(&run(&["import-marks", path(&case_dir), path(&input)]));
+    let exported = case_dir.join("db/review-marks.json");
+    assert_success(&run(&["import-marks", path(&case_dir), path(&exported)]));
+    let restored = frametrace::case_db::load_review_marks(&case_dir).unwrap();
+    assert_eq!(restored, original);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn anomaly_rehash_reports_coverage_in_log_and_stdout() {
     let root = unique_temp_dir("anomaly-coverage");
     let case_dir = root.join("case");
@@ -610,6 +640,32 @@ fn case_snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     let mut files = std::collections::BTreeMap::new();
     visit(dir, dir, &mut files);
     files
+}
+
+#[test]
+fn export_batch_skips_recovery_items_from_viewer_selections() {
+    let root = unique_temp_dir("export-recovery");
+    let case = root.join("case");
+    assert_success(&run(&["init-case", path(&case)]));
+    let selection = root.join("selection.json");
+    fs::write(
+        &selection,
+        r#"{"schema_version":1,"items":[
+            {"selector":"fls:42","kind":"candidate","action":"recover"},
+            {"selector":"fls:43","kind":"filesystem","action":"extract"},
+            {"selector":"fls:44","kind":"candidate"}
+        ]}"#,
+    )
+    .unwrap();
+    let result = run(&["export-batch", path(&case), path(&selection)]);
+    assert_success(&result);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(stdout.contains("failed: 0"), "{stdout}");
+    for item in ["fls:42 (recover)", "fls:43 (extract)", "fls:44 (recover)"] {
+        assert!(stdout.contains(&format!("[skipped] {item}")), "{stdout}");
+    }
+    assert!(stdout.contains("use recover-batch"), "{stdout}");
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

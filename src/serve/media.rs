@@ -262,14 +262,19 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
         }
         guard.clip_seq += 1;
         let job_id = format!("clip-{}", guard.clip_seq);
-        let mut output = crate::util::unique_available_path(&dir.join(format!("{base_name}.mp4")));
+        let mut output = crate::video_export::available_clip_path(
+            &dir.join(format!("{base_name}.mp4")),
+            burn_in,
+        );
         if guard
             .clip_jobs
             .iter()
             .any(|job| job.state == "running" && job.output == output)
         {
-            output =
-                crate::util::unique_available_path(&dir.join(format!("{base_name}__{job_id}.mp4")));
+            output = crate::video_export::available_clip_path(
+                &dir.join(format!("{base_name}__{job_id}.mp4")),
+                burn_in,
+            );
         }
         let rel_path = output
             .strip_prefix(&case_dir)

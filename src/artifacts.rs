@@ -64,6 +64,10 @@ pub fn generate_proxy(
         return Err("--max-width must be at least 160".to_string());
     }
     let source_path = resolve_video_source(case_dir, selector)?;
+    // Resolve before reserving a cache name. Otherwise a missing ffmpeg
+    // leaves a zero-byte proxy that wins the lookup even after a retry.
+    let ffmpeg = resolve_tool_binary("ffmpeg", &["ffmpeg"])
+        .map_err(|err| format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)"))?;
     let created_unix = now_unix()?;
     let output_path = if let Some(output_path) = &options.output_path {
         require_case_output_path(case_dir, output_path, "proxy")?;
@@ -87,8 +91,6 @@ pub fn generate_proxy(
     };
     ensure_parent(&output_path)?;
 
-    let ffmpeg = resolve_tool_binary("ffmpeg", &["ffmpeg"])
-        .map_err(|err| format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)"))?;
     // A build without libx264 (e.g. the BtbN build the installer fetches):
     // use the best H.264 encoder this build really has (recorded in the
     // proxy log).
@@ -118,6 +120,9 @@ pub fn generate_proxy(
         Some(options.timeout_secs.unwrap_or(TRANSCODE_HARD_TIMEOUT_SECS)),
     )
     .map_err(|err| {
+        if options.output_path.is_none() {
+            let _ = std::fs::remove_file(&output_path);
+        }
         if err.contains("os error 2") {
             format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)")
         } else {

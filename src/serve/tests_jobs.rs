@@ -919,6 +919,10 @@ fn double_export_returns_the_same_job_and_clip_sha256() {
 #[test]
 fn exhibit_label_travels_as_a_single_argv_token() {
     let case_dir = temp_case("clip-exhibit");
+    // A cancelled export may leave only its label. Retrying needs a free pair.
+    let clips = case_dir.join("artifacts/clips");
+    std::fs::create_dir_all(&clips).unwrap();
+    std::fs::write(clips.join("vid_000001__1s+4s.burn-in.txt"), "old").unwrap();
     let exe = fake_cli(&case_dir, FAKE_EXPORT, &fake_export_cmd());
     let state = bound_state(&case_dir, "review-ready");
     let req = request(
@@ -943,6 +947,7 @@ fn exhibit_label_travels_as_a_single_argv_token() {
         .map(|token| token.trim_matches('"'))
         .collect();
     assert!(lines.contains(&"--exhibit=--hash-source"), "{argv}");
+    assert!(clips.join("vid_000001__1s+4s_001.mp4").is_file(), "{argv}");
     assert!(!lines.contains(&"--hash-source"), "{argv}");
     assert!(!lines.contains(&"--exhibit"), "{argv}");
     assert_eq!(exhibit_arg("-x"), "--exhibit=-x");
