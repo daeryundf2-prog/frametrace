@@ -656,8 +656,12 @@ impl Drop for TrackedChild {
     fn drop(&mut self) {
         // The owner panicked before the child ended: nobody would wait for,
         // cancel or shut down that process tree any more.
-        if self.listed && std::thread::panicking() {
-            kill_keys(&[self.key]);
+        if std::thread::panicking() {
+            if self.listed {
+                kill_keys(&[self.key]);
+            } else if self.key == 0 {
+                let _ = self.child.kill(); // untracked: at least the child itself
+            }
         }
         self.unlist();
         if self.key != 0 {

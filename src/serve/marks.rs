@@ -939,6 +939,22 @@ fn retire_queue_file(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Markers whose body is gone (the removal was cut short) do nothing.
+fn remove_orphan_markers(case_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(case_dir.join(PENDING_MARKS_DIR)) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path
+            .extension()
+            .is_some_and(|ext| ext == APPLIED_MARKER_EXTENSION)
+            && !path.with_extension("json").exists()
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn applied_marker(path: &Path) -> PathBuf {
     path.with_extension(APPLIED_MARKER_EXTENSION)
 }
@@ -966,6 +982,7 @@ fn remove_queue_file(path: &Path) -> std::io::Result<()> {
 pub(crate) fn drain_pending_marks(state: &SharedState, case_dir: &Path) -> Result<usize, String> {
     let mut applied = 0;
     let mut conflicts = 0usize;
+    remove_orphan_markers(case_dir);
     for path in queued_files(case_dir)? {
         if applied_marker(&path).exists() {
             let _ = retire_queue_file(&path);
