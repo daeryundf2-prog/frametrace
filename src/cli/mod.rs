@@ -312,8 +312,19 @@ pub enum Commands {
         source_file: PathBuf,
         #[arg(long)]
         max_bytes: Option<u64>,
+        /// Video candidates the scan collects before it stops (default
+        /// 50000)
         #[arg(long)]
         max_candidates: Option<usize>,
+        /// JPEG stills the scan collects; they never count against
+        /// --max-candidates (default 5000)
+        #[arg(long)]
+        max_image_candidates: Option<usize>,
+        /// Bytes the run may write in total; reaching it stops carving
+        /// and is reported with the number of candidates left (default
+        /// 1 TiB)
+        #[arg(long)]
+        max_total_bytes: Option<u64>,
         /// Resume from an interrupted run's checkpoint (default: auto when
         /// the checkpoint's source/options fingerprint still matches)
         #[arg(long, overrides_with = "no_resume")]
@@ -983,6 +994,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             source_file,
             max_bytes,
             max_candidates,
+            max_image_candidates,
+            max_total_bytes,
             resume,
             no_resume,
             reassemble,
@@ -995,6 +1008,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             }
             if let Some(mc) = max_candidates {
                 options.max_candidates = mc;
+            }
+            if let Some(mi) = max_image_candidates {
+                options.max_image_candidates = mi;
+            }
+            if let Some(mt) = max_total_bytes {
+                options.max_total_bytes = mt;
             }
             options.reassemble = reassemble;
             options.scan_offset = scan_offset;

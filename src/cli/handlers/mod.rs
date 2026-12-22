@@ -56,9 +56,11 @@ fn e01_options_json(options: &E01Options) -> String {
 
 fn carve_options_json(options: &CarveOptions) -> String {
     format!(
-        "{{\"max_bytes\":{},\"max_candidates\":{},\"reassemble\":{},\"scan_offset\":{},\"scan_length\":{}}}",
+        "{{\"max_bytes\":{},\"max_candidates\":{},\"max_image_candidates\":{},\"max_total_bytes\":{},\"reassemble\":{},\"scan_offset\":{},\"scan_length\":{}}}",
         options.max_bytes,
         options.max_candidates,
+        options.max_image_candidates,
+        options.max_total_bytes,
         options.reassemble,
         options
             .scan_offset
