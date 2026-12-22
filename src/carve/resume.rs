@@ -62,6 +62,10 @@ pub(super) struct CarveCheckpointState {
     /// Image-budget state at the checkpoint.
     pub(super) image_hits: usize,
     pub(super) image_limit_reached: bool,
+    /// MP4 box-chain state at the checkpoint.
+    pub(super) mp4_expect: u64,
+    pub(super) mp4_seen_until: u64,
+    pub(super) mp4_seen: u8,
 }
 
 /// Decodes a prior run's carve checkpoint lines into `CarveCheckpointState`.
@@ -106,6 +110,9 @@ pub(super) fn load_carve_checkpoint(
             state.ps_seen_until = field("ps_seen_until");
             state.segment_start = field("segment_start");
             state.image_hits = field("image_hits") as usize;
+            state.mp4_expect = field("mp4_expect");
+            state.mp4_seen_until = field("mp4_seen_until");
+            state.mp4_seen = field("mp4_seen") as u8;
             state.image_limit_reached = scan
                 .get("image_limit_reached")
                 .and_then(serde_json::Value::as_bool)
