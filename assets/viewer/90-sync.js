@@ -1274,7 +1274,8 @@ function pendingAnnotation(q, server) {
   return out;
 }
 async function loadServerQueue(st, get = fetchJsonOrNull) {
-  const pending = Number(st && st.pending_marks) || 0;
+  // null: the server could not list its queue, so something may wait there.
+  const pending = st && st.pending_marks === null ? 1 : Number(st && st.pending_marks) || 0;
   if (!(pending > 0)) return 0;
   queuedOnServer = Math.max(queuedOnServer, pending);
   watchServerQueue();

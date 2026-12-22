@@ -264,7 +264,7 @@ async function gatherFinalizeChecks() {
     drafts = stored && typeof stored === "object" ? Object.keys(stored).length : 0;
   }
   unsavedMarksChecks({
-    pendingMarks: st ? Number(st.pending_marks) || 0 : null,
+    pendingMarks: st && st.pending_marks !== null ? Number(st.pending_marks) || 0 : null,
     saveState: viewerSaveState(),
     drafts,
   }).forEach(c => checks.push(c));
