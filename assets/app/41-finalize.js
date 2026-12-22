@@ -88,12 +88,13 @@ function finViewerSummary() {
 //   lockCause      R9 U2: why a "readonly" viewer is locked — "case"
 //                  (case.json was not read) or "annotations" (the case's
 //                  marks were not read); the text names that cause.
-function unsavedMarksChecks({ pendingMarks, saveState, drafts, markConflicts = 0, lockCause = "" }) {
+function unsavedMarksChecks({ pendingMarks, saveState, drafts, markConflicts = 0, conflictsError = "", lockCause = "" }) {
   const out = [];
   const add = (level, text, sub, retry) => out.push({ level, text, sub: sub || "", retry: !!retry });
   if (pendingMarks === null) add("block", "서버의 마크 저장 대기열을 확인할 수 없습니다", "연결이 복구된 뒤 '다시 확인'을 누르십시오.");
   else if (pendingMarks > 0) add("block", `케이스 DB에 아직 반영되지 않은 저장 대기 마크 ${pendingMarks}건`,
     "진행 중인 작업이 끝나면 자동 반영됩니다. 작업이 없는데도 남아 있으면 프로젝트를 다시 여십시오.");
+  if (conflictsError) add("block", "저장 충돌이 있는지 확인할 수 없습니다", conflictsError);
   if (Number(markConflicts) > 0) add("block", `해결하지 않은 저장 충돌 ${Number(markConflicts)}건`,
     "뷰어 위쪽 충돌 배너의 '충돌 목록'에서 건별로 서버 값 또는 내 값을 고르십시오.");
   if (saveState === "failed") add("block", "뷰어의 마크·메모 저장이 실패했습니다",
@@ -516,6 +517,7 @@ async function gatherFinalizeChecks() {
     saveState: finViewerSaveState(),
     drafts,
     markConflicts: st && st.mark_conflicts ? Number(st.mark_conflicts.count) || 0 : 0,
+    conflictsError: st && st.mark_conflicts && st.mark_conflicts.error ? String(st.mark_conflicts.error) : "",
     lockCause: finLockCause(summary, meta),
   }).forEach(c => checks.push(c));
 

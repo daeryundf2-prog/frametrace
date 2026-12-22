@@ -217,8 +217,7 @@ const hViewer = {
     const v = hViewerApi();
     if (!v || !FTStore.state.viewer.mounted) return false;
     // Mounted but hidden behind the start or wait screen: nobody would see it.
-    const mode = document.documentElement.dataset.mode;
-    if (mode && mode !== "project") return false;
+    if (hMode() !== "project") return false;
     try { v.toast(msg, kind === "err" ? "error" : kind || "info"); return true; } catch (e) { return false; }
   },
 };

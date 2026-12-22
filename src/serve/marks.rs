@@ -94,6 +94,12 @@ pub(crate) fn pending_marks_count(case_dir: &Path) -> usize {
     pending_marks_files(case_dir).map_or(0, |files| files.len())
 }
 
+/// Nothing is queued — known, not assumed: false when the folder cannot be
+/// listed.
+fn queue_is_empty(case_dir: &Path) -> bool {
+    pending_marks_files(case_dir).is_ok_and(|files| files.is_empty())
+}
+
 /// Append-only journal of ids a queued (deferred) import could not apply
 /// because the case had moved on (save protocol v2). Each conflict line
 /// keeps the client's original entry, the server value and the time, so
@@ -923,8 +929,11 @@ fn remove_queue_file(path: &Path) -> std::io::Result<()> {
     }
     crate::package::retry_within(
         QUEUE_REMOVAL_BUDGET,
-        &mut || std::fs::remove_file(path),
-        &|err| err.kind() == std::io::ErrorKind::NotFound,
+        &mut || match std::fs::remove_file(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        },
+        &|_| false,
     )
 }
 
@@ -938,6 +947,7 @@ fn remove_queue_file(path: &Path) -> std::io::Result<()> {
 pub(crate) fn drain_pending_marks(state: &SharedState, case_dir: &Path) -> Result<usize, String> {
     let mut applied = 0;
     let mut conflicts = 0usize;
+    let mut stuck = None;
     for path in pending_marks_files(case_dir)? {
         let outcome = crate::cli::handlers::import_marks_quiet(case_dir, &path)
             .map_err(|err| format!("대기 중이던 마크 반영 실패 ({}): {err}", path.display()))?;
@@ -959,12 +969,13 @@ pub(crate) fn drain_pending_marks(state: &SharedState, case_dir: &Path) -> Resul
         // Left behind, this body would be applied again over a newer save
         // of the same window. Failing here keeps new saves out (the viewer
         // holds and retries them) until the file is gone.
-        remove_queue_file(&path).map_err(|err| {
-            format!(
+        if let Err(err) = remove_queue_file(&path) {
+            stuck = Some(format!(
                 "반영을 마친 저장 대기 파일을 지우지 못했습니다 ({}): {err} — 백신 등 다른 프로그램이 파일을 놓으면 자동으로 다시 저장됩니다.",
                 path.display()
-            )
-        })?;
+            ));
+            break;
+        }
     }
     if applied > 0 {
         state_lock(state).logs.push(format!(
@@ -976,7 +987,7 @@ pub(crate) fn drain_pending_marks(state: &SharedState, case_dir: &Path) -> Resul
             "대기열 반영 중 충돌 {conflicts}건 — 뷰어에서 확인하십시오 (marks-pending/conflicts.jsonl)."
         ));
     }
-    Ok(applied)
+    stuck.map_or(Ok(applied), Err)
 }
 
 /// The `/api/import-marks` success body (save protocol v2 contract, also
@@ -1093,7 +1104,7 @@ pub(crate) fn drain_after_busy_release(state: &SharedState) {
     let Some(case_dir) = case_dir else {
         return;
     };
-    if pending_marks_count(&case_dir) == 0 {
+    if queue_is_empty(&case_dir) {
         return;
     }
     let _gate = match MARKS_GATE.try_lock() {
@@ -1111,7 +1122,7 @@ pub(crate) fn drain_leftover_queue(state: &SharedState) {
     let Some(case_dir) = state_lock(state).case_dir.clone() else {
         return;
     };
-    if pending_marks_count(&case_dir) == 0 {
+    if queue_is_empty(&case_dir) {
         return;
     }
     let _gate = marks_gate();
@@ -1176,7 +1187,7 @@ fn import_marks_during_enrichment(
         return api_err("진행 중이던 작업이 방금 끝났습니다 — 잠시 후 다시 저장하십시오.");
     }
     let direct = matches!(step, Some("validate") | Some("audio") | Some("anomalies"))
-        && pending_marks_count(case_dir) == 0;
+        && queue_is_empty(case_dir);
     if !direct {
         let dir = case_dir.join(PENDING_MARKS_DIR);
         // R4-B10: a monotonic, create_new-claimed name instead of the wall

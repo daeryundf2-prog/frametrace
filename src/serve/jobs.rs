@@ -1036,7 +1036,10 @@ pub(crate) fn stop_enrichment(state: &SharedState, step: usize, failure: Option<
     let case_dir = state_lock(state).case_dir.clone();
     let drain_failure = case_dir.and_then(|dir| drain_pending_marks(state, &dir).err());
     let mut guard = state_lock(state);
-    if let Some(err) = drain_failure {
+    // Reported once when it is also what stopped the enrichment.
+    if let Some(err) = drain_failure
+        && failure != Some(err.as_str())
+    {
         guard.logs.push(format!("오류: {err}"));
         guard.warnings.push((step, err));
     }
