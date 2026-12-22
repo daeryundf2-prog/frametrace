@@ -201,7 +201,9 @@ fn phase_hint_and_counts_come_from_cheap_case_reads() {
     assert_eq!(hint(true)["phase_hint"], "review");
     std::fs::create_dir_all(case.join("reports/package_1_INCOMPLETE")).unwrap();
     assert_eq!(hint(true)["phase_hint"], "review");
+    // The name reserved by a finalize that died before it had a package.
     std::fs::create_dir_all(case.join("reports/package_2")).unwrap();
+    assert_eq!(hint(true)["phase_hint"], "review");
     std::fs::write(case.join("reports/package_2/manifest.sha256"), "x").unwrap();
     assert_eq!(hint(true)["phase_hint"], "finalized");
 
