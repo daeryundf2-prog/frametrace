@@ -4,7 +4,7 @@ use crate::util::{json_escape, now_unix, unique_path, write_text_atomic};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 mod extent;
@@ -13,6 +13,8 @@ mod output;
 mod reassemble;
 mod resume;
 mod signatures;
+#[cfg(test)]
+mod test_fixtures;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +38,10 @@ const DEFAULT_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_MAX_CANDIDATES: usize = 64;
 
 const MIN_CARVE_BYTES: u64 = 16;
+
+/// Longest DHAV frame accepted when following a chain (a 4K key frame
+/// stays far below; a corrupt length field must not claim gigabytes).
+const MAX_DHAV_FRAME: u64 = 16 * 1024 * 1024;
 
 /// Signature-scan progress is checkpointed every this many 1 MiB chunks,
 /// so a resume repeats at most ~64 MiB of scanning on huge images.
@@ -72,6 +78,47 @@ struct ScanSuppress {
     /// Every RIFF-declared span `[riff_offset, end)` inside which
     /// fragment-prone signatures were not emitted (E3), in offset order.
     spans: Vec<(u64, u64)>,
+    /// End of the structure the latest frame/pack chain unit claimed
+    /// (DHAV frame, PS pack or PES packet, TS packet run): fragment
+    /// signatures below it are that stream's payload.
+    chain_until: u64,
+    /// Absolute offset where the MPEG-PS chain expects its next start
+    /// code (0: no chain being followed).
+    ps_expect: u64,
+    /// Start-code positions below this were already judged by the PS
+    /// state machine (the chunk overlap re-scans them).
+    ps_seen_until: u64,
+    /// Offset of the latest chain hit: a chain running `segment_bytes`
+    /// past it gets another hit so long recordings are carved in
+    /// consecutive --max-bytes pieces.
+    segment_start: u64,
+}
+
+/// Scan-time limits derived from the options.
+pub(super) struct ScanRules {
+    /// Length after which a frame/pack chain is split into another
+    /// candidate (= `max_bytes`, so each piece is carved whole).
+    segment_bytes: u64,
+    /// Hits at which the scan stops.
+    max_candidates: usize,
+}
+
+impl Default for ScanRules {
+    fn default() -> Self {
+        Self {
+            segment_bytes: DEFAULT_MAX_BYTES,
+            max_candidates: DEFAULT_MAX_CANDIDATES,
+        }
+    }
+}
+
+impl ScanRules {
+    fn from_options(options: &CarveOptions) -> Self {
+        Self {
+            segment_bytes: options.max_bytes,
+            max_candidates: options.max_candidates,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -382,8 +429,12 @@ pub fn carve_file(
             embedded_until: prior.embedded_until,
             annexb_next_emit: prior.annexb_next_emit,
             spans: prior.suppressed_spans,
+            chain_until: prior.chain_until,
+            ps_expect: prior.ps_expect,
+            ps_seen_until: prior.ps_seen_until,
+            segment_start: prior.segment_start,
         },
-        options.max_candidates,
+        &ScanRules::from_options(options),
         &mut checkpoint,
         progress,
     )?;

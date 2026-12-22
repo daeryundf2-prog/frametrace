@@ -51,6 +51,11 @@ pub(super) struct CarveCheckpointState {
     pub(super) annexb_next_emit: u64,
     /// RIFF-declared suppression spans recorded so far (E3).
     pub(super) suppressed_spans: Vec<(u64, u64)>,
+    /// Frame/pack chain state at the checkpoint (see `ScanSuppress`).
+    pub(super) chain_until: u64,
+    pub(super) ps_expect: u64,
+    pub(super) ps_seen_until: u64,
+    pub(super) segment_start: u64,
 }
 
 /// Decodes a prior run's carve checkpoint lines into `CarveCheckpointState`.
@@ -82,6 +87,18 @@ pub(super) fn load_carve_checkpoint(
                 .get("annexb_next_emit")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
+            // Absent before chain following: a resume inside a DHAV/PS/TS
+            // stream then emits one extra chain-start hit at the boundary,
+            // which only splits that candidate in two.
+            let field = |key: &str| {
+                scan.get(key)
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            };
+            state.chain_until = field("chain_until");
+            state.ps_expect = field("ps_expect");
+            state.ps_seen_until = field("ps_seen_until");
+            state.segment_start = field("segment_start");
             // Absent before E3: an older checkpoint resumes with no
             // recorded spans (its suppressed bytes go unreported, as they
             // did when that checkpoint was written).
