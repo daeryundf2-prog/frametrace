@@ -1,0 +1,425 @@
+//! Read-only access to a mounted volume (`E:`) below its file system, for
+//! what a directory listing cannot show: deleted files.
+//!
+//! The volume is opened for reading only, never locked, dismounted or
+//! written. A worn card with unreadable spots is read around them: such a
+//! spot reads as zeros and is counted, so a caller can say so.
+
+use std::io::{self, Read, Seek, SeekFrom};
+
+/// Device reads are whole blocks at block offsets (a volume handle accepts
+/// only whole sectors).
+const BLOCK: u64 = 1024 * 1024;
+/// After a failed block, the piece one unreadable spot costs.
+const PIECE: usize = 4096;
+
+/// `Read + Seek` at any offset over a device that reads whole sectors.
+pub struct BlockReader<R> {
+    device: R,
+    len: u64,
+    pos: u64,
+    block: Vec<u8>,
+    block_start: Option<u64>,
+    unreadable: u64,
+}
+
+impl<R: Read + Seek> BlockReader<R> {
+    /// `len` is the size of the device, a multiple of its sector size.
+    pub fn new(device: R, len: u64) -> Self {
+        Self {
+            device,
+            len,
+            pos: 0,
+            block: Vec::new(),
+            block_start: None,
+            unreadable: 0,
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Bytes that could not be read and were returned as zeros. A spot read
+    /// twice counts twice.
+    pub fn unreadable_bytes(&self) -> u64 {
+        self.unreadable
+    }
+
+    fn load(&mut self, start: u64) -> io::Result<()> {
+        self.block_start = None;
+        let size = BLOCK.min(self.len - start) as usize;
+        self.block.resize(size, 0);
+        if read_at(&mut self.device, start, &mut self.block).is_err() {
+            let mut failed = 0;
+            for (i, piece) in self.block.chunks_mut(PIECE).enumerate() {
+                if read_at(&mut self.device, start + (i * PIECE) as u64, piece).is_err() {
+                    piece.fill(0);
+                    failed += piece.len();
+                }
+            }
+            // Nothing at all: the card is gone, not worn.
+            if failed == size {
+                return Err(io::Error::other(format!(
+                    "{start} 위치부터 {size}바이트를 전혀 읽지 못했습니다 — 매체가 빠졌거나 고장입니다"
+                )));
+            }
+            self.unreadable += failed as u64;
+        }
+        self.block_start = Some(start);
+        Ok(())
+    }
+}
+
+fn read_at(device: &mut (impl Read + Seek), start: u64, buf: &mut [u8]) -> io::Result<()> {
+    device.seek(SeekFrom::Start(start))?;
+    device.read_exact(buf)
+}
+
+impl<R: Read + Seek> Read for BlockReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let start = self.pos / BLOCK * BLOCK;
+        if self.block_start != Some(start) {
+            self.load(start)?;
+        }
+        let from = (self.pos - start) as usize;
+        let n = buf.len().min(self.block.len() - from);
+        buf[..n].copy_from_slice(&self.block[from..from + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for BlockReader<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let target = match to {
+            SeekFrom::Start(pos) => Some(pos),
+            SeekFrom::End(by) => self.len.checked_add_signed(by),
+            SeekFrom::Current(by) => self.pos.checked_add_signed(by),
+        };
+        self.pos = target.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.pos)
+    }
+}
+
+/// Whether `letter` is a removable drive (a memory card, a USB stick).
+#[cfg(windows)]
+pub fn is_removable(letter: char) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    /// `DRIVE_REMOVABLE`.
+    const REMOVABLE: u32 = 2;
+    if !letter.is_ascii_alphabetic() {
+        return false;
+    }
+    let root = wide(&format!("{letter}:\\"));
+    (unsafe { GetDriveTypeW(windows::core::PCWSTR(root.as_ptr())) }) == REMOVABLE
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Opens the volume with drive letter `letter` for reading. Without
+/// administrator rights Windows may answer `PermissionDenied`; see
+/// [`open_volume_as_admin`].
+#[cfg(windows)]
+pub fn open_volume(letter: char) -> io::Result<BlockReader<std::fs::File>> {
+    reader_of(open_device(letter)?)
+}
+
+#[cfg(windows)]
+fn open_device(letter: char) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_SHARE_READ_WRITE: u32 = 0x3;
+    if !letter.is_ascii_alphabetic() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .open(format!(r"\\.\{letter}:"))
+}
+
+#[cfg(windows)]
+fn reader_of(device: std::fs::File) -> io::Result<BlockReader<std::fs::File>> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::IO::DeviceIoControl;
+    /// Answers `GET_LENGTH_INFORMATION`: one 64-bit length.
+    const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
+    let mut len = 0i64;
+    let mut returned = 0u32;
+    unsafe {
+        DeviceIoControl(
+            HANDLE(device.as_raw_handle()),
+            IOCTL_DISK_GET_LENGTH_INFO,
+            None,
+            0,
+            Some((&raw mut len).cast()),
+            size_of::<i64>() as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .map_err(os_error)?;
+    let len = u64::try_from(len).map_err(io::Error::other)?;
+    Ok(BlockReader::new(device, len))
+}
+
+#[cfg(windows)]
+fn os_error(err: windows::core::Error) -> io::Error {
+    io::Error::from_raw_os_error(err.code().0 & 0xFFFF)
+}
+
+/// The CLI command [`open_volume_as_admin`] starts with administrator
+/// rights: `open-volume <letter> <pid>`, which ends in [`hand_over`].
+pub const HAND_OVER_COMMAND: &str = "open-volume";
+
+/// [`open_volume`] through Windows' administrator prompt. Only a helper gets
+/// the rights: it opens the volume read-only, hands the open volume to this
+/// process and ends; everything read from the card is parsed without them.
+/// A declined prompt is `ErrorKind::Interrupted`.
+#[cfg(windows)]
+pub fn open_volume_as_admin(letter: char) -> io::Result<BlockReader<std::fs::File>> {
+    use std::os::windows::io::FromRawHandle as _;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::{PCWSTR, w};
+
+    let exe = wide(&std::env::current_exe()?.to_string_lossy());
+    let args = wide(&format!(
+        "{HAND_OVER_COMMAND} {letter} {}",
+        std::process::id()
+    ));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|err| {
+        if err.code() == ERROR_CANCELLED.to_hresult() {
+            io::Error::new(io::ErrorKind::Interrupted, "관리자 승인을 받지 못했습니다")
+        } else {
+            os_error(err)
+        }
+    })?;
+    let mut code = 0u32;
+    let ended = unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let ended = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        ended
+    };
+    ended.map_err(os_error)?;
+    let handle = decode_hand_over(code)?;
+    reader_of(unsafe { std::fs::File::from_raw_handle(handle as *mut _) })
+}
+
+/// The helper's exit code: an even number is the handle it left in the
+/// process it works for (handles are multiples of 4, in 32 bits), an odd one
+/// carries a Windows error.
+fn decode_hand_over(code: u32) -> io::Result<usize> {
+    match code {
+        0 => Err(io::Error::other(
+            "카드를 여는 과정이 끝까지 실행되지 않았습니다",
+        )),
+        code if code % 2 == 1 => Err(io::Error::from_raw_os_error((code >> 1) as i32)),
+        handle => Ok(handle as usize),
+    }
+}
+
+fn encode_failure(err: &io::Error) -> u32 {
+    const ERROR_GEN_FAILURE: i32 = 31;
+    (err.raw_os_error().unwrap_or(ERROR_GEN_FAILURE) as u32) << 1 | 1
+}
+
+/// Body of `open-volume`: opens the removable drive `letter` for reading in
+/// process `pid`, which must run this same program. Returns the exit code
+/// for [`decode_hand_over`].
+#[cfg(windows)]
+pub fn hand_over(letter: char, pid: u32) -> u32 {
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    let opened = if is_removable(letter) {
+        open_device(letter)
+    } else {
+        Err(io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED))
+    };
+    opened
+        .and_then(|device| give_to_process(&device, pid))
+        .unwrap_or_else(|err| encode_failure(&err))
+}
+
+#[cfg(windows)]
+fn give_to_process(device: &std::fs::File, pid: u32) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, HANDLE,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+
+    let access = PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION;
+    let target = unsafe { OpenProcess(access, false, pid) }.map_err(os_error)?;
+    let mut name = vec![0u16; 32_768];
+    let mut len = name.len() as u32;
+    let mut handle = HANDLE::default();
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            target,
+            PROCESS_NAME_WIN32,
+            PWSTR(name.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .map_err(os_error)
+    .and_then(|()| {
+        let asking = std::path::PathBuf::from(String::from_utf16_lossy(&name[..len as usize]));
+        if asking.canonicalize()? != std::env::current_exe()?.canonicalize()? {
+            return Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32));
+        }
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                HANDLE(device.as_raw_handle()),
+                target,
+                &mut handle,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .map_err(os_error)
+    });
+    let _ = unsafe { CloseHandle(target) };
+    result.map(|()| handle.0 as usize as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::ops::Range;
+
+    /// Refuses what a volume handle refuses and fails where the card is worn.
+    struct Card {
+        data: Cursor<Vec<u8>>,
+        worn: Range<u64>,
+    }
+    impl Read for Card {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let pos = self.data.position();
+            assert_eq!((pos % 512, buf.len() % 512), (0, 0), "whole sectors only");
+            if pos < self.worn.end && self.worn.start < pos + buf.len() as u64 {
+                return Err(io::Error::other("CRC"));
+            }
+            self.data.read(buf)
+        }
+    }
+    impl Seek for Card {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.data.seek(to)
+        }
+    }
+
+    fn card(len: usize, worn: Range<u64>) -> (Vec<u8>, BlockReader<Card>) {
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+        let device = Card {
+            data: Cursor::new(bytes.clone()),
+            worn,
+        };
+        (bytes, BlockReader::new(device, len as u64))
+    }
+
+    #[test]
+    fn any_offset_reads_through_whole_sector_reads() {
+        let len = 2 * BLOCK as usize + 512;
+        let (bytes, mut reader) = card(len, 0..0);
+        for (at, n) in [(0, 3), (511, 2), (BLOCK as usize - 1, 700), (len - 5, 5)] {
+            let mut buf = vec![0; n];
+            reader.seek(SeekFrom::Start(at as u64)).unwrap();
+            reader.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, bytes[at..at + n], "{n} bytes at {at}");
+        }
+        assert_eq!(reader.read(&mut [0; 8]).unwrap(), 0, "end of the card");
+        assert_eq!(reader.unreadable_bytes(), 0);
+    }
+
+    #[test]
+    fn a_worn_spot_is_zeroed_and_counted_and_the_rest_survives() {
+        let (mut bytes, mut reader) = card(BLOCK as usize, 10_000..10_001);
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).unwrap();
+        bytes[8192..12_288].fill(0);
+        assert!(all == bytes, "only the 4 KiB around the spot are lost");
+        assert_eq!(reader.unreadable_bytes(), 4096);
+    }
+
+    #[test]
+    fn a_card_that_is_gone_is_an_error_not_zeros() {
+        let (_, mut reader) = card(BLOCK as usize, 0..BLOCK);
+        assert!(reader.read(&mut [0; 16]).is_err());
+    }
+
+    #[test]
+    fn the_helper_answers_with_a_handle_or_the_reason() {
+        assert_eq!(decode_hand_over(0x1a4).unwrap(), 0x1a4);
+        assert!(decode_hand_over(0).is_err(), "a crashed helper");
+        let denied = io::Error::from_raw_os_error(5);
+        let answer = decode_hand_over(encode_failure(&denied)).unwrap_err();
+        assert_eq!(answer.raw_os_error(), Some(5));
+        assert!(decode_hand_over(encode_failure(&io::Error::other("x"))).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_handed_over_file_stays_readable_after_the_giver_closed_it() {
+        use std::os::windows::io::FromRawHandle as _;
+        let path = std::env::temp_dir().join(format!("ft-hand-over-{}", std::process::id()));
+        std::fs::write(&path, b"card").unwrap();
+        let device = std::fs::File::open(&path).unwrap();
+        let code = give_to_process(&device, std::process::id()).unwrap();
+        drop(device);
+        let handle = decode_hand_over(code).unwrap();
+        let mut given = unsafe { std::fs::File::from_raw_handle(handle as *mut _) };
+        let mut text = String::new();
+        given.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "card");
+        drop(given);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_removable_drives_are_handed_over_and_only_to_this_program() {
+        assert!(decode_hand_over(hand_over('C', std::process::id())).is_err());
+        let mut other = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let refused = give_to_process(&file, other.id()).unwrap_err();
+        let _ = other.kill();
+        let _ = other.wait();
+        assert_eq!(refused.raw_os_error(), Some(5));
+    }
+}

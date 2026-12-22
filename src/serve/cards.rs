@@ -174,16 +174,14 @@ fn on_drive(root: &str, path: &Path) -> bool {
 /// evidence, so taking the whole volume needs no warning.
 #[cfg(windows)]
 pub(crate) fn is_removable_root(path: &Path) -> bool {
-    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let text = crate::util::strip_windows_extended_prefix(&resolved);
     let text = text.to_string_lossy();
-    let drive = text.trim_end_matches(['\\', '/', '.']);
-    if drive.len() != 2 || !drive.ends_with(':') {
-        return false;
+    let mut drive = text.trim_end_matches(['\\', '/', '.']).chars();
+    match (drive.next(), drive.next(), drive.next()) {
+        (Some(letter), Some(':'), None) => crate::volume::is_removable(letter),
+        _ => false,
     }
-    let wide: Vec<u16> = format!("{drive}\\").encode_utf16().chain(Some(0)).collect();
-    (unsafe { GetDriveTypeW(windows::core::PCWSTR(wide.as_ptr())) }) == DRIVE_REMOVABLE
 }
 
 #[cfg(not(windows))]
@@ -191,16 +189,12 @@ pub(crate) fn is_removable_root(_path: &Path) -> bool {
     false
 }
 
-/// `DRIVE_REMOVABLE` of `GetDriveTypeW`.
-#[cfg(windows)]
-const DRIVE_REMOVABLE: u32 = 2;
-
 /// The removable drives that hold a mounted volume. An empty slot of a card
 /// reader has a drive letter but no volume, and is left out.
 #[cfg(windows)]
 fn removable_volumes() -> Vec<RemovableVolume> {
     use windows::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+        GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeInformationW,
     };
     use windows::Win32::System::Diagnostics::Debug::{
         SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
@@ -217,7 +211,7 @@ fn removable_volumes() -> Vec<RemovableVolume> {
             let root = format!("{}:\\", char::from(b'A' + bit));
             let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
             let path = PCWSTR(wide.as_ptr());
-            if unsafe { GetDriveTypeW(path) } != DRIVE_REMOVABLE {
+            if !crate::volume::is_removable(char::from(b'A' + bit)) {
                 return None;
             }
             let mut name = [0u16; 261];
