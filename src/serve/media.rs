@@ -2350,8 +2350,8 @@ pub(crate) fn export_safe_name(name: &str) -> String {
 /// (`crate::package::finalize_incomplete_reason` — renamed
 /// `…_INCOMPLETE` or marked beside) is never "the" package. R10-S3:
 /// finalize no longer guesses its package this way (it reads the step's
-/// `output:` line, [`published_package_dir`]); tests still use it.
-#[cfg(test)]
+/// `output:` line, [`published_package_dir`]); the recent list asks whether
+/// a case has one.
 pub(crate) fn newest_package_dir(case_dir: &Path) -> Option<PathBuf> {
     let entries = case_dir.join("reports").read_dir().ok()?;
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;

@@ -295,7 +295,7 @@ pub(crate) fn recent_case_json(entry: &RecentCase, with_db: bool) -> serde_json:
         if has_checkpoint && !has_review {
             done = checkpoint_done(dir);
             "interrupted"
-        } else if dir.join("reports/case-report.html").is_file() {
+        } else if super::media::newest_package_dir(dir).is_some() {
             "finalized"
         } else if has_review {
             "review"
