@@ -197,6 +197,19 @@ try {
   for (let i = 0; i < 4; i++) { await page.keyboard.press('Tab'); order.push(await page.evaluate(() => document.activeElement.id || document.activeElement.tagName)); }
   check('g. Tab order: path → 찾아보기 → 분석 시작 → 옵션', order.slice(0, 3).join(',') === 'btnBrowseSource,btnStart,SUMMARY', order.join(','));
 
+  // A refused start stays readable: the status polls that follow it must not
+  // clear a message they did not show.
+  const polled = async (n) => { for (let i = 0; i < n; i++) await page.waitForResponse((r) => r.url().includes('/api/status'), { timeout: 15000 }); };
+  for (const [what, value] of [['empty path', ''], ['missing path', join(work, 'no-such-folder')]]) {
+    await page.fill('#sourcePath', value);
+    await page.click('#btnStart');
+    await page.locator('#startErr').waitFor({ state: 'visible', timeout: 10000 });
+    const said = await page.locator('#startErr').textContent();
+    await polled(2);
+    check(`a. ${what}: the error is still shown after two status polls`, await page.locator('#startErr').isVisible() && await page.locator('#startErr').textContent() === said, said);
+  }
+  await page.fill('#sourcePath', '');
+
   // ---- f. 옵션 disclosure ---------------------------------------------------
   await page.click('#startOptions > summary');
   const opts = await page.evaluate(() => ({

@@ -341,6 +341,20 @@ await test('7b. stopped enrichment is shown (not a failure) and keeps review ope
   assert.equal(env.$('btnRecoverDeleted').hidden, false, 'review-partial keeps the case tools');
 });
 
+await test('7c. a failed enrichment is a failure, never "중단됨"', async () => {
+  const env = makeEnv({ status: partial() });
+  await env.advance(1200);
+  mount(env);
+  env.status = partial({ busy: false, enrichment: null, steps: ['done', 'done', 'done', 'failed', 'pending'], error: 'validate-batch 실패 (종료 코드 1): 디스크 공간 부족' });
+  await env.advance(1200);
+  assert.match(env.$('jobPanel').className, /\bfailed\b/);
+  assert.equal(env.$('jobTitle').textContent, '보강 실패');
+  assert.match(env.$('jobDetail').textContent, /디스크 공간 부족/);
+  assert.equal(env.$('jobsErr').hidden, false);
+  await env.advance(3000);
+  assert.equal(toastTexts(env).filter((t) => /보강 실패/.test(t)).length, 1, 'told once, without opening the sheet');
+});
+
 await test('8. progress never blocks review: nothing locks the viewer or the chip', async () => {
   const env = makeEnv({ status: partial() });
   await env.advance(1200);
