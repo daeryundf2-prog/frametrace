@@ -18,6 +18,13 @@
 //! candidate out — `icat -r`, or the unit runs via `blkcat` trimmed by the
 //! carve extent rules — the first time it is played or exported, logs it in
 //! `evidence/logs/tsk-audit.jsonl` and validates it with ffprobe.
+//!
+//! Without Sleuth Kit ([`Backend::Native`]) a FAT32 / exFAT volume is read
+//! by [`crate::fatfs`] instead: deleted directory entries (plus the ones
+//! left in deleted folders and in free clusters) become the same candidate
+//! rows with source [`SOURCE_FAT_ENTRY`], graded against the allocation
+//! state now, and are read out of the image by their recorded byte runs.
+//! The unallocated space is not carved on that path.
 
 use crate::lazy_extract::path_key;
 use crate::tool_policy::resolve_tool_binary;
@@ -96,7 +103,19 @@ pub struct RecoveryCandidate {
     /// Headerless frame runs: video frames in the run.
     #[serde(default)]
     pub video_frames: Option<u64>,
+    /// [`SOURCE_FAT_ENTRY`] rows: the `(image byte offset, bytes)` runs the
+    /// read-out copies, in file order — what was graded is what is read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub byte_runs: Vec<(u64, u64)>,
+    /// [`SOURCE_FAT_ENTRY`] rows: the entry's own times (FAT32: no zone;
+    /// exFAT: with the recorder's UTC offset when stated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times: Option<crate::fatfs::EntryTimes>,
 }
+
+/// Source of a candidate row the built-in FAT32 / exFAT reader produced
+/// (`deleted-entry` rows come from Sleuth Kit).
+pub const SOURCE_FAT_ENTRY: &str = "fat-entry";
 
 /// The free units of the partition (`blkls`).
 pub const STREAM_UNALLOCATED: &str = "unallocated";
@@ -204,6 +223,37 @@ pub struct ScanSummary {
     pub tail_candidates: usize,
     pub warnings: Vec<String>,
     pub candidates_path: PathBuf,
+    /// [`Backend::label`] of the reader that produced the scan.
+    pub backend: String,
+}
+
+/// Which reader a scan uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// Sleuth Kit (fsstat / blkls / istat / blkcat; icat for the read-out):
+    /// every filesystem it knows, NTFS included, with the unallocated
+    /// space and the allocated tails carved too.
+    SleuthKit,
+    /// The built-in FAT32 / exFAT reader ([`crate::fatfs`]): directory
+    /// entries only, read out without any tool.
+    Native,
+}
+
+impl Backend {
+    /// What the summary and the audit events call the reader.
+    pub fn label(self) -> &'static str {
+        match self {
+            Backend::SleuthKit => "sleuthkit",
+            Backend::Native => "fat-native",
+        }
+    }
+}
+
+/// Whether every Sleuth Kit tool the scan and the read-out need resolves.
+fn sleuth_kit_present() -> bool {
+    ["fsstat", "blkls", "istat", "blkcat", "icat"]
+        .iter()
+        .all(|name| resolve_tool_binary(name, &[name]).is_ok())
 }
 
 /// Progress: `(done, total)` in abstract units (entries + scanned MiB).
@@ -818,6 +868,8 @@ fn add_region_candidates(
             unit_bytes: unit,
             stream: region.stream.to_string(),
             video_frames: None,
+            byte_runs: Vec::new(),
+            times: None,
         });
         summary.carved += 1;
     }
@@ -881,6 +933,8 @@ fn add_region_candidates(
             unit_bytes: unit,
             stream: region.stream.to_string(),
             video_frames: Some(run.video_frames),
+            byte_runs: Vec::new(),
+            times: None,
         });
         summary.frame_runs += 1;
     }
@@ -1045,14 +1099,377 @@ fn compress_units(units: &[u64]) -> Vec<(u64, u64)> {
 /// the newest inspected image; writes `db/filesystem/recovery-candidates-
 /// <unix>.jsonl` (plus the free-unit map and a summary) and one
 /// `recovery-scan` event in `evidence/logs/tsk-audit.jsonl`.
+///
+/// Sleuth Kit is the reader whenever it is installed; without it a FAT32 /
+/// exFAT image is read by the built-in reader ([`Backend::Native`]).
 pub fn scan_deleted(
+    case_dir: &Path,
+    progress: Option<&ScanProgress<'_>>,
+) -> Result<ScanSummary, String> {
+    let backend = if sleuth_kit_present() {
+        Backend::SleuthKit
+    } else {
+        Backend::Native
+    };
+    scan_deleted_with(case_dir, progress, backend)
+}
+
+/// [`scan_deleted`] with the reader chosen by the caller.
+pub fn scan_deleted_with(
+    case_dir: &Path,
+    progress: Option<&ScanProgress<'_>>,
+    backend: Backend,
+) -> Result<ScanSummary, String> {
+    match backend {
+        Backend::SleuthKit => scan_deleted_tsk(case_dir, progress),
+        Backend::Native => scan_deleted_native(case_dir, progress),
+    }
+}
+
+/// Writes the candidate rows of a scan as JSONL and returns the path.
+fn write_candidates(
+    case_dir: &Path,
+    scanned_unix: u64,
+    candidates: &[RecoveryCandidate],
+) -> Result<PathBuf, String> {
+    let candidates_path = case_dir
+        .join("db/filesystem")
+        .join(format!("recovery-candidates-{scanned_unix}.jsonl"));
+    let mut jsonl = String::new();
+    for candidate in candidates {
+        jsonl.push_str(&serde_json::to_string(candidate).map_err(|err| err.to_string())?);
+        jsonl.push('\n');
+    }
+    write_text(&candidates_path, &jsonl)
+        .map_err(|err| format!("failed to write {}: {err}", candidates_path.display()))?;
+    Ok(candidates_path)
+}
+
+/// The image and volume the built-in reader scans: the newest inspection's
+/// image and partition offset when an inspection exists, else the newest
+/// registered forensic image with the first FAT32 / exFAT volume its
+/// partition table (or bare boot sector) names.
+fn native_target(case_dir: &Path) -> Result<(ImageTarget, Vec<String>), String> {
+    if newest_named(case_dir, "tsk-inspection-", ".json").is_some() {
+        return newest_inspection(case_dir).map(|target| (target, Vec::new()));
+    }
+    let Some(registered) = crate::case_db::newest_source_path(case_dir, "forensic-image")? else {
+        return Err(
+            "no filesystem inspection and no registered forensic image; run inspect-image first"
+                .to_string(),
+        );
+    };
+    let image_path = crate::tsk::canonical_image_path(Path::new(&registered))?;
+    refuse_e01(&image_path)?;
+    let mut file = fs::File::open(&image_path)
+        .map_err(|err| format!("failed to open {}: {err}", image_path.display()))?;
+    let volumes = crate::fatfs::find_volumes(&mut file)
+        .map_err(|err| format!("{}: {err}", image_path.display()))?;
+    let Some((chosen, kind)) = volumes
+        .iter()
+        .find(|(partition, _)| partition.kind != "EFI System")
+        .or(volumes.first())
+    else {
+        return Err(format!(
+            "{}: no FAT32/exFAT volume in the partition table (NTFS and other filesystems need Sleuth Kit)",
+            image_path.display()
+        ));
+    };
+    let mut warnings = Vec::new();
+    for (partition, other) in &volumes {
+        if partition.start != chosen.start {
+            warnings.push(format!(
+                "이미지에 {} 볼륨이 더 있습니다 (오프셋 {} 바이트, {}) — 첫 {} 볼륨만 검사했습니다",
+                other.label(),
+                partition.start,
+                partition.kind,
+                kind.label()
+            ));
+        }
+    }
+    Ok((
+        ImageTarget {
+            image: crate::tsk::tsk_path_string(&image_path),
+            offset: chosen.start / 512,
+        },
+        warnings,
+    ))
+}
+
+/// An E01 cannot be read without libewf (Sleuth Kit's build carries it).
+fn refuse_e01(image: &Path) -> Result<(), String> {
+    let mut head = [0u8; 8];
+    if let Ok(mut file) = fs::File::open(image)
+        && file.read_exact(&mut head).is_ok()
+        && head == *b"EVF\x09\x0d\x0a\xff\x00"
+    {
+        return Err(format!(
+            "{}: E01 이미지는 Sleuth Kit(libewf) 없이 읽을 수 없습니다 — raw 이미지로 내보내거나 Sleuth Kit을 설치하십시오",
+            image.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Trims `runs` to their first `limit` bytes.
+fn trim_runs(runs: &[(u64, u64)], limit: u64) -> Vec<(u64, u64)> {
+    let mut left = limit;
+    runs.iter()
+        .filter_map(|&(offset, bytes)| {
+            let take = bytes.min(left);
+            left -= take;
+            (take > 0).then_some((offset, take))
+        })
+        .collect()
+}
+
+/// The examiner's note for one native candidate: how the entry was found,
+/// how its location was decided, what is overwritten, and the entry's own
+/// times.
+fn native_note(
+    entry: &crate::fatfs::Entry,
+    layout: &crate::fatfs::Layout,
+    grade: &str,
+    header: Option<bool>,
+    sniffed: Option<&str>,
+    kind: crate::fatfs::FsKind,
+) -> String {
+    let mut notes = Vec::new();
+    notes.push(if entry.orphan_cluster.is_some() {
+        "현재 어느 폴더에도 속하지 않는(빈 클러스터에 남은) 디렉터리의 엔트리 — 원래 경로는 알 수 없습니다".to_string()
+    } else if entry.deleted {
+        format!("{} 삭제 엔트리", kind.label())
+    } else if entry.stale {
+        "디렉터리 끝 표시 뒤에 남은 엔트리 (삭제 표시는 없음)".to_string()
+    } else {
+        "삭제된 폴더 안의 엔트리 (자체 삭제 표시는 없음)".to_string()
+    });
+    notes.push(if layout.exact {
+        "exFAT NoFatChain — 데이터 위치가 정확합니다".to_string()
+    } else {
+        "FAT 체인이 남아 있지 않아 첫 클러스터부터 연속 저장을 가정했습니다".to_string()
+    });
+    let (overwritten, total) = (layout.overwritten_units, layout.total_units);
+    notes.push(match grade {
+        "intact" => "데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다 (덮어쓰기 흔적 없음)".to_string(),
+        "partial" if layout.exact => format!(
+            "데이터 영역 {overwritten}/{total} 클러스터를 현재 다른 파일이 쓰고 있어 건너뛰었습니다 — 그 부분은 빠져 있습니다"
+        ),
+        "partial" => format!(
+            "데이터 영역 {overwritten}/{total} 클러스터는 현재 다른 파일이 쓰고 있거나 읽을 수 없어 그 앞까지만 읽습니다"
+        ),
+        "overwritten" => "데이터 영역 전체를 현재 다른 파일이 쓰고 있습니다 — 원래 내용은 남아 있지 않을 가능성이 큽니다".to_string(),
+        _ => "크기가 0이라 읽을 데이터가 없습니다".to_string(),
+    });
+    if layout.truncated {
+        notes.push("이미지가 볼륨보다 짧아 그 뒤는 읽을 수 없습니다".to_string());
+    }
+    match layout.alias {
+        Some((tried, true)) => notes.push(format!(
+            "첫 클러스터 상위 워드가 0으로 지워져 있어 후보 {tried}개 중 컨테이너 헤더가 맞는 클러스터를 골랐습니다"
+        )),
+        Some((tried, false)) => notes.push(format!(
+            "첫 클러스터 상위 워드가 0으로 지워져 있고 후보 {tried}개 중 헤더가 맞는 것이 없어 기록된 값을 그대로 썼습니다 — 위치가 틀릴 수 있습니다"
+        )),
+        None => {}
+    }
+    if header == Some(false) {
+        notes.push("첫 단위가 확장자의 컨테이너 시그니처와 맞지 않습니다".to_string());
+    }
+    if let Some(ext) = sniffed {
+        notes.push(format!(
+            "확장자가 없지만 첫 부분이 {} 영상 구조입니다 (녹화 중 임시 파일일 수 있음)",
+            ext.to_uppercase()
+        ));
+    }
+    if let Some(valid) = entry.valid_data_length
+        && valid < entry.size
+    {
+        notes.push(format!(
+            "기록된 유효 길이 {valid} B < 크기 {} B — 그 뒤는 기록되지 않은 영역이라 읽지 않습니다",
+            entry.size
+        ));
+    }
+    if entry.times.modified.is_some() || entry.times.created.is_some() {
+        let zone = match kind {
+            crate::fatfs::FsKind::Fat32 => "FAT 시각, 시간대 정보 없음",
+            crate::fatfs::FsKind::Exfat => "엔트리에 기록된 시각",
+        };
+        notes.push(format!(
+            "수정 {} · 생성 {} ({zone})",
+            entry.times.modified.as_deref().unwrap_or("-"),
+            entry.times.created.as_deref().unwrap_or("-")
+        ));
+    }
+    notes.join(" · ")
+}
+
+/// [`Backend::Native`]: the deleted / lost directory entries of a FAT32 or
+/// exFAT image as candidate rows, graded against the allocation now.
+fn scan_deleted_native(
+    case_dir: &Path,
+    progress: Option<&ScanProgress<'_>>,
+) -> Result<ScanSummary, String> {
+    let scanned_unix = now_unix()?;
+    let (target, warnings) = native_target(case_dir)?;
+    refuse_e01(Path::new(&target.image))?;
+    let mut summary = ScanSummary {
+        backend: Backend::Native.label().to_string(),
+        warnings,
+        ..ScanSummary::default()
+    };
+    let file = fs::File::open(&target.image)
+        .map_err(|err| format!("failed to open {}: {err}", target.image))?;
+    let base = target
+        .offset
+        .checked_mul(512)
+        .ok_or("partition offset overflows")?;
+    let mut volume = crate::fatfs::Volume::open(file, base).map_err(|err| {
+        format!(
+            "{} @ sector {}: {err} (Sleuth Kit이 없어 내장 FAT32/exFAT 리더를 썼습니다 — NTFS 등 다른 파일시스템은 Sleuth Kit을 설치해야 검사할 수 있습니다)",
+            target.image, target.offset
+        )
+    })?;
+    let kind = volume.kind();
+    let unit = volume.cluster_bytes();
+    let scan = volume
+        .scan(&mut |done, total| {
+            if let Some(progress) = progress {
+                progress(done, total);
+            }
+        })
+        .map_err(|err| format!("{}: {err}", target.image))?;
+    summary.unallocated_bytes = scan.free_clusters * unit;
+    for limit in &scan.limits {
+        summary.warnings.push(format!("리더 한계: {limit}"));
+    }
+
+    let mut candidates = Vec::new();
+    for entry in &scan.entries {
+        let extension = extension_of(&entry.name);
+        let video = crate::tsk::path_has_video_extension(&entry.name);
+        if !video && entry.size < MIN_SNIFF_BYTES {
+            continue;
+        }
+        let layout = volume
+            .layout(entry, &|head| header_matches(&extension, head))
+            .map_err(|err| format!("{}: {err}", entry.name))?;
+        let sniffed = if video {
+            None
+        } else {
+            sniff_video(&layout.head)
+        };
+        if !video && sniffed.is_none() {
+            continue;
+        }
+        summary.deleted_entries += 1;
+        let grade = grade(layout.total_units, layout.overwritten_units);
+        match grade {
+            "intact" => summary.intact += 1,
+            "partial" => summary.partial += 1,
+            "overwritten" => summary.overwritten += 1,
+            _ => summary.unknown += 1,
+        }
+        let header = if layout.head.is_empty() {
+            None
+        } else if video {
+            header_matches(&extension, &layout.head)
+        } else {
+            Some(true)
+        };
+        let folder = match entry.orphan_cluster {
+            Some(cluster) if entry.folder.is_empty() => format!("[분리된 폴더 #{cluster}]"),
+            Some(cluster) => format!("[분리된 폴더 #{cluster}]/{}", entry.folder),
+            None => entry.folder.clone(),
+        };
+        let card_path = if folder.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{folder}/{}", entry.name)
+        };
+        let key = format!("fat{}", entry.offset);
+        let (extension, preview_path) = match sniffed {
+            Some(ext) => (
+                ext.to_string(),
+                format!("{}.{ext}", entry_preview_path(&key, &card_path)),
+            ),
+            None => (extension, entry_preview_path(&key, &card_path)),
+        };
+        let byte_runs = match entry.valid_data_length {
+            Some(valid) if valid < entry.size => trim_runs(&layout.runs, valid),
+            _ => layout.runs.clone(),
+        };
+        let note = native_note(entry, &layout, grade, header, sniffed, kind);
+        candidates.push(RecoveryCandidate {
+            kind: ROW_KIND.to_string(),
+            id: format!("fat:{}", entry.offset),
+            source: SOURCE_FAT_ENTRY.to_string(),
+            inode: None,
+            card_path: Some(card_path),
+            name: entry.name.clone(),
+            extension,
+            signature: None,
+            size_bytes: entry.size,
+            size_exact: true,
+            image_offset: volume.cluster_offset(layout.first_cluster).unwrap_or(0),
+            stream_offset: None,
+            total_units: layout.total_units,
+            overwritten_units: layout.overwritten_units,
+            grade: grade.to_string(),
+            header_ok: header,
+            preview_path,
+            note,
+            image_path: target.image.clone(),
+            partition_offset: target.offset,
+            unit_bytes: unit,
+            stream: default_stream(),
+            video_frames: None,
+            byte_runs,
+            times: Some(entry.times.clone()),
+        });
+    }
+    summary.warnings.push(format!(
+        "Sleuth Kit 없이 내장 {} 리더로 디렉터리 엔트리만 찾았습니다 — 빈 영역 시그니처 스캔·프레임 구간 스캔·할당 파일 꼬리 스캔은 하지 않았습니다",
+        kind.label()
+    ));
+    let candidates_path = write_candidates(case_dir, scanned_unix, &candidates)?;
+    summary.candidates_path = candidates_path.clone();
+    crate::tsk::append_tsk_audit(
+        case_dir,
+        &format!(
+            "{{\"schema_version\":1,\"event\":\"recovery-scan\",\"backend\":\"fat-native\",\"filesystem\":\"{}\",\"scanned_unix\":{scanned_unix},\"image_path\":\"{}\",\"partition_offset\":{},\"unit_bytes\":{unit},\"unallocated_bytes\":{},\"deleted_entries\":{},\"intact\":{},\"partial\":{},\"overwritten\":{},\"unknown\":{},\"directories\":{},\"orphan_directories\":{},\"live_files\":{},\"carved_candidates\":0,\"frame_runs\":0,\"tail_files\":0,\"tail_bytes\":0,\"tail_candidates\":0,\"candidates_path\":\"{}\",\"reader_limits\":{},\"warnings\":{}}}",
+            kind.label(),
+            json_escape(&target.image),
+            target.offset,
+            summary.unallocated_bytes,
+            summary.deleted_entries,
+            summary.intact,
+            summary.partial,
+            summary.overwritten,
+            summary.unknown,
+            scan.directories,
+            scan.orphan_dirs,
+            scan.live_files,
+            json_escape(&candidates_path.to_string_lossy()),
+            crate::audit::json_string_array(&scan.limits),
+            crate::audit::json_string_array(&summary.warnings),
+        ),
+    )?;
+    Ok(summary)
+}
+
+/// [`Backend::SleuthKit`]: see [`scan_deleted`].
+fn scan_deleted_tsk(
     case_dir: &Path,
     progress: Option<&ScanProgress<'_>>,
 ) -> Result<ScanSummary, String> {
     let target = newest_inspection(case_dir)?;
     let offset_arg = target.offset.to_string();
     let scanned_unix = now_unix()?;
-    let mut summary = ScanSummary::default();
+    let mut summary = ScanSummary {
+        backend: Backend::SleuthKit.label().to_string(),
+        ..ScanSummary::default()
+    };
 
     let fsstat = crate::util::tool_output_text(&run_tool(
         "fsstat",
@@ -1246,6 +1663,8 @@ pub fn scan_deleted(
             unit_bytes: unit,
             stream: default_stream(),
             video_frames: None,
+            byte_runs: Vec::new(),
+            times: None,
         });
     }
     entry_units.sort_unstable();
@@ -1388,20 +1807,13 @@ pub fn scan_deleted(
         &serde_json::to_string(&tail_map).map_err(|err| err.to_string())?,
     )
     .map_err(|err| format!("failed to write {}: {err}", tail_map_path.display()))?;
-    let candidates_path = dir.join(format!("recovery-candidates-{scanned_unix}.jsonl"));
-    let mut jsonl = String::new();
-    for candidate in &candidates {
-        jsonl.push_str(&serde_json::to_string(candidate).map_err(|err| err.to_string())?);
-        jsonl.push('\n');
-    }
-    write_text(&candidates_path, &jsonl)
-        .map_err(|err| format!("failed to write {}: {err}", candidates_path.display()))?;
+    let candidates_path = write_candidates(case_dir, scanned_unix, &candidates)?;
     summary.candidates_path = candidates_path.clone();
 
     crate::tsk::append_tsk_audit(
         case_dir,
         &format!(
-            "{{\"schema_version\":1,\"event\":\"recovery-scan\",\"scanned_unix\":{scanned_unix},\"image_path\":\"{}\",\"partition_offset\":{},\"unit_bytes\":{unit},\"unallocated_bytes\":{free_bytes},\"stream_bytes\":{stream_bytes},\"deleted_entries\":{},\"intact\":{},\"partial\":{},\"overwritten\":{},\"unknown\":{},\"carved_candidates\":{},\"frame_runs\":{},\"tail_files\":{},\"tail_bytes\":{},\"tail_candidates\":{},\"candidates_path\":\"{}\",\"unalloc_map_path\":\"{}\",\"tail_map_path\":\"{}\",\"blkls_version\":\"{}\",\"warnings\":{}}}",
+            "{{\"schema_version\":1,\"event\":\"recovery-scan\",\"backend\":\"sleuthkit\",\"scanned_unix\":{scanned_unix},\"image_path\":\"{}\",\"partition_offset\":{},\"unit_bytes\":{unit},\"unallocated_bytes\":{free_bytes},\"stream_bytes\":{stream_bytes},\"deleted_entries\":{},\"intact\":{},\"partial\":{},\"overwritten\":{},\"unknown\":{},\"carved_candidates\":{},\"frame_runs\":{},\"tail_files\":{},\"tail_bytes\":{},\"tail_candidates\":{},\"candidates_path\":\"{}\",\"unalloc_map_path\":\"{}\",\"tail_map_path\":\"{}\",\"blkls_version\":\"{}\",\"warnings\":{}}}",
             json_escape(&target.image),
             target.offset,
             summary.deleted_entries,
@@ -1490,6 +1902,7 @@ pub fn ensure_candidate(case_dir: &Path, path: &Path) -> Result<bool, String> {
     }
     let read = match candidate.source.as_str() {
         "deleted-entry" => read_deleted_entry(case_dir, candidate, &target),
+        SOURCE_FAT_ENTRY => read_fat_entry(case_dir, candidate, &target),
         _ => read_unallocated(case_dir, candidate, &target),
     };
     drop(lock);
@@ -1501,6 +1914,84 @@ pub fn ensure_candidate(case_dir: &Path, path: &Path) -> Result<bool, String> {
         Err(_) if target.is_file() => Ok(true),
         Err(err) => Err(format!("{}: {err}", candidate.name)),
     }
+}
+
+/// Reads a [`SOURCE_FAT_ENTRY`] candidate out by its recorded byte runs
+/// (no tool), publishes it under `target` and logs a `recover-fat-entry`
+/// event with the bytes read and their SHA-256.
+fn read_fat_entry(
+    case_dir: &Path,
+    candidate: &RecoveryCandidate,
+    target: &Path,
+) -> Result<(), String> {
+    if candidate.byte_runs.is_empty() {
+        return Err(format!(
+            "읽을 수 있는 데이터 영역이 없습니다 (등급 {}: {})",
+            candidate.grade, candidate.note
+        ));
+    }
+    let mut image = fs::File::open(&candidate.image_path)
+        .map_err(|err| format!("failed to open {}: {err}", candidate.image_path))?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    let part = crate::join::pid_part_path(target, std::process::id());
+    crate::join::remove_file_retry(&part)?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .map_err(|err| format!("failed to create {}: {err}", part.display()))?;
+    let mut sink = std::io::BufWriter::with_capacity(1024 * 1024, file);
+    let copied =
+        crate::fatfs::copy_runs(&mut image, &candidate.byte_runs, &mut sink).and_then(|written| {
+            sink.flush()
+                .map(|()| written)
+                .map_err(|err| format!("write failed: {err}"))
+        });
+    drop(sink);
+    let written = match copied {
+        Ok(written) => written,
+        Err(err) => {
+            let _ = fs::remove_file(&part);
+            return Err(err);
+        }
+    };
+    let sha256 = crate::audit::digest_file(&part)?;
+    match crate::join::publish_part_as(&part, target) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = fs::remove_file(&part);
+            return Ok(());
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&part);
+            return Err(err);
+        }
+    }
+    let runs: Vec<String> = candidate
+        .byte_runs
+        .iter()
+        .map(|(offset, bytes)| format!("[{offset},{bytes}]"))
+        .collect();
+    crate::tsk::append_tsk_audit(
+        case_dir,
+        &format!(
+            "{{\"schema_version\":1,\"event\":\"recover-fat-entry\",\"backend\":\"fat-native\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",\"partition_offset\":{},\"card_path\":\"{}\",\"byte_runs\":[{}],\"declared_size\":{},\"size_bytes\":{written},\"total_units\":{},\"overwritten_units\":{},\"grade\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\"}}",
+            now_unix()?,
+            json_escape(&candidate.id),
+            json_escape(&candidate.image_path),
+            candidate.partition_offset,
+            json_escape(candidate.card_path.as_deref().unwrap_or_default()),
+            runs.join(","),
+            candidate.size_bytes,
+            candidate.total_units,
+            candidate.overwritten_units,
+            json_escape(&candidate.grade),
+            json_escape(&target.to_string_lossy()),
+        ),
+    )
 }
 
 fn read_deleted_entry(
@@ -1776,6 +2267,10 @@ fn validate_in_background(case_dir: &Path, target: &Path) {
             }
         });
 }
+
+#[cfg(test)]
+#[path = "recovery_scan_native_tests.rs"]
+mod native_tests;
 
 #[cfg(test)]
 mod tests {
