@@ -17,6 +17,7 @@ pub mod dfxml;
 pub mod diskspace;
 pub mod e01;
 pub(crate) mod es_remux;
+pub mod fatfs;
 pub mod ffmpeg_encoders;
 pub mod ffprobe;
 pub mod frame_carve;
