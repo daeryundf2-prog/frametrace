@@ -28,7 +28,7 @@ async function viewerReloadBlocker() {
     try {
       const res = await fetch("/api/status", { cache: "no-store" });
       const st = res.ok ? await res.json() : null;
-      if (st && Number(st.pending_marks) === 0) {
+      if (st && st.pending_marks === 0) {
         queuedOnServer = 0;
         renderSaveState();
         return "";

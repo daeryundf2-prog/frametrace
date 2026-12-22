@@ -645,10 +645,10 @@ pub(crate) fn api_status(state: &SharedState) -> String {
     body["index_generation"] = index_generation.into();
     // Marks accepted while a hash/make-review step held the case DB;
     // applied automatically right after that step.
+    // `null`: the queue could not be listed (unknown, not empty).
     body["pending_marks"] = case_dir
         .as_deref()
-        .map(pending_marks_count)
-        .unwrap_or(0)
+        .map_or(Some(0), pending_marks_count)
         .into();
     // Save protocol v2: ids a queued import could not apply because the
     // case had moved on (journaled in marks-pending/conflicts.jsonl, never
@@ -1771,6 +1771,17 @@ fn sample_image_family(source: &Path, own_len: u64) -> PreflightSample {
 
 /// Breadth-first walk bounded by an entry count and a deadline. The case
 /// folder (when inside the source) is skipped, as scan-folder does.
+/// `(video files, everything was counted)` under `root`, within the bounds.
+pub(crate) fn count_videos(root: &Path, max_entries: usize, max_time: Duration) -> (u64, bool) {
+    let sample = sample_source_tree(
+        root,
+        None,
+        max_entries,
+        std::time::Instant::now() + max_time,
+    );
+    (sample.video_files, sample.complete)
+}
+
 fn sample_source_tree(
     root: &Path,
     skip: Option<&Path>,

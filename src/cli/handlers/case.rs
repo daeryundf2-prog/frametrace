@@ -1261,7 +1261,10 @@ pub(crate) fn review_queue_state(case_dir: &Path) -> (usize, usize) {
             entries
                 .flatten()
                 .filter(|entry| {
-                    entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+                    let path = entry.path();
+                    path.extension().and_then(|ext| ext.to_str()) == Some("json")
+                        // Applied already; another program holds the file.
+                        && !path.with_extension("applied").exists()
                 })
                 .count()
         })
