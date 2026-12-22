@@ -1096,3 +1096,14 @@ const FTStore = {
 - 셸 토스트는 뷰어가 붙어 있어도 화면 모드가 `project`가 아니면 셸 상자(`#hToastBox`)로 간다. 빈 화면에서는 실행 중·실패 칩만 보인다.
 - `/api/recent-cases`의 `phase_hint: "finalized"`("결과물 생성됨")는 완성된 `reports/package_*`가 있을 때만이다. `case-report.html`은 마크를 저장할 때마다 다시 만들어지므로 근거가 아니다.
 - 단계 실패 문구의 종료 코드는 `(종료 코드 N)`이다(`util::exit_code_text`). 문구에서 코드를 찾는 곳도 같은 함수를 쓴다.
+
+## 30. 메모리카드·검토 편의 (2026-12-22)
+
+- `GET /api/cards` → `{ok, cards:[{id, root, label, total_bytes, video_files, complete}]}`: 이동식 볼륨(세는 중인 카드는 빠짐). `id`는 카드와 그 안의 녹화(개수·최신 시각)를 가리킨다. 화면은 `assets/app/83-cards.js`, 자리는 `#cardBox`.
+- 자동 시작은 첫 화면이고 입력란이 비어 있을 때만. 카드의 결과로 기억하는 케이스는 `POST /api/start` 응답의 `case_dir`뿐이다(`startAnalysis()`가 돌려준다).
+- `/api/status.card_needs_admin`(boolean) → `#cardAdminBar` 한 줄. [승인하고 찾기] = `POST /api/recover-deleted?admin=1`. 승인이 필요하면 `admin` 없는 요청은 `{ok:false, needs_admin:true}`.
+- `/api/status.pending_marks`는 대기열을 읽지 못하면 `null`(0이 아님)이다.
+- 뷰어 단축키 추가: `m`(메모). 키보드로 옮겨 간 영상은 바로 재생하고, 누른 카드는 재생하지 않는다. 듀얼 재생 중 `i`/`o`는 보이는 채널 모두에 지정한다.
+- 검색창에 시각을 넣고 Enter → 그 시각의 영상(`82-incident.js`). 파일 자신의 이름에 적힌 시각만 쓰고, 이어붙인·복원한 영상은 제외한다.
+- `FTViewer.showFilter(chip)`: 필터를 비우고 프리셋 칩 하나를 적용한다. 최종화 점검 목록의 [보기]가 쓴다.
+- 하네스: `verify-cards`, `verify-triage`.

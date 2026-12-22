@@ -133,6 +133,21 @@ the local review workstation on `127.0.0.1` and opens it in the browser.
   `FRAMETRACE_UI=legacy` (PowerShell: `$env:FRAMETRACE_UI="legacy"`) to get
   the pre-rebuild 4-step workstation screen with its embedded viewer frame.
 
+## SD카드로 바로 분석하기
+
+1. FrameTrace를 켜고 첫 화면에서 블랙박스 SD카드를 꽂는다. 이동식 드라이브만 대상이고, FrameTrace나 케이스가 있는 드라이브는 뺀다.
+2. 영상이 있으면 5초 뒤 분석이 시작된다. 원하지 않으면 [취소]. 입력란에 무엇이든 적혀 있으면 자동으로 시작하지 않는다.
+3. 살아 있는 영상부터 검토 화면에 나온다. 케이스는 `%USERPROFILE%\FrameTrace\<카드> <날짜> <시각>`에 생긴다.
+4. 이어서 카드에서 **삭제된 영상**을 찾아 케이스로 꺼낸다. Windows가 관리자 승인을 요구하면 화면 위에 [승인하고 찾기]가 나온다.
+   끝날 때까지 카드를 빼지 않는다. 꺼낸 영상은 카드를 뺀 뒤에도 볼 수 있다.
+
+같은 카드를 다시 꽂으면 새로 분석하지 않고 [결과 열기]를 보여 준다. 포맷한 카드처럼 보이는 영상이 없으면 [삭제된 영상 찾기]로 직접 시작한다.
+
+- 카드는 읽기만 한다. 관리자 권한은 카드를 읽기 전용으로 여는 과정에만 쓰고, 분석은 일반 권한으로 한다.
+- 대상은 FAT32·exFAT 카드의 삭제된 **파일 엔트리**다. 엔트리까지 사라진 영상과 NTFS는 이미지를 만들어 카빙·Sleuth Kit으로 찾는다.
+- 꺼낸 영상은 모두 "후보"다. 일부 덮어쓴 영상은 그 사실을 함께 표시하고, 전부 덮어쓴 영상은 목록에만 남긴다.
+- 증거 보전이 우선이면 쓰기 방지 장치를 쓰고, 먼저 전체 이미지를 만든다.
+
 ## Recommended Field Workflow
 
 Use a case folder on a fast local SSD when possible:
