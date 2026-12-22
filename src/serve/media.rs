@@ -123,18 +123,11 @@ const KEPT_FINISHED_CLIP_JOBS: usize = 32;
 
 /// [`api_export_clip`] parameterised on the CLI executable (tests).
 pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: &Path) -> String {
-    let (case_dir, busy) = {
-        let guard = state_lock(state);
-        (
-            guard.case_dir.clone(),
-            guard.busy.then(|| guard.busy_refusal(CLIP_BUSY_ERROR)),
-        )
-    };
     // `busy` here is only a fast-path snapshot; the authoritative check is
     // repeated under the registration lock below (finding 4).
-    let Some(case_dir) = case_dir else {
-        return "{\"ok\":false,\"error\":\"먼저 케이스를 열거나 분석을 실행하십시오.\"}"
-            .to_string();
+    let (case_dir, busy) = match open_case_and_busy(state) {
+        Ok(open) => open,
+        Err(err) => return api_err(&err),
     };
     let id = body_value(&request.body, "id").unwrap_or_default();
     let start = body_value(&request.body, "start")
@@ -225,40 +218,14 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     // two different jobs never get the same not-yet-created output path.
     let job = {
         let mut guard = state_lock(state);
-        if let Some(existing) = guard
-            .clip_jobs
-            .iter()
-            .find(|job| job.key == key && job.state == "running" && !job.cancel_requested)
-            .cloned()
-        {
-            // The response stats files: render it after the lock is gone.
-            drop(guard);
-            return clip_response(&existing, true);
-        }
-        // finalize/recover/carve take `busy` first and then count running
-        // clips; re-checking `busy` in the same lock as the registration
-        // closes the window where both could proceed (finding 4).
-        // S7: no new job once shutdown was accepted.
-        if let Some(refusal) = shutdown_refusal(&guard) {
-            return api_err(&refusal);
-        }
-        if guard.busy {
-            return api_err(&guard.busy_refusal(CLIP_BUSY_ERROR));
-        }
-        // The case may have been switched since the snapshot above.
-        if guard.case_dir.as_deref() != Some(case_dir.as_path()) {
-            return api_err("케이스가 바뀌었습니다 — 다시 시도하십시오.");
-        }
-        if guard
-            .clip_jobs
-            .iter()
-            .filter(|job| job.state == "running")
-            .count()
-            >= MAX_RUNNING_CLIP_JOBS
-        {
-            return api_err(
-                "동시에 진행 중인 클립 내보내기·이어붙이기가 너무 많습니다 — 하나가 끝난 뒤 다시 시도하십시오.",
-            );
+        match admit_clip_job(&guard, &key, &case_dir) {
+            ClipAdmission::New => {}
+            ClipAdmission::Running(existing) => {
+                // The response stats files: render it after the lock is gone.
+                drop(guard);
+                return clip_response(&existing, true);
+            }
+            ClipAdmission::Refused(refusal) => return api_err(&refusal),
         }
         guard.clip_seq += 1;
         let job_id = format!("clip-{}", guard.clip_seq);
@@ -361,6 +328,63 @@ pub(crate) fn check_index_video_id(id: &str) -> Result<(), String> {
             id.chars().take(64).collect::<String>().escape_debug()
         ))
     }
+}
+
+/// The open case and, when a job holds `busy`, the refusal to answer with.
+fn open_case_and_busy(state: &SharedState) -> Result<(PathBuf, Option<String>), String> {
+    let guard = state_lock(state);
+    let case_dir = guard
+        .case_dir
+        .clone()
+        .ok_or("먼저 케이스를 열거나 분석을 실행하십시오.")?;
+    let busy = guard.busy.then(|| guard.busy_refusal(CLIP_BUSY_ERROR));
+    Ok((case_dir, busy))
+}
+
+/// Whether a clip/join job may be registered.
+enum ClipAdmission {
+    New,
+    /// The identical job is already running: the request joins it.
+    Running(Box<ClipJob>),
+    Refused(String),
+}
+
+/// The authoritative check before a clip/join job is registered. The caller
+/// pushes the job under the SAME lock: finalize/recover/carve take `busy`
+/// first and then count running clips, so a check made under another lock
+/// lets both proceed (finding 4).
+fn admit_clip_job(guard: &JobState, key: &str, case_dir: &Path) -> ClipAdmission {
+    if let Some(existing) = guard
+        .clip_jobs
+        .iter()
+        .find(|job| job.key == key && job.state == "running" && !job.cancel_requested)
+    {
+        return ClipAdmission::Running(Box::new(existing.clone()));
+    }
+    // S7: no new job once shutdown was accepted.
+    if let Some(refusal) = shutdown_refusal(guard) {
+        return ClipAdmission::Refused(refusal);
+    }
+    if guard.busy {
+        return ClipAdmission::Refused(guard.busy_refusal(CLIP_BUSY_ERROR));
+    }
+    // The case may have been switched since the caller's snapshot.
+    if guard.case_dir.as_deref() != Some(case_dir) {
+        return ClipAdmission::Refused("케이스가 바뀌었습니다 — 다시 시도하십시오.".to_string());
+    }
+    if guard
+        .clip_jobs
+        .iter()
+        .filter(|job| job.state == "running")
+        .count()
+        >= MAX_RUNNING_CLIP_JOBS
+    {
+        return ClipAdmission::Refused(
+            "동시에 진행 중인 클립 내보내기·이어붙이기가 너무 많습니다 — 하나가 끝난 뒤 다시 시도하십시오."
+                .to_string(),
+        );
+    }
+    ClipAdmission::New
 }
 
 /// A running (not cancel-pending) job with `key`, or a finished one whose clip is still on disk
@@ -735,16 +759,9 @@ pub(crate) fn join_check_with_tools(
     state: &SharedState,
     tools: &crate::join::Tools,
 ) -> String {
-    let (case_dir, busy) = {
-        let guard = state_lock(state);
-        (
-            guard.case_dir.clone(),
-            guard.busy.then(|| guard.busy_refusal(CLIP_BUSY_ERROR)),
-        )
-    };
-    let Some(case_dir) = case_dir else {
-        return "{\"ok\":false,\"error\":\"먼저 케이스를 열거나 분석을 실행하십시오.\"}"
-            .to_string();
+    let (case_dir, busy) = match open_case_and_busy(state) {
+        Ok(open) => open,
+        Err(err) => return api_err(&err),
     };
     let parsed = match parse_join_request(&request.body) {
         Ok(parsed) => parsed,
@@ -810,16 +827,9 @@ pub(crate) fn api_join(request: &Request, state: &SharedState) -> String {
 
 /// [`api_join`] parameterised on the CLI executable (tests).
 pub(crate) fn join_with_exe(request: &Request, state: &SharedState, exe: &Path) -> String {
-    let (case_dir, busy) = {
-        let guard = state_lock(state);
-        (
-            guard.case_dir.clone(),
-            guard.busy.then(|| guard.busy_refusal(CLIP_BUSY_ERROR)),
-        )
-    };
-    let Some(case_dir) = case_dir else {
-        return "{\"ok\":false,\"error\":\"먼저 케이스를 열거나 분석을 실행하십시오.\"}"
-            .to_string();
+    let (case_dir, busy) = match open_case_and_busy(state) {
+        Ok(open) => open,
+        Err(err) => return api_err(&err),
     };
     let parsed = match parse_join_request(&request.body) {
         Ok(parsed) => parsed,
@@ -844,35 +854,14 @@ pub(crate) fn join_with_exe(request: &Request, state: &SharedState, exe: &Path) 
     }
     let job = {
         let mut guard = state_lock(state);
-        if let Some(existing) = guard
-            .clip_jobs
-            .iter()
-            .find(|job| job.key == key && job.state == "running" && !job.cancel_requested)
-            .cloned()
-        {
-            drop(guard);
-            return clip_response(&existing, true);
-        }
-        // S7: no new job once shutdown was accepted.
-        if let Some(refusal) = shutdown_refusal(&guard) {
-            return api_err(&refusal);
-        }
-        if guard.busy {
-            return api_err(&guard.busy_refusal(CLIP_BUSY_ERROR));
-        }
-        if guard.case_dir.as_deref() != Some(case_dir.as_path()) {
-            return api_err("케이스가 바뀌었습니다 — 다시 시도하십시오.");
-        }
-        if guard
-            .clip_jobs
-            .iter()
-            .filter(|job| job.state == "running")
-            .count()
-            >= MAX_RUNNING_CLIP_JOBS
-        {
-            return api_err(
-                "동시에 진행 중인 클립 내보내기·이어붙이기가 너무 많습니다 — 하나가 끝난 뒤 다시 시도하십시오.",
-            );
+        match admit_clip_job(&guard, &key, &case_dir) {
+            ClipAdmission::New => {}
+            ClipAdmission::Running(existing) => {
+                // The response stats files: render it after the lock is gone.
+                drop(guard);
+                return clip_response(&existing, true);
+            }
+            ClipAdmission::Refused(refusal) => return api_err(&refusal),
         }
         guard.clip_seq += 1;
         let started_unix = crate::util::now_unix().unwrap_or(0);
@@ -1303,37 +1292,14 @@ pub(crate) fn api_telemetry(request: &Request, state: &SharedState) -> String {
     if id.trim().is_empty() {
         return "{\"ok\":false,\"error\":\"증거 id가 비어 있습니다.\"}".to_string();
     }
-    let selector = if id.starts_with("vid_") {
-        // C12: exact index id, resolved through the index only.
-        if let Err(err) = check_index_video_id(&id) {
-            return api_err(&err);
+    let selector = match playable_selector(request, state, &case_dir, &id) {
+        Ok(selector) => selector,
+        Err(MediaRefusal::Outside) => {
+            return api_err(
+                "색인된 영상 또는 허용된 경로의 파일만 텔레메트리를 추출할 수 있습니다.",
+            );
         }
-        id.clone()
-    } else {
-        let alt = body_value(&request.body, "path").unwrap_or_default();
-        let candidate = PathBuf::from(alt.trim());
-        // A deleted-video candidate not read out of the image yet (an AVI
-        // needing a proxy, a clip export) is read out first.
-        if let Err(err) = crate::lazy_extract::ensure_materialized(&case_dir, &candidate) {
-            return api_err(&format!("이미지에서 영상을 읽지 못했습니다: {err}"));
-        }
-        let roots = state_lock(state).media_roots.clone();
-        // Item 8: a UNC/device path never reaches canonicalize.
-        let allowed = super::http::reject_remote_path(&alt, &roots).is_ok()
-            && candidate
-                .canonicalize()
-                .map(|canonical| {
-                    roots
-                        .iter()
-                        .filter_map(|root| root.canonicalize().ok())
-                        .any(|root| path_is_under(&root, &canonical))
-                })
-                .unwrap_or(false);
-        if !allowed {
-            return "{\"ok\":false,\"error\":\"색인된 영상 또는 허용된 경로의 파일만 텔레메트리를 추출할 수 있습니다.\"}"
-                .to_string();
-        }
-        candidate.to_string_lossy().to_string()
+        Err(MediaRefusal::Other(err)) => return api_err(&err),
     };
     // The artifact is keyed by the record id — the viewer joins
     // DATA.telemetry[sanitized-id], so a path selector must never leak
@@ -1430,6 +1396,47 @@ pub(crate) fn api_transcode_queue(request: &Request, state: &SharedState) -> Str
     }
 }
 
+enum MediaRefusal {
+    /// The path is not inside the approved media roots.
+    Outside,
+    Other(String),
+}
+
+/// What `make-proxy` / `extract-telemetry` is asked to read. A `vid_*` id
+/// is resolved through the index only (C12). Carved / filesystem records
+/// carry non-indexed ids (carve_*, fls_*): for those the viewer also sends
+/// the record's file path, honoured only inside the approved media roots.
+fn playable_selector(
+    request: &Request,
+    state: &SharedState,
+    case_dir: &Path,
+    id: &str,
+) -> Result<String, MediaRefusal> {
+    if id.starts_with("vid_") {
+        check_index_video_id(id).map_err(MediaRefusal::Other)?;
+        return Ok(id.to_string());
+    }
+    let alt = body_value(&request.body, "path").unwrap_or_default();
+    let candidate = PathBuf::from(alt.trim());
+    // A deleted-video candidate not read out of the image yet is read out
+    // first.
+    crate::lazy_extract::ensure_materialized(case_dir, &candidate)
+        .map_err(|err| MediaRefusal::Other(format!("이미지에서 영상을 읽지 못했습니다: {err}")))?;
+    let roots = state_lock(state).media_roots.clone();
+    // Item 8: a UNC/device path never reaches canonicalize.
+    let allowed = super::http::reject_remote_path(&alt, &roots).is_ok()
+        && candidate.canonicalize().is_ok_and(|canonical| {
+            roots
+                .iter()
+                .filter_map(|root| root.canonicalize().ok())
+                .any(|root| path_is_under(&root, &canonical))
+        });
+    if !allowed {
+        return Err(MediaRefusal::Outside);
+    }
+    Ok(candidate.to_string_lossy().to_string())
+}
+
 /// `POST /api/proxy`: return (or lazily generate via `make-proxy`) the
 /// review proxy for an indexed video so the viewer can offer smooth
 /// playback of heavy originals without forcing a full proxy pass.
@@ -1450,41 +1457,12 @@ pub(crate) fn api_proxy(request: &Request, state: &SharedState) -> String {
     if id.trim().is_empty() {
         return "{\"ok\":false,\"error\":\"증거 id가 비어 있습니다.\"}".to_string();
     }
-    // make-proxy resolves vid_* ids and indexed source paths. Carved /
-    // filesystem records carry non-indexed ids (carve_*, fls_*) — for
-    // those the viewer also sends the record's file path, which we only
-    // honor when it sits inside the approved media roots.
-    let selector = if id.starts_with("vid_") {
-        // C12: exact index id, resolved through the index only.
-        if let Err(err) = check_index_video_id(&id) {
-            return api_err(&err);
+    let selector = match playable_selector(request, state, &case_dir, &id) {
+        Ok(selector) => selector,
+        Err(MediaRefusal::Outside) => {
+            return api_err("색인된 영상 또는 허용된 경로의 파일만 프록시로 재생할 수 있습니다.");
         }
-        id.clone()
-    } else {
-        let alt = body_value(&request.body, "path").unwrap_or_default();
-        let candidate = PathBuf::from(alt.trim());
-        // A deleted-video candidate not read out of the image yet (an AVI
-        // needing a proxy, a clip export) is read out first.
-        if let Err(err) = crate::lazy_extract::ensure_materialized(&case_dir, &candidate) {
-            return api_err(&format!("이미지에서 영상을 읽지 못했습니다: {err}"));
-        }
-        let roots = state_lock(state).media_roots.clone();
-        // Item 8: a UNC/device path never reaches canonicalize.
-        let allowed = super::http::reject_remote_path(&alt, &roots).is_ok()
-            && candidate
-                .canonicalize()
-                .map(|canonical| {
-                    roots
-                        .iter()
-                        .filter_map(|root| root.canonicalize().ok())
-                        .any(|root| path_is_under(&root, &canonical))
-                })
-                .unwrap_or(false);
-        if !allowed {
-            return "{\"ok\":false,\"error\":\"색인된 영상 또는 허용된 경로의 파일만 프록시로 재생할 수 있습니다.\"}"
-                .to_string();
-        }
-        candidate.to_string_lossy().to_string()
+        Err(MediaRefusal::Other(err)) => return api_err(&err),
     };
     // D5: proxies are named `proxy_<record id>_<hash8>.mp4` (path-free);
     // the shared lookup prefers those and still finds pre-D5
