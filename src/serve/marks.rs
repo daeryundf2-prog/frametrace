@@ -18,9 +18,19 @@ pub(crate) fn marks_gate() -> MutexGuard<'static, ()> {
 
 const PENDING_MARKS_DIR: &str = "marks-pending";
 
-fn pending_marks_files(case_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(case_dir.join(PENDING_MARKS_DIR)) else {
-        return Vec::new();
+/// The queued bodies in arrival order. No folder = nothing queued; a folder
+/// that cannot be listed is an error, never an empty queue.
+fn pending_marks_files(case_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let dir = case_dir.join(PENDING_MARKS_DIR);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "저장 대기 폴더를 읽지 못했습니다 ({}): {err}",
+                dir.display()
+            ));
+        }
     };
     let mut files: Vec<PathBuf> = entries
         .flatten()
@@ -31,7 +41,7 @@ fn pending_marks_files(case_dir: &Path) -> Vec<PathBuf> {
         .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
         .collect();
     files.sort();
-    files
+    Ok(files)
 }
 
 /// Arrival sequence of a queued file (`<digits>.json`), if its name is one.
@@ -77,9 +87,11 @@ pub(crate) fn claim_queue_file(dir: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("no free queue file name"))
 }
 
-/// Number of queued (accepted but not yet applied) marks imports.
+/// Number of queued (accepted but not yet applied) marks imports. Display
+/// only: a queue that cannot be listed counts as 0 here, and is refused by
+/// every drain ([`drain_pending_marks`]).
 pub(crate) fn pending_marks_count(case_dir: &Path) -> usize {
-    pending_marks_files(case_dir).len()
+    pending_marks_files(case_dir).map_or(0, |files| files.len())
 }
 
 /// Append-only journal of ids a queued (deferred) import could not apply
@@ -105,9 +117,20 @@ fn append_jsonl_lines(path: &Path, lines: &[String]) -> Result<(), String> {
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .map_err(|err| format!("failed to open {}: {err}", path.display()))?;
+    // A crash mid-append leaves a cut last line: end it first, or the next
+    // entry becomes part of it and is lost with it.
+    let mut last = [0u8; 1];
+    let cut = file.seek(SeekFrom::End(-1)).is_ok()
+        && file.read_exact(&mut last).is_ok()
+        && last != *b"\n";
+    if cut {
+        file.write_all(b"\n")
+            .map_err(|err| format!("failed to append to {}: {err}", path.display()))?;
+    }
     for line in lines {
         file.write_all(line.as_bytes())
             .and_then(|_| file.write_all(b"\n"))
@@ -150,9 +173,8 @@ fn record_queue_conflicts(
     // R5-S11: every new conflict line carries the next journal sequence
     // number — the stable cursor `/api/mark-conflicts?after=` pages by.
     // Callers hold the marks gate, so no other writer appends meanwhile.
-    let mut next_seq = crate::util::read_to_string(&pending_mark_conflicts_path(case_dir))
-        .map(|text| replay_conflict_journal_seq(&text).1)
-        .unwrap_or(0);
+    let mut next_seq =
+        replay_conflict_journal_seq(&String::from_utf8_lossy(&read_conflict_journal(case_dir)?)).1;
     let lines: Vec<String> = outcome
         .conflicts
         .iter()
@@ -300,32 +322,54 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+/// The conflict journal's bytes; empty when there is none. A file that
+/// exists but cannot be read is an error: it is not "no conflicts".
+fn read_conflict_journal(case_dir: &Path) -> Result<Vec<u8>, String> {
+    let path = pending_mark_conflicts_path(case_dir);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(format!(
+            "저장 충돌 기록을 읽지 못했습니다 ({}): {err}",
+            path.display()
+        )),
+    }
+}
+
 /// Unresolved queue conflicts: distinct ids whose last journal entry is a
 /// conflict (not a `resolved` line), in first-seen order. Cached per
 /// journal file size + mtime (R4-B3).
-fn open_queue_conflicts(case_dir: &Path) -> Arc<Vec<OpenQueueConflict>> {
+fn open_queue_conflicts(case_dir: &Path) -> Result<Arc<Vec<OpenQueueConflict>>, String> {
     let path = pending_mark_conflicts_path(case_dir);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return Arc::new(Vec::new());
+    let (len, mtime) = match std::fs::metadata(&path) {
+        Ok(meta) => (meta.len(), meta.modified().ok()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Arc::new(Vec::new()));
+        }
+        Err(err) => {
+            return Err(format!(
+                "저장 충돌 기록을 읽지 못했습니다 ({}): {err}",
+                path.display()
+            ));
+        }
     };
-    let (len, mtime) = (meta.len(), meta.modified().ok());
     let lock = || CONFLICT_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((_, _, _, hit)) = lock()
         .iter()
         .find(|(p, l, m, _)| *p == path && *l == len && *m == mtime)
     {
-        return Arc::clone(hit);
+        return Ok(Arc::clone(hit));
     }
-    let Ok(text) = crate::util::read_to_string(&path) else {
-        return Arc::new(Vec::new());
-    };
+    let bytes = read_conflict_journal(case_dir)?;
+    // Lossy per line: a cut multi-byte character spoils its own line only.
+    let text = String::from_utf8_lossy(&bytes);
     CONFLICT_JOURNAL_PARSES.with(|count| count.set(count.get() + 1));
     let open = Arc::new(replay_conflict_journal(&text));
     // Only cache what the key really describes: a write that landed while
     // this read ran changed size/mtime and must not be cached as this one.
     let unchanged = std::fs::metadata(&path)
         .is_ok_and(|after| after.len() == len && after.modified().ok() == mtime)
-        && text.len() as u64 == len;
+        && bytes.len() as u64 == len;
     if unchanged {
         let mut cache = lock();
         cache.retain(|(p, _, _, _)| *p != path);
@@ -334,7 +378,7 @@ fn open_queue_conflicts(case_dir: &Path) -> Arc<Vec<OpenQueueConflict>> {
         }
         cache.push((path, len, mtime, Arc::clone(&open)));
     }
-    open
+    Ok(open)
 }
 
 /// R4-B3: journal archive — compaction moves every line that no longer
@@ -355,11 +399,8 @@ const CONFLICT_COMPACT_MIN_LINES: usize = 512;
 pub(crate) fn compact_conflict_journal(case_dir: &Path) -> Result<(usize, usize), String> {
     use std::collections::HashMap;
     let path = pending_mark_conflicts_path(case_dir);
-    let text = match crate::util::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
-        Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
-    };
+    let bytes = read_conflict_journal(case_dir)?;
+    let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let parsed: Vec<Option<serde_json::Value>> = lines
         .iter()
@@ -419,10 +460,8 @@ pub(crate) fn compact_conflict_journal(case_dir: &Path) -> Result<(usize, usize)
 
 /// Compacts the journal once it is large and mostly history (R4-B3).
 fn maybe_compact_conflict_journal(case_dir: &Path) -> Result<(), String> {
-    let path = pending_mark_conflicts_path(case_dir);
-    let Ok(text) = crate::util::read_to_string(&path) else {
-        return Ok(());
-    };
+    let bytes = read_conflict_journal(case_dir)?;
+    let text = String::from_utf8_lossy(&bytes);
     let total = text.lines().filter(|l| !l.trim().is_empty()).count();
     if total < CONFLICT_COMPACT_MIN_LINES {
         return Ok(());
@@ -463,14 +502,18 @@ pub(crate) fn page_after(query: &str) -> Option<u64> {
 }
 
 /// Number of unresolved queue conflicts (distinct ids). `/api/finalize`
-/// refuses while it is above zero.
-pub(crate) fn unresolved_queue_conflict_count(case_dir: &Path) -> usize {
-    open_queue_conflicts(case_dir).len()
+/// refuses while it is above zero or unknown.
+pub(crate) fn unresolved_queue_conflict_count(case_dir: &Path) -> Result<usize, String> {
+    Ok(open_queue_conflicts(case_dir)?.len())
 }
 
-/// `/api/status.mark_conflicts`: `{count, ids}` with at most 50 ids.
+/// `/api/status.mark_conflicts`: `{count, ids}` with at most 50 ids, plus
+/// `error` when the journal could not be read (the count is then unknown).
 pub(crate) fn pending_mark_conflicts(case_dir: &Path) -> serde_json::Value {
-    let open = open_queue_conflicts(case_dir);
+    let open = match open_queue_conflicts(case_dir) {
+        Ok(open) => open,
+        Err(err) => return serde_json::json!({"count": 0, "ids": [], "error": err}),
+    };
     serde_json::json!({
         "count": open.len(),
         "ids": open.iter().take(50).map(|entry| entry.id.as_str()).collect::<Vec<_>>(),
@@ -523,10 +566,10 @@ fn mark_conflicts_page_at(
     after: Option<u64>,
 ) -> String {
     let case_dir = state_lock(state).case_dir.clone();
-    let open = case_dir
-        .as_deref()
-        .map(open_queue_conflicts)
-        .unwrap_or_default();
+    let open = match case_dir.as_deref().map(open_queue_conflicts).transpose() {
+        Ok(open) => open.unwrap_or_default(),
+        Err(err) => return api_err(&err),
+    };
     let total = open.len();
     let skip = match after {
         Some(after) => open.iter().take_while(|entry| entry.seq <= after).count(),
@@ -656,7 +699,10 @@ pub(crate) fn marks_pending_json_at(
     after: Option<PendingCursor>,
 ) -> serde_json::Value {
     use std::collections::HashMap;
-    let files = pending_marks_files(case_dir);
+    let files = match pending_marks_files(case_dir) {
+        Ok(files) => files,
+        Err(err) => return serde_json::json!({"ok": false, "error": err}),
+    };
     let mut order: Vec<(PendingCursor, String)> = Vec::new();
     let mut entries: HashMap<String, serde_json::Map<String, serde_json::Value>> = HashMap::new();
     let mut unreadable: Vec<serde_json::Value> = Vec::new();
@@ -818,7 +864,10 @@ fn resolve_queue_conflicts(
     if outcome.applied.is_empty() || !pending_mark_conflicts_path(case_dir).is_file() {
         return;
     }
-    let open = open_queue_conflicts(case_dir);
+    // Unreadable: nothing is resolved, and finalize refuses meanwhile.
+    let Ok(open) = open_queue_conflicts(case_dir) else {
+        return;
+    };
     if open.is_empty() {
         return;
     }
@@ -851,8 +900,31 @@ fn resolve_queue_conflicts(
     }
 }
 
+/// How long a drain waits for an applied queue file another program holds.
+const QUEUE_REMOVAL_BUDGET: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: removing an applied queue file fails, as while an
+    /// antivirus or indexer holds the fresh file.
+    pub(crate) static FAIL_QUEUE_REMOVAL: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn remove_queue_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_QUEUE_REMOVAL.with(|fail| fail.get()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected: file in use",
+        ));
+    }
+    std::fs::remove_file(path)
+}
+
 /// Applies every queued marks import in arrival order. A file is removed
-/// only after its import committed, so a failure leaves it queued. Ids a
+/// only after its import committed, so a failure leaves it queued; one that
+/// cannot be removed is an error. Ids a
 /// queued v2 body could no longer apply (the case moved on) are journaled
 /// in `marks-pending/conflicts.jsonl` with the client's original entry —
 /// never dropped — and surfaced through `/api/status.mark_conflicts`. The
@@ -860,7 +932,7 @@ fn resolve_queue_conflicts(
 pub(crate) fn drain_pending_marks(state: &SharedState, case_dir: &Path) -> Result<usize, String> {
     let mut applied = 0;
     let mut conflicts = 0usize;
-    for path in pending_marks_files(case_dir) {
+    for path in pending_marks_files(case_dir)? {
         let outcome = crate::cli::handlers::import_marks_quiet(case_dir, &path)
             .map_err(|err| format!("대기 중이던 마크 반영 실패 ({}): {err}", path.display()))?;
         // The journal is written BEFORE the queued file goes, so a crash in
@@ -876,9 +948,22 @@ pub(crate) fn drain_pending_marks(state: &SharedState, case_dir: &Path) -> Resul
             .and_then(|marks| marks.base_revisions);
         resolve_queue_conflicts(case_dir, &outcome, bases.as_ref());
         conflicts += outcome.conflicts.len();
-        let _ = std::fs::remove_file(&path);
         applied += 1;
         state_lock(state).marks_epoch += 1;
+        // Left behind, this body would be applied again over a newer save
+        // of the same window. Failing here keeps new saves out (the viewer
+        // holds and retries them) until the file is gone.
+        crate::package::retry_within(
+            QUEUE_REMOVAL_BUDGET,
+            &mut || remove_queue_file(&path),
+            &|err| err.kind() == std::io::ErrorKind::NotFound,
+        )
+        .map_err(|err| {
+            format!(
+                "반영을 마친 저장 대기 파일을 지우지 못했습니다 ({}): {err} — 백신 등 다른 프로그램이 파일을 놓으면 자동으로 다시 저장됩니다.",
+                path.display()
+            )
+        })?;
     }
     if applied > 0 {
         state_lock(state).logs.push(format!(

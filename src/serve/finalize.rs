@@ -350,7 +350,14 @@ pub(crate) fn finalize_with_exe(
     }
     // §10.2: a queued save that met another window's change is an open
     // decision — sealing now would sign one side of it unseen.
-    let open_conflicts = unresolved_queue_conflict_count(case_dir);
+    let open_conflicts = match unresolved_queue_conflict_count(case_dir) {
+        Ok(count) => count,
+        Err(err) => {
+            return api_err(&format!(
+                "최종화 차단: 해결하지 않은 저장 충돌이 있는지 확인할 수 없습니다 — {err}"
+            ));
+        }
+    };
     if open_conflicts > 0 {
         return api_err(&format!(
             "최종화 차단: 저장 충돌 {open_conflicts}건을 먼저 해결하십시오 (뷰어의 충돌 목록에서 서버 값 또는 내 값을 선택해 저장)."

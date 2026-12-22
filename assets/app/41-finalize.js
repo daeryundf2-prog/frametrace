@@ -1108,6 +1108,7 @@ async function finLateBlocker() {
   const st = await jgetSoft("/api/status");
   if (!st || st.ok === false || st.malformed) return "서버 상태를 확인할 수 없습니다.";
   if (Number(st.pending_marks) > 0) return `저장 대기 마크 ${Number(st.pending_marks)}건이 아직 케이스에 반영되지 않았습니다.`;
+  if (st.mark_conflicts && st.mark_conflicts.error) return `저장 충돌이 있는지 확인할 수 없습니다 — ${st.mark_conflicts.error}`;
   if (st.mark_conflicts && Number(st.mark_conflicts.count) > 0) return `해결하지 않은 저장 충돌 ${Number(st.mark_conflicts.count)}건이 있습니다.`;
   if (st.busy) return st.busy_kind === "tool-install" ? "도구 설치가 진행 중입니다 — 끝난 뒤 다시 시도하십시오." : "다른 작업이 진행 중입니다.";
   return viewerSays();
