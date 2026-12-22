@@ -136,6 +136,14 @@ a.h-mi:focus-visible, button.h-mi:focus-visible { outline-offset: -2px; }
 #blkEvidence > .pathrow input { height: 40px; font-size: var(--fs-md); }
 #blkEvidence > .pathrow button { min-height: 40px; }
 #inputCard input[type="text"]:focus-visible { outline: var(--focus-ring); outline-offset: 0; border-color: var(--accent); }
+/* Plugged-in memory cards (83-cards.js) */
+.hc-list { display: grid; gap: 6px; margin: 0 0 10px; padding: 0; list-style: none; }
+.hc-list[hidden] { display: none; }
+.hc-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding: 8px 12px; border: 1px solid var(--accent); border-radius: var(--radius); background: var(--accent-soft); }
+.hc-main { flex: 1 1 260px; min-width: 0; display: flex; flex-wrap: wrap; gap: 0 8px; align-items: baseline; }
+.hc-meta { color: var(--text); font-size: var(--fs-sm); }
+.hc-acts { display: flex; gap: 6px; }
+.hc-acts button { min-height: 36px; }
 .srcline { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .srcline:not(:has(:not([hidden]):not(:empty))) { display: none; }
 .kindchip { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 0 10px; border-radius: var(--h-pill); background: var(--original-bg); color: var(--original-fg); font-size: var(--fs-xs); font-weight: 600; }
