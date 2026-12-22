@@ -33,7 +33,8 @@ pub(super) fn refine_extent(
     match hit.signature.as_str() {
         "mp4-ftyp" => mp4_extent(source, hit.offset, span),
         "riff-avi" => riff_extent(source, hit.offset, span),
-        "mpegts-sync" => ts_extent(source, hit.offset, span),
+        "mpegts-sync" => ts_extent(source, hit.offset, span, 188, 0),
+        "m2ts-sync" => ts_extent(source, hit.offset, span, 192, 4),
         "dahua-dhav" => dav_extent(source, hit.offset, span),
         "mpeg-ps" => ps_extent(source, hit.offset, span),
         "jpeg" => jpeg_extent(source, hit.offset, span),
@@ -540,11 +541,18 @@ pub(super) fn riff_extent(source: &Path, start: u64, span: u64) -> (u64, String)
     )
 }
 
-/// MPEG-TS extent = the contiguous run of 188-byte packets each starting
-/// with the 0x47 sync byte. The run ends at the first desync — for a
-/// fragmented recording that is the fragment's end, not the file's, and
-/// the note says so rather than implying a complete recovery.
-pub(super) fn ts_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
+/// MPEG-TS extent = the contiguous run of `stride`-byte packets each
+/// carrying the 0x47 sync byte at `sync_at` (188/0 for plain TS, 192/4
+/// for BDAV/M2TS). The run ends at the first desync — for a fragmented
+/// recording that is the fragment's end, not the file's, and the note
+/// says so rather than implying a complete recovery.
+pub(super) fn ts_extent(
+    source: &Path,
+    start: u64,
+    span: u64,
+    stride: usize,
+    sync_at: usize,
+) -> (u64, String) {
     let fallback = || {
         (
             span,
@@ -561,9 +569,10 @@ pub(super) fn ts_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
     let mut cursor = start;
     let mut buf = vec![0u8; 256 * 1024];
     while cursor < hard_end {
-        // Reads stay packet-aligned so buf[i] at i%188==0 is always a
+        // Reads stay packet-aligned so buf[i] at i%stride==0 is always a
         // packet boundary position.
-        let want = (((hard_end - cursor) / 188) as usize).min(buf.len() / 188) * 188;
+        let want =
+            (((hard_end - cursor) / stride as u64) as usize).min(buf.len() / stride) * stride;
         if want == 0 {
             break;
         }
@@ -574,19 +583,19 @@ pub(super) fn ts_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
             break;
         }
         let mut i = 0usize;
-        while i < read {
-            if buf[i] != 0x47 {
+        while i + sync_at < read {
+            if buf[i + sync_at] != 0x47 {
                 let rel = cursor + i as u64 - start;
                 return (
                     cursor + i as u64 - start,
                     format!(
                         "TS sync lost at +{} after {} contiguous packets — contiguous fragment end (possible fragmentation).",
                         rel,
-                        rel / 188
+                        rel / stride as u64
                     ),
                 );
             }
-            i += 188;
+            i += stride;
         }
         cursor += read as u64;
     }
