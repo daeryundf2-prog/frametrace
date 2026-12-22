@@ -978,23 +978,7 @@ pub(crate) fn record_proxy_paths(
         let Some(output) = text(&item, "output_path").filter(|path| !path.is_empty()) else {
             continue;
         };
-        let offset = item
-            .get("partition_offset")
-            .filter(|value| !value.is_null())
-            .map(|value| match value {
-                serde_json::Value::String(text) => text.clone(),
-                other => other.to_string(),
-            })
-            .unwrap_or_else(|| "0".to_string());
-        let inode = item
-            .get("inode")
-            .filter(|value| !value.is_null() && value.as_str() != Some(""))
-            .map(|value| match value {
-                serde_json::Value::String(text) => text.clone(),
-                other => other.to_string(),
-            })
-            .unwrap_or_else(|| output.clone());
-        let id = format!("inode:{offset}:{inode}");
+        let id = crate::tsk::recovered_record_id(&item);
         let source = crate::util::resolve_case_artifact_path(case_dir, &output);
         consider(&id, Some(source), Some(&output));
     }

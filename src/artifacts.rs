@@ -311,19 +311,7 @@ pub fn artifact_record_id(case_dir: &Path, selector: &str, source_path: &Path) -
         if let Some(output) = text(entry, "output_path")
             && same_file(&output)
         {
-            let offset = entry
-                .get("partition_offset")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let inode = entry
-                .get("inode")
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| v.to_string())
-                })
-                .unwrap_or_default();
-            return format!("inode:{offset}:{inode}");
+            return crate::tsk::recovered_record_id(entry);
         }
     }
     for entry in log_entries("artifacts/joined/join-log.jsonl").iter().rev() {
