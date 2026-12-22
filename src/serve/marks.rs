@@ -911,6 +911,8 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+/// Deletes a queue file whose marks are stored, waiting a moment for another
+/// program that holds it. The caller holds the marks gate.
 fn remove_queue_file(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if FAIL_QUEUE_REMOVAL.with(|fail| fail.get()) {
@@ -919,7 +921,11 @@ fn remove_queue_file(path: &Path) -> std::io::Result<()> {
             "injected: file in use",
         ));
     }
-    std::fs::remove_file(path)
+    crate::package::retry_within(
+        QUEUE_REMOVAL_BUDGET,
+        &mut || std::fs::remove_file(path),
+        &|err| err.kind() == std::io::ErrorKind::NotFound,
+    )
 }
 
 /// Applies every queued marks import in arrival order. A file is removed
@@ -953,12 +959,7 @@ pub(crate) fn drain_pending_marks(state: &SharedState, case_dir: &Path) -> Resul
         // Left behind, this body would be applied again over a newer save
         // of the same window. Failing here keeps new saves out (the viewer
         // holds and retries them) until the file is gone.
-        crate::package::retry_within(
-            QUEUE_REMOVAL_BUDGET,
-            &mut || remove_queue_file(&path),
-            &|err| err.kind() == std::io::ErrorKind::NotFound,
-        )
-        .map_err(|err| {
+        remove_queue_file(&path).map_err(|err| {
             format!(
                 "반영을 마친 저장 대기 파일을 지우지 못했습니다 ({}): {err} — 백신 등 다른 프로그램이 파일을 놓으면 자동으로 다시 저장됩니다.",
                 path.display()
