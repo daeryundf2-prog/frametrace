@@ -1,6 +1,6 @@
 # Third-party notices
 
-FrameTrace itself is MIT-licensed (see `LICENSE`). Neither this repository nor
+FrameTrace itself is company-owned code, all rights reserved. Neither this repository nor
 the Windows package built by `scripts/make-portable.ps1` contains any
 third-party executable: no FFmpeg, no libewf, no Sleuth Kit, no deepfake-lens
 (`make-portable.ps1` bundles no tool and refuses to run while `tools/bin` or
