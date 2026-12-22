@@ -34,7 +34,7 @@ pub(super) fn scan_progress_line(
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"scan\":{{\"offset\":{offset},\"embedded_until\":{},\"annexb_next_emit\":{},\"chain_until\":{},\"ps_expect\":{},\"ps_seen_until\":{},\"segment_start\":{},\"image_hits\":{},\"image_limit_reached\":{},\"new_spans\":[{spans_json}],\"new_hits\":[{hits_json}]}}}}",
+        "{{\"scan\":{{\"offset\":{offset},\"embedded_until\":{},\"annexb_next_emit\":{},\"chain_until\":{},\"ps_expect\":{},\"ps_seen_until\":{},\"segment_start\":{},\"image_hits\":{},\"image_limit_reached\":{},\"mp4_expect\":{},\"mp4_seen_until\":{},\"mp4_seen\":{},\"new_spans\":[{spans_json}],\"new_hits\":[{hits_json}]}}}}",
         suppress.embedded_until,
         suppress.annexb_next_emit,
         suppress.chain_until,
@@ -42,7 +42,10 @@ pub(super) fn scan_progress_line(
         suppress.ps_seen_until,
         suppress.segment_start,
         suppress.image_hits,
-        suppress.image_limit_reached
+        suppress.image_limit_reached,
+        suppress.mp4_expect,
+        suppress.mp4_seen_until,
+        suppress.mp4_seen
     )
 }
 
@@ -215,6 +218,12 @@ pub(super) fn validation_note_for_signature(signature: &str) -> &'static str {
         "mp4-ftyp" => {
             "MP4 ftyp signature found and carved contiguously; verify moov/mdat structure and playback before reporting as recovered."
         }
+        "mp4-moov" => {
+            "MP4 without an ftyp box, anchored on its moov (QuickTime-style layout, or the ftyp cluster was overwritten); carved along the box structure — verify playback before reporting as recovered."
+        }
+        "mp4-mdat" => {
+            "MP4 without an ftyp box, anchored on its mdat with the moov after it (mdat-first camera layout); carved along the box structure — verify playback before reporting as recovered."
+        }
         "riff-avi" => {
             "RIFF AVI signature found and carved contiguously; verify AVI index/playback before reporting as recovered."
         }
@@ -338,6 +347,13 @@ pub(super) fn scan_buffer(
 /// max_bytes truncation note.
 const PS_SEGMENT_MARGIN: u64 = 256 * 1024;
 
+/// Whether a chain being followed expects its next unit at `absolute`
+/// (`expect` 0 means no chain; offset 0 can never be expected since a
+/// chain starts before the unit it expects).
+fn chain_expects(expect: u64, absolute: u64) -> bool {
+    expect != 0 && expect == absolute
+}
+
 /// Header length of an MPEG program-stream pack starting at `at`, when the
 /// bytes there form one: MPEG-2 (`01` marker, 14 bytes + stuffing) or
 /// MPEG-1 (`0010` marker, 12 bytes). `None` when they do not; `Err(())`
@@ -403,8 +419,115 @@ pub(super) fn scan_buffer_state(
             extension: extension.to_string(),
             nested_in,
         };
-        if index >= 4 && scan.get(index..index + 4) == Some(b"ftyp") {
-            push_hit(hits, container_hit(absolute - 4, "mp4-ftyp", "mp4"));
+        // MP4: an ftyp box is always a candidate. The top-level box chain
+        // is then followed at scan time (`mp4_expect` is where the next
+        // box header is due, like the PS chain), so the file's own moov
+        // and mdat are not candidates and fragment signatures inside its
+        // boxes are payload. A file without ftyp (QuickTime-style layout,
+        // or a head whose ftyp cluster is gone) is anchored on a `moov`
+        // whose first child is the mandatory mvhd (108 or 120 bytes) or
+        // on an `mdat` box; the mdat anchor is weak (four bytes of
+        // entropy) and is kept at carve time only when the box walk from
+        // it reaches a moov. The chain ends before a box that starts
+        // another file (second moov, ftyp, or mdat after moov and mdat
+        // unless moof made the file fragmented): that box is a fresh
+        // anchor.
+        if absolute >= suppress.mp4_seen_until
+            && let Some(typ) = scan.get(index + 4..index + 8)
+            && typ.iter().all(|b| (0x20..=0x7e).contains(b))
+        {
+            let size32 = u32::from_be_bytes([
+                scan[index],
+                scan[index + 1],
+                scan[index + 2],
+                scan[index + 3],
+            ]);
+            // Declared box size when the chain can follow it: 64-bit sizes
+            // need 8 more bytes (the overlap sees them next time), size 0
+            // ("to end of file") and sizes past the claim cap end the chain.
+            let size = match size32 {
+                0 => Some(None),
+                1 => scan.get(index + 8..index + 16).map(|b| {
+                    let large = u64::from_be_bytes(b.try_into().unwrap());
+                    (16..=MAX_RIFF_CLAIM_BYTES)
+                        .contains(&large)
+                        .then_some(large)
+                }),
+                s if u64::from(s) <= MAX_RIFF_CLAIM_BYTES => Some(Some(u64::from(s))),
+                _ => Some(None),
+            };
+            if let Some(size) = size {
+                let at_expect = chain_expects(suppress.mp4_expect, absolute);
+                let seen = suppress.mp4_seen;
+                let another_file = match typ {
+                    b"ftyp" => seen != 0,
+                    b"moov" => seen & MP4_SEEN_MOOV != 0,
+                    b"mdat" => {
+                        seen & (MP4_SEEN_MOOV | MP4_SEEN_MDAT) == (MP4_SEEN_MOOV | MP4_SEEN_MDAT)
+                            && seen & MP4_SEEN_MOOF == 0
+                    }
+                    _ => false,
+                };
+                let continues = at_expect && !another_file && (size32 >= 8 || size32 <= 1);
+                let anchor = match typ {
+                    b"ftyp" => Some("mp4-ftyp"),
+                    b"moov"
+                        if scan.get(index + 12..index + 16) == Some(b"mvhd")
+                            && size.is_some_and(|s| s >= 16)
+                            && scan
+                                .get(index + 8..index + 12)
+                                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                                .is_some_and(|mvhd| mvhd == 108 || mvhd == 120) =>
+                    {
+                        Some("mp4-moov")
+                    }
+                    b"mdat" if size32 == 1 || size32 >= 16 => Some("mp4-mdat"),
+                    _ => None,
+                };
+                if continues {
+                    suppress.mp4_seen_until = absolute + 1;
+                    match size {
+                        Some(size) => {
+                            suppress.mp4_expect = absolute + size;
+                            suppress.chain_until = suppress.chain_until.max(absolute + size);
+                        }
+                        None => suppress.mp4_expect = 0,
+                    }
+                    suppress.mp4_seen |= match typ {
+                        b"moov" => MP4_SEEN_MOOV,
+                        b"mdat" => MP4_SEEN_MDAT,
+                        b"moof" => MP4_SEEN_MOOF,
+                        _ => 0,
+                    };
+                } else if let Some(signature) = anchor {
+                    push_hit(hits, container_hit(absolute, signature, "mp4"));
+                    suppress.mp4_seen_until = absolute + 1;
+                    suppress.mp4_seen = match typ {
+                        b"ftyp" => MP4_SEEN_FTYP,
+                        b"moov" => MP4_SEEN_MOOV,
+                        _ => MP4_SEEN_MDAT,
+                    };
+                    match size {
+                        Some(size) => {
+                            suppress.mp4_expect = absolute + size;
+                            suppress.chain_until = suppress.chain_until.max(absolute + size);
+                        }
+                        None => suppress.mp4_expect = 0,
+                    }
+                } else if at_expect {
+                    // A box that starts another file but is no anchor
+                    // (free, skip...): the chain ends here.
+                    suppress.mp4_seen_until = absolute + 1;
+                    suppress.mp4_expect = 0;
+                    suppress.mp4_seen = 0;
+                }
+            }
+        } else if absolute >= suppress.mp4_seen_until
+            && chain_expects(suppress.mp4_expect, absolute)
+        {
+            // Where a box header was due there is none: the chain ended.
+            suppress.mp4_expect = 0;
+            suppress.mp4_seen = 0;
         }
         // A RIFF header re-seen in the chunk overlap is the one that opened
         // its own span — never a hit nested inside itself.
@@ -502,7 +625,7 @@ pub(super) fn scan_buffer_state(
             && absolute >= suppress.ps_seen_until
             && let Some(&stream_id) = scan.get(index + 3)
         {
-            let at_expect = absolute == suppress.ps_expect;
+            let at_expect = chain_expects(suppress.ps_expect, absolute);
             if stream_id == 0xBA {
                 match ps_pack_header_len(scan, index) {
                     // The header runs past this buffer: the next chunk's
@@ -639,22 +762,36 @@ pub(super) fn scan_buffer_state(
         // consecutive anchors within ANNEXB_COALESCE_BYTES are one
         // stream — a mid-run anchor can never yield a distinct artifact
         // because every anchor's extent runs to the next container hit.
-        if scan.get(index..index + 4) == Some(&[0, 0, 0, 1][..])
+        //
+        // Start codes come in two lengths: 00 00 00 01 and 00 00 01 (TS
+        // muxers and some recorders write the short form everywhere). A
+        // short code is one only when the byte before it is not 00,
+        // otherwise it is the tail of a long one already handled.
+        let long_code = scan.get(index..index + 4) == Some(&[0, 0, 0, 1][..]);
+        let short_code = !long_code
+            && scan.get(index..index + 3) == Some(&[0, 0, 1][..])
+            && (if index > 0 {
+                scan[index - 1] != 0
+            } else {
+                overlap_len == 0
+            });
+        if (long_code || short_code)
             && absolute >= suppress.embedded_until
             && absolute >= suppress.chain_until
             && absolute >= suppress.annexb_next_emit
         {
-            let nal = scan.get(index + 4).copied().unwrap_or(0);
+            let code_len = if long_code { 4 } else { 3 };
+            let nal = scan.get(index + code_len).copied().unwrap_or(0);
             let (signature, extension) = match nal {
                 0x67 => ("h264-annexb", "h264"),
                 0x40 | 0x42 => ("h265-annexb", "h265"),
                 _ => ("", ""),
             };
             if !signature.is_empty() {
-                let lookahead_end = (index + 517).min(scan.len());
+                let lookahead_end = (index + code_len + 513).min(scan.len());
                 let has_second = scan
-                    .get(index + 5..lookahead_end)
-                    .map(|tail| tail.windows(4).any(|w| w == [0, 0, 0, 1]))
+                    .get(index + code_len + 1..lookahead_end)
+                    .map(|tail| tail.windows(3).any(|w| w == [0, 0, 1]))
                     .unwrap_or(false);
                 if has_second {
                     push_hit(

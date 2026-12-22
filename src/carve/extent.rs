@@ -31,7 +31,7 @@ pub(super) fn refine_extent(
 ) -> (u64, String) {
     let span = available.min(max_bytes);
     match hit.signature.as_str() {
-        "mp4-ftyp" => mp4_extent(source, hit.offset, span),
+        "mp4-ftyp" | "mp4-moov" | "mp4-mdat" => mp4_extent(source, hit.offset, span),
         "riff-avi" => riff_extent(source, hit.offset, span),
         "mpegts-sync" => ts_extent(source, hit.offset, span, 188, 0),
         "m2ts-sync" => ts_extent(source, hit.offset, span, 192, 4),
@@ -45,12 +45,24 @@ pub(super) fn refine_extent(
     }
 }
 
+/// Whether the box walk from an `mdat` anchor reaches a `moov`: what
+/// makes an mdat-first file a container worth carving as one (an mdat
+/// with no moov behind it is frames only, the frame-run scan's job).
+pub(super) fn mdat_anchor_has_moov(source: &Path, start: u64, span: u64) -> bool {
+    mp4_top_boxes(source, start, span)
+        .iter()
+        .any(|b| &b.typ == b"moov")
+}
+
 /// Walk MP4 box structure from `start`: each box is size(u32be)+type(4cc),
 /// size==1 means a 64-bit largesize, size==0 means "to EOF". Three
 /// outcomes: a clean end on a box boundary (structural completeness), a
 /// box whose declared size overruns the span (truncated tail — possible
 /// fragmentation), or a position that fails to parse as a box (the
 /// fragment gap — bytes beyond belong to other data and are excluded).
+/// Adjacent files without ftyp tile seamlessly, so the walk also ends
+/// before a second `moov`, a second `ftyp`, or an `mdat` after both moov
+/// and mdat were seen (unless `moof` made the file fragmented).
 pub(super) fn mp4_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
     let fallback = || {
         (
@@ -67,6 +79,7 @@ pub(super) fn mp4_extent(source: &Path, start: u64, span: u64) -> (u64, String) 
     let mut saw_ftyp = false;
     let mut saw_moov = false;
     let mut saw_mdat = false;
+    let mut saw_moof = false;
     loop {
         if cursor == hard_end {
             return (
@@ -128,11 +141,32 @@ pub(super) fn mp4_extent(source: &Path, start: u64, span: u64) -> (u64, String) 
                 ),
             );
         }
+        let another_file = match typ {
+            b"ftyp" => saw_ftyp || saw_moov || saw_mdat,
+            b"moov" => saw_moov,
+            b"mdat" => saw_mdat && saw_moov && !saw_moof,
+            _ => false,
+        };
+        if another_file && boxes > 0 {
+            return (
+                cursor - start,
+                format!(
+                    "MP4 top-level boxes end at +{} where a second '{}' box begins — the next file's (adjacent MP4 without ftyp); {} boxes{}{}{}. Only box headers were checked.",
+                    cursor - start,
+                    String::from_utf8_lossy(typ),
+                    boxes,
+                    if saw_ftyp { ", ftyp" } else { "" },
+                    if saw_moov { ", moov" } else { "" },
+                    if saw_mdat { ", mdat" } else { "" },
+                ),
+            );
+        }
         boxes += 1;
         match typ {
             b"ftyp" => saw_ftyp = true,
             b"moov" => saw_moov = true,
             b"mdat" => saw_mdat = true,
+            b"moof" => saw_moof = true,
             _ => {}
         }
         let next = cursor.saturating_add(size);

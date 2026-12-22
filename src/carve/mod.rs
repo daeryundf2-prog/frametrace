@@ -70,10 +70,18 @@ const CHECKPOINT_CHUNK_INTERVAL: usize = 64;
 /// from flooding with redundant anchors inside contiguous stream data.
 const ANNEXB_COALESCE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Upper bound on the span a single RIFF header may claim for
-/// embedded-payload suppression — a corrupt/false header cannot
-/// blind the fragment scan beyond this.
+/// Upper bound on the span a single RIFF header or MP4 box header may
+/// claim for embedded-payload suppression — a corrupt/false header
+/// cannot blind the fragment scan beyond this.
 const MAX_RIFF_CLAIM_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Top-level boxes the scan-time MP4 chain has seen (`ScanSuppress::
+/// mp4_seen`): a second moov, a second ftyp, or an mdat after both moov
+/// and mdat (without moof) starts another file.
+const MP4_SEEN_FTYP: u8 = 1;
+const MP4_SEEN_MOOV: u8 = 2;
+const MP4_SEEN_MDAT: u8 = 4;
+const MP4_SEEN_MOOF: u8 = 8;
 
 /// Scan-time suppression state for fragment-prone signatures (Annex-B
 /// anchors, JPEG SOIs). Carve-time suppression cannot run during the
@@ -113,6 +121,12 @@ struct ScanSuppress {
     /// past it gets another hit so long recordings are carved in
     /// consecutive --max-bytes pieces.
     segment_start: u64,
+    /// Absolute offset where the MP4 top-level box chain expects its next
+    /// box header (0: none), the positions already judged, and the
+    /// MP4_SEEN_* flags of the boxes seen in the chain so far.
+    mp4_expect: u64,
+    mp4_seen_until: u64,
+    mp4_seen: u8,
 }
 
 /// Scan-time limits derived from the options.
@@ -521,6 +535,9 @@ pub fn carve_file(
             ps_expect: prior.ps_expect,
             ps_seen_until: prior.ps_seen_until,
             segment_start: prior.segment_start,
+            mp4_expect: prior.mp4_expect,
+            mp4_seen_until: prior.mp4_seen_until,
+            mp4_seen: prior.mp4_seen,
         },
         &ScanRules::from_options(options),
         &mut checkpoint,
@@ -581,6 +598,34 @@ pub fn carve_file(
     // file's payload — suppress them instead of shredding one file into
     // fragments. Container signatures are never suppressed.
     let mut covered_until = 0u64;
+    // An mdat anchor is a container only when a moov follows it (within
+    // the room to the next container hit, not capped by max_bytes: the
+    // probe only reads box headers). Others are dropped here, before
+    // they could bound a neighbour's extent.
+    let bounds = next_bounds(&hits, source_size);
+    let mut dropped_mdat: Vec<u64> = Vec::new();
+    let hits: Vec<CarveHit> = hits
+        .into_iter()
+        .zip(bounds)
+        .filter(|(hit, bound)| {
+            if hit.signature != "mp4-mdat" {
+                return true;
+            }
+            let keep = mdat_anchor_has_moov(&source_path, hit.offset, bound - hit.offset);
+            if !keep {
+                dropped_mdat.push(hit.offset);
+            }
+            keep
+        })
+        .map(|(hit, _)| hit)
+        .collect();
+    if !dropped_mdat.is_empty() {
+        warnings.push(format!(
+            "{} mdat anchor(s) without a following moov were not carved as MP4 containers (offset(s) {}); their frames, if any, are only recoverable headerless",
+            dropped_mdat.len(),
+            offset_list(&dropped_mdat)
+        ));
+    }
     let next_bound = next_bounds(&hits, source_size);
     let replayed_ids: std::collections::HashSet<String> = carved_map
         .values()
@@ -594,7 +639,7 @@ pub fn carve_file(
     // large image has thousands of signatures without a parseable unit.
     let mut tiny_skipped: Vec<u64> = Vec::new();
     for (index, hit) in hits.iter().enumerate() {
-        if is_fragment_sig(&hit.signature) && hit.offset < covered_until {
+        if skipped_when_covered(&hit.signature) && hit.offset < covered_until {
             continue;
         }
         let available = next_bound[index].saturating_sub(hit.offset);
@@ -827,29 +872,59 @@ fn is_fragment_sig(signature: &str) -> bool {
     signature.ends_with("-annexb") || signature == "jpeg"
 }
 
+/// MP4 boxes anchored without an ftyp: an MP4's own moov and mdat are
+/// hits too, so they never bound another MP4 hit (the box walk finds the
+/// file's end) and are skipped when the MP4 before them covers them.
+fn is_mp4_anchor(signature: &str) -> bool {
+    signature == "mp4-moov" || signature == "mp4-mdat"
+}
+
+fn is_mp4_sig(signature: &str) -> bool {
+    signature == "mp4-ftyp" || is_mp4_anchor(signature)
+}
+
+/// Hits that are the payload of an earlier candidate whose extent
+/// reaches past them.
+fn skipped_when_covered(signature: &str) -> bool {
+    is_fragment_sig(signature) || is_mp4_anchor(signature)
+}
+
 /// For every hit, the offset its extent may run to: the next container
-/// signature (fragment anchors never truncate a span), skipping
-/// container signatures nested inside THIS hit's RIFF span (E3) — those
-/// are candidates of their own, not the AVI's end — or `source_size`.
-/// One backward pass plus one hop per nested hit: linear in the hits.
+/// signature (fragment anchors never truncate a span; moov/mdat anchors
+/// never truncate an MP4), skipping container signatures nested inside
+/// THIS hit's RIFF span (E3) — those are candidates of their own, not
+/// the AVI's end — or `source_size`. Two backward passes plus one hop
+/// per nested hit: linear in the hits.
 fn next_bounds(hits: &[CarveHit], source_size: u64) -> Vec<u64> {
-    // next_container[i] = index of the first container hit after i.
+    // next_container[i] = first container hit after i;
+    // next_hard[i] = the same without moov/mdat anchors (for MP4 hits).
     let mut next_container = vec![None::<usize>; hits.len()];
-    let mut following = None;
+    let mut next_hard = vec![None::<usize>; hits.len()];
+    let (mut following, mut following_hard) = (None, None);
     for index in (0..hits.len()).rev() {
         next_container[index] = following;
-        if !is_fragment_sig(&hits[index].signature) {
+        next_hard[index] = following_hard;
+        let signature = hits[index].signature.as_str();
+        if !is_fragment_sig(signature) {
             following = Some(index);
+            if !is_mp4_anchor(signature) {
+                following_hard = Some(index);
+            }
         }
     }
     hits.iter()
         .enumerate()
         .map(|(index, hit)| {
-            let mut candidate = next_container[index];
+            let chain = if is_mp4_sig(&hit.signature) {
+                &next_hard
+            } else {
+                &next_container
+            };
+            let mut candidate = chain[index];
             while let Some(at) = candidate
                 && hits[at].nested_in == Some(hit.offset)
             {
-                candidate = next_container[at];
+                candidate = chain[at];
             }
             candidate.map_or(source_size, |at| hits[at].offset)
         })

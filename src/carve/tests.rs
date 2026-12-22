@@ -1436,6 +1436,13 @@ fn mpeg_ps_chain_is_one_candidate_not_one_per_pack() {
         .collect();
     assert_eq!(ps, vec![start, second], "{hits:?}");
     assert!(hits.iter().all(|h| !h.signature.ends_with("-annexb")));
+    // A stream at the very start of the image is a chain start too (an
+    // "expected position" of 0 means no chain, never offset 0).
+    let at_zero = scan_with_rules(&super::test_fixtures::ps_stream(&mut rng, 5), u64::MAX);
+    assert_eq!(
+        at_zero.iter().map(|h| h.offset).collect::<Vec<_>>(),
+        vec![0]
+    );
     // Split at max_bytes: every split is a pack header.
     let stream = super::test_fixtures::ps_stream(&mut rng, 600);
     let split = scan_with_rules(&stream, 300_000);
@@ -1553,6 +1560,9 @@ fn chain_state_round_trips_through_the_checkpoint_line() {
         segment_start: 100,
         image_hits: 7,
         image_limit_reached: true,
+        mp4_expect: 900,
+        mp4_seen_until: 850,
+        mp4_seen: 3,
     };
     let line = scan_progress_line(400, &[], &[], &suppress);
     let (case_dir, _, _) = resume_fixture("chain-state");
@@ -1574,6 +1584,10 @@ fn chain_state_round_trips_through_the_checkpoint_line() {
         (300, 280, 270, 100)
     );
     assert_eq!((state.image_hits, state.image_limit_reached), (7, true));
+    assert_eq!(
+        (state.mp4_expect, state.mp4_seen_until, state.mp4_seen),
+        (900, 850, 3)
+    );
     checkpoint.finish().unwrap();
     let _ = fs::remove_dir_all(case_dir.parent().unwrap());
 }
@@ -1826,6 +1840,157 @@ fn m2ts_extent_follows_the_packet_run() {
     assert_eq!(extent, stream.len() as u64);
     assert!(note.contains("sync lost"), "{note}");
     let _ = fs::remove_dir_all(&root);
+}
+
+// --- MP4 without ftyp, short start codes ----------------------------------
+
+/// Adjacent MP4s in the three layouts (ftyp first, moov first, mdat
+/// first) come back as three files with the planted bytes; an mdat with
+/// no moov behind it is not carved as a container and the result says so.
+#[test]
+fn mp4_without_ftyp_is_anchored_and_adjacent_files_stay_apart() {
+    let mut rng = super::test_fixtures::Rng::new(41);
+    let mut image = super::test_fixtures::Image::new();
+    image.guard("junk", rng.bytes(3_333));
+    let mut ftyp_first = super::test_fixtures::ftyp();
+    ftyp_first.extend(super::test_fixtures::moov(&mut rng));
+    ftyp_first.extend(super::test_fixtures::mdat(&mut rng, 40));
+    image.plant("ftyp-first", ftyp_first);
+    let mut moov_first = super::test_fixtures::moov(&mut rng);
+    moov_first.extend(super::test_fixtures::mdat(&mut rng, 35));
+    image.plant("moov-first", moov_first);
+    let mut mdat_first = super::test_fixtures::mdat(&mut rng, 33);
+    mdat_first.extend(super::test_fixtures::moov(&mut rng));
+    image.plant("mdat-first", mdat_first);
+    image.guard("junk", rng.bytes(2_222));
+    // A lone mdat (its moov never written or overwritten).
+    image.guard("lone-mdat", super::test_fixtures::mdat(&mut rng, 32));
+    image.guard("junk", rng.bytes(1_111));
+    let (result, case_dir) = carve_image("mp4-anchors", &image, &Default::default());
+    let recovered = recovered_names(&image, &result.artifacts);
+    assert_eq!(
+        recovered,
+        vec!["ftyp-first", "moov-first", "mdat-first"],
+        "{:?}",
+        result
+            .artifacts
+            .iter()
+            .map(|a| (a.offset, a.size_bytes, a.signature.as_str()))
+            .collect::<Vec<_>>()
+    );
+    let signatures: Vec<&str> = result
+        .artifacts
+        .iter()
+        .map(|a| a.signature.as_str())
+        .collect();
+    assert_eq!(signatures, vec!["mp4-ftyp", "mp4-moov", "mp4-mdat"]);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("1 mdat anchor(s) without a following moov")),
+        "{:?}",
+        result.warnings
+    );
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+/// The box walk ends before a second moov (or an mdat after moov and
+/// mdat were both seen), where an adjacent ftyp-less MP4 begins; a
+/// fragmented file (moof) keeps all its mdats.
+#[test]
+fn mp4_extent_stops_where_an_adjacent_file_without_ftyp_begins() {
+    let root = std::env::temp_dir().join(format!("ft-mp4-adjacent-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut rng = super::test_fixtures::Rng::new(42);
+    let bx = super::test_fixtures::bx;
+
+    let mut first = super::test_fixtures::ftyp();
+    first.extend(super::test_fixtures::moov(&mut rng));
+    first.extend(bx(b"mdat", &rng.payload(5_000)));
+    let mut data = first.clone();
+    data.extend(super::test_fixtures::moov(&mut rng));
+    data.extend(bx(b"mdat", &rng.payload(4_000)));
+    let path = root.join("two.mp4");
+    fs::write(&path, &data).unwrap();
+    let (extent, note) = super::mp4_extent(&path, 0, data.len() as u64);
+    assert_eq!(extent, first.len() as u64);
+    assert!(note.contains("second 'moov'"), "{note}");
+
+    // mdat-first then mdat-first: the second mdat ends the first file.
+    let mut first = bx(b"mdat", &rng.payload(3_000));
+    first.extend(super::test_fixtures::moov(&mut rng));
+    let mut data = first.clone();
+    data.extend(bx(b"mdat", &rng.payload(2_000)));
+    data.extend(super::test_fixtures::moov(&mut rng));
+    fs::write(&path, &data).unwrap();
+    let (extent, note) = super::mp4_extent(&path, 0, data.len() as u64);
+    assert_eq!(extent, first.len() as u64);
+    assert!(note.contains("second 'mdat'"), "{note}");
+
+    // Fragmented MP4: moov then moof/mdat pairs all belong to one file.
+    let mut frag = super::test_fixtures::ftyp();
+    frag.extend(super::test_fixtures::moov(&mut rng));
+    for _ in 0..3 {
+        frag.extend(bx(b"moof", &rng.payload(100)));
+        frag.extend(bx(b"mdat", &rng.payload(1_000)));
+    }
+    fs::write(&path, &frag).unwrap();
+    let (extent, note) = super::mp4_extent(&path, 0, frag.len() as u64);
+    assert_eq!(extent, frag.len() as u64);
+    assert!(note.contains("tile the span"), "{note}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Annex-B streams written with 3-byte start codes anchor too; the tail
+/// of a 4-byte code is not a second anchor.
+#[test]
+fn three_byte_start_codes_anchor_annexb_streams() {
+    let mut buf = vec![0x55u8; 4_096];
+    buf[100..103].copy_from_slice(&[0, 0, 1]);
+    buf[103] = 0x67;
+    buf[140..143].copy_from_slice(&[0, 0, 1]);
+    buf[143] = 0x68;
+    let mut hits = Vec::new();
+    scan_buffer(&buf, 0, 0, &mut hits);
+    let annexb: Vec<u64> = hits
+        .iter()
+        .filter(|h| h.signature == "h264-annexb")
+        .map(|h| h.offset)
+        .collect();
+    assert_eq!(annexb, vec![100]);
+
+    // A 4-byte code at 100: one anchor at 100, none at 101.
+    let mut long = vec![0x55u8; 4_096];
+    long[100..104].copy_from_slice(&[0, 0, 0, 1]);
+    long[104] = 0x67;
+    long[140..143].copy_from_slice(&[0, 0, 1]);
+    long[143] = 0x68;
+    let mut hits = Vec::new();
+    scan_buffer(&long, 0, 0, &mut hits);
+    let annexb: Vec<u64> = hits
+        .iter()
+        .filter(|h| h.signature == "h264-annexb")
+        .map(|h| h.offset)
+        .collect();
+    assert_eq!(annexb, vec![100]);
+
+    // H.265 VPS with short codes.
+    let mut hevc = vec![0x55u8; 4_096];
+    hevc[200..203].copy_from_slice(&[0, 0, 1]);
+    hevc[203] = 0x40;
+    hevc[260..263].copy_from_slice(&[0, 0, 1]);
+    hevc[263] = 0x42;
+    let mut hits = Vec::new();
+    scan_buffer(&hevc, 0, 0, &mut hits);
+    assert_eq!(
+        hits.iter()
+            .filter(|h| h.signature == "h265-annexb")
+            .map(|h| h.offset)
+            .collect::<Vec<_>>(),
+        vec![200]
+    );
 }
 
 // --- incremental checkpoints -------------------------------------------
