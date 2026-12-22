@@ -1323,9 +1323,9 @@ pub(crate) fn run_step_detailed_opts(
         tail_lines.reverse();
         let tail = tail_lines.join(" | ");
         return Err(format!(
-            "{} 실패 (exit {:?}): {}",
+            "{} 실패 {}: {}",
             args.first().map(String::as_str).unwrap_or("command"),
-            status.code(),
+            crate::util::exit_code_text(status.code()),
             tail
         ));
     }

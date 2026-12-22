@@ -48,12 +48,11 @@ pub(crate) fn api_capture_frame(request: &Request, state: &SharedState) -> Strin
             json_string(&err.to_string())
         );
     }
-    let target = crate::util::unique_available_path(&dir.join(format!(
-        "{}__{}.jpg",
-        export_safe_name(&id),
-        stamp
-    )));
+    // Reserved: two captures handled at the same instant get two files.
+    let target =
+        crate::util::unique_path(&dir.join(format!("{}__{}.jpg", export_safe_name(&id), stamp)));
     if let Err(err) = std::fs::write(&target, &bytes) {
+        let _ = std::fs::remove_file(&target);
         return format!(
             "{{\"ok\":false,\"error\":{}}}",
             json_string(&err.to_string())
@@ -148,36 +147,32 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
         return "{\"ok\":false,\"error\":\"구간 값이 올바르지 않습니다 (id, start, duration).\"}"
             .to_string();
     }
-    // export-video resolves vid_* ids and indexed source paths. Carved /
-    // filesystem records carry non-indexed ids (carve_*, fls_*) — for
-    // those the viewer also sends the record's file path, which we only
-    // honor when it sits inside the approved media roots. The canonical
-    // (absolute) path is what reaches argv, so it can never read as a flag.
-    // C12: a `vid_*` id is honored only in its exact index form and is
-    // resolved through the index alone (never as a path).
     let selector = if id.starts_with("vid_") {
         if let Err(err) = check_index_video_id(&id) {
             return api_err(&err);
         }
         id.clone()
     } else {
-        let alt = body_value(&request.body, "path").unwrap_or_default();
-        let roots = state_lock(state).media_roots.clone();
-        // Item 8: a UNC/device path never reaches canonicalize.
-        let canonical = Some(alt.trim())
-            .filter(|alt| super::http::reject_remote_path(alt, &roots).is_ok())
-            .and_then(|alt| PathBuf::from(alt).canonicalize().ok())
-            .filter(|canonical| {
-                roots
-                    .iter()
-                    .filter_map(|root| root.canonicalize().ok())
-                    .any(|root| path_is_under(&root, canonical))
-            });
-        let Some(canonical) = canonical else {
-            return "{\"ok\":false,\"error\":\"색인된 영상 또는 허용된 경로의 파일만 클립으로 보낼 수 있습니다.\"}"
-                .to_string();
+        // Reading a listed file out of the image writes into the case.
+        let _write_op = match try_begin_write_op(state) {
+            Ok(op) => op,
+            Err(err) => return api_err(&err),
         };
-        canonical.to_string_lossy().to_string()
+        let path = match playable_selector(request, state, &case_dir, &id) {
+            Ok(path) => PathBuf::from(path),
+            Err(MediaRefusal::Outside) => {
+                return api_err(
+                    "색인된 영상 또는 허용된 경로의 파일만 클립으로 보낼 수 있습니다 — 파일이 있는 드라이브가 연결되어 있는지도 확인하십시오.",
+                );
+            }
+            Err(MediaRefusal::Other(err)) => return api_err(&err),
+        };
+        // The canonical (absolute) path is what reaches argv, so it can
+        // never read as a flag.
+        match path.canonicalize() {
+            Ok(canonical) => canonical.to_string_lossy().to_string(),
+            Err(err) => return api_err(&format!("{}: {err}", path.display())),
+        }
     };
     let burn_in = body_value(&request.body, "burn_in").as_deref() == Some("true");
     let exhibit = body_value(&request.body, "exhibit")
@@ -295,7 +290,11 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     let job_id = job.id.clone();
     let spawned = thread::Builder::new()
         .name("ft-clip".into())
-        .spawn(move || run_clip_job(&worker_state, &worker_exe, &job_id, &args));
+        .spawn(move || {
+            run_job_worker(&worker_state, &job_id, || {
+                run_clip_job(&worker_state, &worker_exe, &job_id, &args)
+            })
+        });
     if spawned.is_err() {
         update_clip_job(state, &job.id, |job| {
             job.state = "failed";
@@ -433,6 +432,19 @@ fn update_clip_job(state: &SharedState, id: &str, update: impl FnOnce(&mut ClipJ
     {
         update(job);
     }
+}
+
+/// Runs a clip/join worker; one that panics ends its job as failed. Left
+/// "running", it would refuse finalize, case switches and shutdown for good.
+pub(crate) fn run_job_worker(state: &SharedState, id: &str, work: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_ok() {
+        return;
+    }
+    update_clip_job(state, id, |job| {
+        job.state = "failed";
+        job.error = Some("작업이 예기치 않게 끝났습니다 — 다시 시도하십시오.".into());
+        job.finished_unix = crate::util::now_unix().ok();
+    });
 }
 
 /// Worker: runs export-video (killed as a tree on a per-job cancel), then
@@ -929,7 +941,11 @@ pub(crate) fn join_with_exe(request: &Request, state: &SharedState, exe: &Path) 
     let worker_case = case_dir.clone();
     let spawned = thread::Builder::new()
         .name("ft-join".into())
-        .spawn(move || run_join_job(&worker_state, &worker_exe, &job_id, &args, &worker_case));
+        .spawn(move || {
+            run_job_worker(&worker_state, &job_id, || {
+                run_join_job(&worker_state, &worker_exe, &job_id, &args, &worker_case)
+            })
+        });
     if spawned.is_err() {
         update_clip_job(state, &job.id, |job| {
             job.state = "failed";
@@ -1193,7 +1209,9 @@ fn run_join_job(state: &SharedState, exe: &Path, id: &str, args: &[String], case
         )),
         (_, Err(err)) => Err((err, false)),
         (Err(err), Ok(None)) => {
-            if err.contains("(exit Some(3))") || err.contains(crate::join::PLAN_CHANGED_MESSAGE) {
+            if err.contains(&crate::util::exit_code_text(Some(3)))
+                || err.contains(crate::join::PLAN_CHANGED_MESSAGE)
+            {
                 Err((crate::join::PLAN_CHANGED_MESSAGE.to_string(), false))
             } else {
                 Err((err.clone(), false))
@@ -1406,7 +1424,7 @@ enum MediaRefusal {
     Other(String),
 }
 
-/// What `make-proxy` / `extract-telemetry` is asked to read. A `vid_*` id
+/// What `make-proxy`, `extract-telemetry` or a clip export is asked to read. A `vid_*` id
 /// is resolved through the index only (C12). Carved / filesystem records
 /// carry non-indexed ids (carve_*, fls_*): for those the viewer also sends
 /// the record's file path, honoured only inside the approved media roots.

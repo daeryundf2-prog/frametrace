@@ -499,6 +499,42 @@ fn undeletable_queue_file_never_overwrites_a_newer_save() {
     let _ = std::fs::remove_dir_all(case_dir);
 }
 
+/// Marks queued when the workstation was killed are applied when the case is
+/// opened again, not only after the next edit.
+#[test]
+fn opening_a_case_applies_the_marks_left_in_its_queue() {
+    let case_dir = temp_case("leftover-queue");
+    let state = bound_state(&case_dir, "review-partial");
+    {
+        let mut guard = state_lock(&state);
+        guard.busy = true;
+        guard.enrichment = Some(Enrichment {
+            step: "hash",
+            label: "test",
+            stage: 1,
+            stages: 4,
+        });
+    }
+    let queued = parse(&api_import_marks(
+        &v2_request("vid_1", "left", 0, "w-a", None),
+        &state,
+    ));
+    assert_eq!(queued["deferred"], true, "{queued}");
+
+    let restarted: SharedState = Arc::new(Mutex::new(JobState::new()));
+    let body = serde_json::json!({"case_dir": case_dir.to_string_lossy()}).to_string();
+    let opened = parse(&api_open_case(
+        &request("POST", "/api/open-case", "", &body),
+        &restarted,
+    ));
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(pending_marks_count(&case_dir), 0);
+    let stored = crate::case_db::load_review_marks(&case_dir).unwrap();
+    assert_eq!(stored[0].note.as_deref(), Some("left"));
+    assert!(!state_lock(&restarted).busy);
+    let _ = std::fs::remove_dir_all(case_dir);
+}
+
 /// A crash in the middle of a journal append leaves a cut multi-byte
 /// character: the conflicts recorded before it still count, and the next
 /// conflict is not glued to the cut line.
@@ -906,7 +942,12 @@ fn a_failed_recover_step_is_reported_not_swallowed() {
             .unwrap()
             .contains("image unreadable")
     );
-    assert!(after["job"]["error"].as_str().unwrap().contains("exit"));
+    assert!(
+        after["job"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("(종료 코드 3)")
+    );
 }
 
 /// Marks saved while a recover job runs are queued durably and applied
@@ -1169,6 +1210,12 @@ fn cancel_after_the_export_finished_keeps_the_clip() {
         job.sha256.as_deref(),
         Some(crate::audit::digest_file(&output).unwrap().as_str())
     );
+    // The same job, had its worker died instead of finishing.
+    state_lock(&state).clip_jobs[0].state = "running";
+    super::media::run_job_worker(&state, "clip-1", || panic!("worker died (test)"));
+    let job = state_lock(&state).clip_jobs[0].clone();
+    assert_eq!(job.state, "failed");
+    assert!(job.error.is_some() && job.finished_unix.is_some());
     let _ = std::fs::remove_dir_all(case_dir);
 }
 

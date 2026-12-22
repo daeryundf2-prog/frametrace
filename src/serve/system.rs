@@ -1211,6 +1211,7 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
     drop(guard);
     save_session(&case_dir, extra_root.as_deref());
     record_recent_case(&case_dir, None);
+    super::marks::drain_leftover_queue(state);
     serde_json::json!({"ok": true, "has_review": has_review, "has_index": has_index}).to_string()
 }
 

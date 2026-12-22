@@ -1101,15 +1101,34 @@ pub(crate) fn drain_after_busy_release(state: &SharedState) {
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
+    drain_queue_under_gate(state, &case_dir);
+}
+
+/// Applies the marks an earlier session left queued in the case just bound:
+/// no job is running that would do it, and the viewer showed them as waiting
+/// (and blocked finalize) until the next edit.
+pub(crate) fn drain_leftover_queue(state: &SharedState) {
+    let Some(case_dir) = state_lock(state).case_dir.clone() else {
+        return;
+    };
+    if pending_marks_count(&case_dir) == 0 {
+        return;
+    }
+    let _gate = marks_gate();
+    drain_queue_under_gate(state, &case_dir);
+}
+
+/// The caller holds the marks gate.
+fn drain_queue_under_gate(state: &SharedState, case_dir: &Path) {
     // Applied under `busy` so no job starts writing the case meanwhile; if
     // one already did, it drains at its own end.
     let Ok(_busy) = try_acquire_busy(state) else {
         return;
     };
-    if state_lock(state).case_dir.as_deref() != Some(case_dir.as_path()) {
+    if state_lock(state).case_dir.as_deref() != Some(case_dir) {
         return;
     }
-    if let Err(err) = drain_pending_marks(state, &case_dir) {
+    if let Err(err) = drain_pending_marks(state, case_dir) {
         let mut guard = state_lock(state);
         if !guard.warnings.iter().any(|(_, known)| *known == err) {
             guard.logs.push(format!("오류: {err}"));

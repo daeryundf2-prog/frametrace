@@ -844,6 +844,15 @@ pub fn csv_safe_cell(value: &str) -> String {
     }
 }
 
+/// How a failed step's exit code reads in messages: `(종료 코드 4)`. Callers
+/// that look for one code in a step's message build the text with this too.
+pub(crate) fn exit_code_text(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("(종료 코드 {code})"),
+        None => "(강제 종료됨)".to_string(),
+    }
+}
+
 /// The parseable lines of a JSONL text as one JSON array literal. Every
 /// parsed object is embedded whole (its `trust` field included), so the page
 /// scripts can filter on it.

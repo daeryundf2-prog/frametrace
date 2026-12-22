@@ -371,6 +371,7 @@ fn run_on(options: ServeOptions, bound: Option<TcpListener>) -> Result<(), Strin
             listener
         }
     };
+    marks::drain_leftover_queue(&state);
     let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
     // In-process publish first: the shell must never depend on the file.
     publish_local_server(port, token.as_deref());
