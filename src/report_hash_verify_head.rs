@@ -30,7 +30,7 @@
 //! fell back to is `marker-unusable`. I4: only known sign-off event names
 //! are quoted in a reason.
 //!
-//! Kept apart from the finalize pairing code in `report.rs` (track S).
+//! Kept apart from the finalize pairing code in `report_signoff.rs` (track S).
 
 use std::path::Path;
 

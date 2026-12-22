@@ -633,7 +633,7 @@ fn b7_import_reports_success_and_the_report_error_separately() {
         &state,
         &|args| {
             assert_eq!(args[0], "make-report");
-            Err("make-report 실패 (exit Some(1)): disk full".into())
+            Err("make-report 실패 (종료 코드 1): disk full".into())
         },
     ));
     assert_eq!(reply["ok"], true, "{reply}");

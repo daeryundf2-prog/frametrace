@@ -1160,7 +1160,7 @@ pub(crate) fn audio_levels_object(json: &str) -> String {
 }
 
 // R14 I3 / R15 P22 (track I): the `hash-verify-head` writer/reader, apart
-// from the finalize pairing above.
+// from the finalize pairing (report_signoff.rs).
 #[path = "report_hash_verify_head.rs"]
 mod hash_verify_head;
 pub use hash_verify_head::{
