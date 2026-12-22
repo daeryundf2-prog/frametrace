@@ -66,12 +66,16 @@ function recTypeLabel(recType) {
 }
 
 function channelCodeOf(record) {
-  const name = `${record.originalPath || ""} ${record.name || ""}`;
+  // NFC: a name copied from a Mac spells Hangul in separate letters.
+  const name = `${record.originalPath || ""} ${record.name || ""}`.normalize("NFC");
   let match = name.match(/[_\-. ]([FRIB])(?:[_.\- ]|[a-z0-9]*$)/i);
   if (match) return match[1].toUpperCase();
   if (/front/i.test(name)) return "F";
   if (/rear/i.test(name)) return "R";
   if (/interior|inside/i.test(name)) return "I";
+  if (/전방/.test(name)) return "F";
+  if (/후방|후면/.test(name)) return "R";
+  if (/실내|내부/.test(name)) return "I";
   return null;
 }
 
@@ -85,15 +89,16 @@ function channelFor(record) {
 }
 
 // Channel pairing for dual sync playback: two records mate when their
-// filenames differ only by a channel token (_F/_R/_I/_B or front/rear/
-// interior) inside the same folder. The channel token is stripped to form
+// filenames differ only by a channel token (_F/_R/_I/_B, front/rear/
+// interior or 전방/후방/실내) inside the same folder. The channel token is stripped to form
 // a shared key — `20240101_1200_F.mp4` and `20240101_1200_R.mp4` pair.
 function pairKeyOf(record) {
   const p = String(record.originalPath || record.name || "").replace(/\\/g, "/");
   const dir = p.split("/").slice(0, -1).join("/").toLowerCase();
   let base = (p.split("/").pop() || "").replace(/\.[^.]*$/, "").toLowerCase();
   base = base
-    .replace(/front|rear|interior|inside/g, "")
+    .normalize("NFC")
+    .replace(/front|rear|interior|inside|전방|후방|후면|실내|내부/g, "")
     .replace(/[_\-. ][frib](?=$|[_\-. ])/g, "")
     .replace(/^[ _\-.]+|[ _\-.]+$/g, "");
   return base ? `${dir}|${base}` : "";
