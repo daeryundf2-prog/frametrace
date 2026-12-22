@@ -65,10 +65,13 @@ function recTypeLabel(recType) {
   return ({ driving: t("rectype.driving"), event: t("rectype.event"), parking: t("rectype.parking"), unclassified: t("rectype.unclassified") })[recType] || t("rectype.unclassified");
 }
 
+// BlackVue: 20260909_083000_NF — recording mode, then the camera.
+const BLACKVUE_SUFFIX = /_\d{6}_[a-z]([FRI])(?=$| )/i;
 function channelCodeOf(record) {
   // NFC: a name copied from a Mac spells Hangul in separate letters.
-  const name = `${record.originalPath || ""} ${record.name || ""}`.normalize("NFC");
-  let match = name.match(/[_\-. ]([FRIB])(?:[_.\- ]|[a-z0-9]*$)/i);
+  // Without the extension: .flv is no front, .rm no rear camera.
+  const name = [record.originalPath, record.name].map(value => String(value || "").replace(/\.[^./\\]*$/, "")).join(" ").normalize("NFC");
+  const match = name.match(BLACKVUE_SUFFIX) || name.match(/[_\-. ]([FRIB])(?=[_.\- ]|[0-9]*(?:$| ))/i);
   if (match) return match[1].toUpperCase();
   if (/front/i.test(name)) return "F";
   if (/rear/i.test(name)) return "R";
@@ -92,14 +95,17 @@ function channelFor(record) {
 
 // Channel pairing for dual sync playback: two records mate when their
 // filenames differ only by a channel token (_F/_R/_I/_B, front/rear/
-// interior or 전방/후방/실내) inside the same folder. The channel token is stripped to form
+// interior or 전방/후방/실내) inside the same folder, or inside sibling folders
+// named after the channels (Front/ and Rear/). The tokens are stripped to form
 // a shared key — `20240101_1200_F.mp4` and `20240101_1200_R.mp4` pair.
 function pairKeyOf(record) {
   const p = String(record.originalPath || record.name || "").replace(/\\/g, "/");
-  const dir = p.split("/").slice(0, -1).join("/").toLowerCase();
+  const dir = p.split("/").slice(0, -1).map(part => part.normalize("NFC").toLowerCase())
+    .map(part => /^(front|rear|interior|inside|전방|후방|후면|실내|f|r|i)$/.test(part) ? "*" : part).join("/");
   let base = (p.split("/").pop() || "").replace(/\.[^.]*$/, "").toLowerCase();
   base = base
     .normalize("NFC")
+    .replace(/(_\d{6}_[a-z])[fri]$/, "$1")
     .replace(/front|rear|interior|inside|전방|후방|후면|실내|내부/g, "")
     .replace(/[_\-. ][frib](?=$|[_\-. ])/g, "")
     .replace(/^[ _\-.]+|[ _\-.]+$/g, "");

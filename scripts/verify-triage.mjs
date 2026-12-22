@@ -57,6 +57,17 @@ const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) 
   check('u. the date of a folder is no recording time', find('2026-12-22', '15:00:10').startsWith('~'));
   check('u. an unknown length is marked as a guess', find('2026-12-22', '16:01:00') === '=unprobed?', find('2026-12-22', '16:01:00'));
   check('u. past midnight', find('2026-12-23', '00:00:10') === '=late', find('2026-12-23', '00:00:10'));
+  const channels = vm.createContext({ t: (k) => k });
+  vm.runInContext(src30.slice(src30.indexOf('// BlackVue:'), src30.indexOf('function channelLabel')) + src30.slice(src30.indexOf('function pairKeyOf'), src30.indexOf('// PERF-06: pair key')), channels);
+  const channel = (p) => channels.channelCodeOf({ originalPath: p, name: p.split('/').pop() });
+  const key = (p) => channels.pairKeyOf({ originalPath: p });
+  const named = { 'BlackVue/20260909_083000_NF.mp4': 'F', 'BlackVue/20260909_083000_ER.mp4': 'R', 'a/REC_2026_09_08_23_15_00_F.MP4': 'F', 'DCIM/REAR/REAR_20260908_010000.MP4': 'R', 'x/20261222_143000_전방.mp4': 'F', 'x/cam-r1.mp4': 'R',
+    '건물 내부/ch1.mp4': null, 'x/trip_final.mp4': null, 'x/my_backup.mp4': null, 'x/clip.flv': null, 'x/clip.rm': null, 'x/20260909_083000.mp4': null };
+  const wrong = Object.entries(named).filter(([p, want]) => channel(p) !== want).map(([p]) => `${p} → ${channel(p)}`);
+  check('u. the channel of the names dashcams really write, and of no other name', wrong.length === 0, wrong.join(', '));
+  const same = [['BlackVue/20260909_083000_NF.mp4', 'BlackVue/20260909_083000_NR.mp4'], ['DCIM/FRONT/FRONT_1.MP4', 'DCIM/REAR/REAR_1.MP4'], ['c/전방/1200.mp4', 'c/후방/1200.mp4'], ['a/1200_F.mp4', 'a/1200_R.mp4']];
+  const apart = [['BlackVue/20260909_083000_NF.mp4', 'BlackVue/20260909_083000_ER.mp4'], ['day1/1200_F.mp4', 'day2/1200_R.mp4'], ['a/1200_F.mp4', 'a/1201_R.mp4']];
+  check('u. front and rear of one moment pair, others do not', same.every(([a, b]) => key(a) === key(b)) && apart.every(([a, b]) => key(a) !== key(b)), JSON.stringify([...same, ...apart].map(([a, b]) => [key(a), key(b)])));
   check('u. a date that does not exist breaks nothing', context.incidentCandidates().every((i) => Number.isFinite(i.start)));
 }
 
