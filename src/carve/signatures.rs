@@ -31,8 +31,13 @@ pub(super) fn scan_progress_line(
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"scan\":{{\"offset\":{offset},\"embedded_until\":{},\"annexb_next_emit\":{},\"suppressed_spans\":[{spans_json}],\"hits\":[{hits_json}]}}}}",
-        suppress.embedded_until, suppress.annexb_next_emit
+        "{{\"scan\":{{\"offset\":{offset},\"embedded_until\":{},\"annexb_next_emit\":{},\"chain_until\":{},\"ps_expect\":{},\"ps_seen_until\":{},\"segment_start\":{},\"suppressed_spans\":[{spans_json}],\"hits\":[{hits_json}]}}}}",
+        suppress.embedded_until,
+        suppress.annexb_next_emit,
+        suppress.chain_until,
+        suppress.ps_expect,
+        suppress.ps_seen_until,
+        suppress.segment_start
     )
 }
 
@@ -60,13 +65,14 @@ pub(super) fn scan_signatures(
     window: ScanWindow,
     prior_hits: Vec<CarveHit>,
     prior_suppress: ScanSuppress,
-    max_candidates: usize,
+    rules: &ScanRules,
     checkpoint: &mut RunCheckpoint,
     progress: Option<&CarveProgress<'_>>,
 ) -> Result<(Vec<CarveHit>, u64, ScanSuppress), String> {
     let scan_start = window.start;
     let resume_offset = window.resume;
     let scan_end = window.end;
+    let max_candidates = rules.max_candidates;
     let mut hits = prior_hits;
     hits.sort_by_key(|hit| hit.offset);
     hits.dedup_by_key(|hit| hit.offset);
@@ -104,7 +110,7 @@ pub(super) fn scan_signatures(
         scan.extend_from_slice(&overlap);
         scan.extend_from_slice(&chunk);
         let scan_start = offset.saturating_sub(overlap.len() as u64);
-        scan_buffer_state(&scan, scan_start, offset, &mut hits, &mut suppress);
+        scan_buffer_state(&scan, scan_start, offset, &mut hits, &mut suppress, rules);
         hits.sort_by_key(|hit| hit.offset);
         hits.dedup_by_key(|hit| hit.offset);
         if hits.len() >= max_candidates {
@@ -164,7 +170,7 @@ pub(super) fn validation_note_for_signature(signature: &str) -> &'static str {
             "RIFF AVI signature found and carved contiguously; verify AVI index/playback before reporting as recovered."
         }
         "dahua-dhav" => {
-            "Dahua DHAV signature found; treat as proprietary candidate and validate with FFmpeg or vendor player."
+            "Dahua DHAV frame chain carved from its first frame header to the last intact frame; treat as proprietary candidate and validate with FFmpeg or vendor player."
         }
         "hikvision-imkh" => {
             "Hikvision IMKH signature found; strip the 40-byte header with export-hik and validate playback before reporting."
@@ -179,7 +185,7 @@ pub(super) fn validation_note_for_signature(signature: &str) -> &'static str {
             "JPEG signature found; carved contiguously to the next signature — verify EOI marker (FF D9) and decode before reporting."
         }
         "mpeg-ps" => {
-            "MPEG program-stream pack header found; carved contiguously — verify pack alignment and playback before reporting."
+            "MPEG program-stream pack chain carved from its first pack header to the last intact packet — verify playback before reporting."
         }
         "ebml-mkv" => {
             "EBML (Matroska/WebM) header found; carved contiguously — verify segment structure and playback before reporting."
@@ -206,6 +212,10 @@ pub fn find_video_signatures_in(
     let mut offset = 0u64;
     let mut overlap = Vec::<u8>::new();
     let mut suppress = ScanSuppress::default();
+    let rules = ScanRules {
+        max_candidates,
+        ..ScanRules::default()
+    };
 
     loop {
         let mut chunk = vec![0u8; CHUNK_SIZE];
@@ -221,11 +231,11 @@ pub fn find_video_signatures_in(
         scan.extend_from_slice(&overlap);
         scan.extend_from_slice(&chunk);
         let scan_start = offset.saturating_sub(overlap.len() as u64);
-        scan_buffer_state(&scan, scan_start, offset, &mut hits, &mut suppress);
+        scan_buffer_state(&scan, scan_start, offset, &mut hits, &mut suppress, &rules);
         hits.sort_by_key(|hit| hit.offset);
         hits.dedup_by_key(|hit| hit.offset);
-        if hits.len() >= max_candidates {
-            hits.truncate(max_candidates);
+        if hits.len() >= rules.max_candidates {
+            hits.truncate(rules.max_candidates);
             break;
         }
 
@@ -253,7 +263,34 @@ pub(super) fn scan_buffer(
         current_chunk_start,
         hits,
         &mut ScanSuppress::default(),
+        &ScanRules::default(),
     );
+}
+
+/// A PS pack's length is only known once its PES packets are parsed, so a
+/// chain is split this far before `segment_bytes`; a pack longer than
+/// this (a 64 KiB PES is the format's maximum) only gets the ordinary
+/// max_bytes truncation note.
+const PS_SEGMENT_MARGIN: u64 = 256 * 1024;
+
+/// Header length of an MPEG program-stream pack starting at `at`, when the
+/// bytes there form one: MPEG-2 (`01` marker, 14 bytes + stuffing) or
+/// MPEG-1 (`0010` marker, 12 bytes). `None` when they do not; `Err(())`
+/// when the buffer ends before the header can be judged.
+pub(super) fn ps_pack_header_len(scan: &[u8], at: usize) -> Result<Option<u64>, ()> {
+    let Some(&marker) = scan.get(at + 4) else {
+        return Err(());
+    };
+    if marker & 0xC4 == 0x44 {
+        let Some(&stuffing) = scan.get(at + 13) else {
+            return Err(());
+        };
+        return Ok(Some(14 + u64::from(stuffing & 7)));
+    }
+    if marker & 0xF1 == 0x21 {
+        return Ok(Some(12));
+    }
+    Ok(None)
 }
 
 pub(super) fn scan_buffer_state(
@@ -262,12 +299,22 @@ pub(super) fn scan_buffer_state(
     current_chunk_start: u64,
     hits: &mut Vec<CarveHit>,
     suppress: &mut ScanSuppress,
+    rules: &ScanRules,
 ) {
+    let overlap_len = current_chunk_start.saturating_sub(scan_start);
     for index in 0..scan.len() {
         let absolute = scan_start + index as u64;
         if absolute < current_chunk_start.saturating_sub(OVERLAP_SIZE as u64) {
             continue;
         }
+        // Chains (DHAV frames, PS packs, TS packet runs) split into
+        // candidates of at most `segment_bytes` so a recording longer than
+        // --max-bytes is carved whole in consecutive pieces instead of
+        // losing everything past the first cap: the unit that would cross
+        // the limit starts the next candidate.
+        let since_segment = absolute.saturating_sub(suppress.segment_start);
+        let segment_due =
+            |unit_len: u64| since_segment.saturating_add(unit_len) > rules.segment_bytes;
 
         // Inside a RIFF-declared container span (E3) only the
         // fragment-prone signatures (Annex-B anchors, JPEG, MPEG-PS/TS
@@ -325,16 +372,37 @@ pub(super) fn scan_buffer_state(
                 }
             }
         }
-        if scan.get(index..index + 4) == Some(b"DHAV") {
-            hits.push(container_hit(absolute, "dahua-dhav", "dav"));
+        // Dahua DHAV: every frame carries this header, so a DVR recording
+        // is a chain of them — one hit per chain start (no `dhav` footer of
+        // a previous frame right before it), plus one per segment_bytes of
+        // a long chain, aligned to a key frame when one comes in time.
+        // Fragment signatures inside a frame are its payload.
+        if scan.get(index..index + 4) == Some(b"DHAV")
+            && let Some(&kind) = scan.get(index + 4)
+            && matches!(kind, 0xF0 | 0xF1 | 0xFC | 0xFD)
+            && let Some(len) = scan
+                .get(index + 12..index + 16)
+                .map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+            && (24..=MAX_DHAV_FRAME).contains(&len)
+            && (index >= 8 || overlap_len == 0)
+        {
+            suppress.chain_until = suppress.chain_until.max(absolute + len);
+            let mid_chain = index >= 8 && &scan[index - 8..index - 4] == b"dhav";
+            let key_due = kind == 0xFD && since_segment >= rules.segment_bytes / 4 * 3;
+            if !mid_chain || segment_due(len) || key_due {
+                hits.push(container_hit(absolute, "dahua-dhav", "dav"));
+                suppress.segment_start = absolute;
+            }
         }
         if scan.get(index..index + 4) == Some(b"IMKH") {
             hits.push(container_hit(absolute, "hikvision-imkh", "mpg"));
         }
         // JPEG stills: dashcam snapshots / embedded thumbnails —
-        // thumbnails inside a declared container span are payload.
+        // thumbnails inside a declared container span or a frame/pack
+        // chain are payload.
         if scan.get(index..index + 3) == Some(&[0xff, 0xd8, 0xff][..])
             && absolute >= suppress.embedded_until
+            && absolute >= suppress.chain_until
         {
             hits.push(CarveHit {
                 offset: absolute,
@@ -343,21 +411,72 @@ pub(super) fn scan_buffer_state(
                 nested_in: None,
             });
         }
-        // MPEG program-stream pack start (DVR exports): 00 00 01 BA
-        // followed by the MPEG-1/MPEG-2 pack-header marker 0x21 or 0x44.
+        // MPEG program stream (DVR exports): a chain of packs, each a
+        // pack header (00 00 01 BA) followed by PES packets that declare
+        // their length. The chain is followed at scan time — `ps_expect`
+        // is where the next start code must be — so a pack header where
+        // the previous packet ended is mid-stream, not a candidate, and
+        // start codes inside a payload are ignored. One hit per chain
+        // start plus one per segment_bytes. Positions below
+        // `ps_seen_until` were handled by the previous chunk (overlap).
         // Pack starts inside a declared container span are payload, not
         // candidates — AVI payloads can carry PS/TS fragments.
-        if scan.get(index..index + 4) == Some(&[0, 0, 1, 0xba][..])
-            && absolute >= suppress.embedded_until
+        if scan.get(index..index + 3) == Some(&[0, 0, 1][..])
+            && absolute >= suppress.ps_seen_until
+            && let Some(&stream_id) = scan.get(index + 3)
         {
-            let marker = scan.get(index + 4).copied().unwrap_or(0);
-            if marker == 0x21 || marker == 0x44 {
-                hits.push(CarveHit {
-                    offset: absolute,
-                    signature: "mpeg-ps".to_string(),
-                    extension: "mpg".to_string(),
-                    nested_in: None,
-                });
+            let at_expect = absolute == suppress.ps_expect;
+            if stream_id == 0xBA {
+                match ps_pack_header_len(scan, index) {
+                    // The header runs past this buffer: the next chunk's
+                    // overlap sees it whole.
+                    Err(()) => {}
+                    Ok(None) => {
+                        suppress.ps_seen_until = absolute + 1;
+                        if at_expect {
+                            suppress.ps_expect = 0;
+                        }
+                    }
+                    Ok(Some(header_len)) => {
+                        suppress.ps_seen_until = absolute + 1;
+                        suppress.ps_expect = absolute + header_len;
+                        suppress.chain_until = suppress.chain_until.max(absolute + header_len);
+                        if (!at_expect || segment_due(PS_SEGMENT_MARGIN))
+                            && absolute >= suppress.embedded_until
+                        {
+                            hits.push(CarveHit {
+                                offset: absolute,
+                                signature: "mpeg-ps".to_string(),
+                                extension: "mpg".to_string(),
+                                nested_in: None,
+                            });
+                            suppress.segment_start = absolute;
+                        }
+                    }
+                }
+            } else if at_expect {
+                if stream_id == 0xB9 {
+                    // Program end code closes the chain.
+                    suppress.ps_seen_until = absolute + 4;
+                    suppress.ps_expect = 0;
+                    suppress.chain_until = suppress.chain_until.max(absolute + 4);
+                } else if stream_id >= 0xBB {
+                    if let Some(len) = scan
+                        .get(index + 4..index + 6)
+                        .map(|b| u64::from(u16::from_be_bytes([b[0], b[1]])))
+                    {
+                        suppress.ps_seen_until = absolute + 1;
+                        if len == 0 {
+                            suppress.ps_expect = 0;
+                        } else {
+                            suppress.ps_expect = absolute + 6 + len;
+                            suppress.chain_until = suppress.chain_until.max(absolute + 6 + len);
+                        }
+                    }
+                } else {
+                    suppress.ps_seen_until = absolute + 1;
+                    suppress.ps_expect = 0;
+                }
             }
         }
         // EBML header — Matroska/WebM containers. Inside a declared AVI
@@ -372,25 +491,30 @@ pub(super) fn scan_buffer_state(
         // only trusted at file start (no overlap); runs whose start lands
         // inside the overlap are emitted there by the same rule because the
         // previous chunk already had their full lookahead.
-        let overlap_len = current_chunk_start.saturating_sub(scan_start);
-        let run_start = if index >= 188 {
-            scan[index - 188] != 0x47
-        } else {
-            overlap_len == 0
-        };
-        if scan[index] == 0x47
+        // A run longer than segment_bytes gets a hit at the first
+        // packet boundary past the limit (mid-run, so the previous
+        // segment ends exactly there).
+        let ts_aligned = scan[index] == 0x47
             && scan.get(index + 188) == Some(&0x47)
             && scan.get(index + 376) == Some(&0x47)
-            && scan.get(index + 564) == Some(&0x47)
-            && run_start
-            && absolute >= suppress.embedded_until
-        {
-            hits.push(CarveHit {
-                offset: absolute,
-                signature: "mpegts-sync".to_string(),
-                extension: "ts".to_string(),
-                nested_in: None,
-            });
+            && scan.get(index + 564) == Some(&0x47);
+        if ts_aligned {
+            suppress.chain_until = suppress.chain_until.max(absolute + 4 * 188);
+            let run_start = if index >= 188 {
+                scan[index - 188] != 0x47
+            } else {
+                overlap_len == 0
+            };
+            let mid_run = index >= 188 && !run_start;
+            if (run_start || (mid_run && segment_due(188))) && absolute >= suppress.embedded_until {
+                hits.push(CarveHit {
+                    offset: absolute,
+                    signature: "mpegts-sync".to_string(),
+                    extension: "ts".to_string(),
+                    nested_in: None,
+                });
+                suppress.segment_start = absolute;
+            }
         }
         // Annex-B elementary streams: dashcams write raw H.264/H.265 to
         // in-progress temp files, and overwritten/deleted recording bodies
@@ -405,6 +529,7 @@ pub(super) fn scan_buffer_state(
         // because every anchor's extent runs to the next container hit.
         if scan.get(index..index + 4) == Some(&[0, 0, 0, 1][..])
             && absolute >= suppress.embedded_until
+            && absolute >= suppress.chain_until
             && absolute >= suppress.annexb_next_emit
         {
             let nal = scan.get(index + 4).copied().unwrap_or(0);

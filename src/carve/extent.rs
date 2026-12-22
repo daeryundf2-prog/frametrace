@@ -34,6 +34,8 @@ pub(super) fn refine_extent(
         "mp4-ftyp" => mp4_extent(source, hit.offset, span),
         "riff-avi" => riff_extent(source, hit.offset, span),
         "mpegts-sync" => ts_extent(source, hit.offset, span),
+        "dahua-dhav" => dav_extent(source, hit.offset, span),
+        "mpeg-ps" => ps_extent(source, hit.offset, span),
         _ => (
             span,
             "End boundary uses the next retained signature or EOF, limited by max_bytes; signature boundaries are heuristics, not proof of a complete recovered file.".to_string(),
@@ -155,6 +157,234 @@ pub(super) fn mp4_extent(source: &Path, start: u64, span: u64) -> (u64, String) 
             );
         }
     }
+}
+
+/// Sequential reader for chain walks: hops from one unit header to the
+/// next stay inside the buffer (`seek_relative`), so a chain of small
+/// frames costs one read per 256 KiB instead of two seeks per frame.
+struct ChainReader {
+    inner: BufReader<File>,
+    pos: u64,
+}
+
+impl ChainReader {
+    fn open(source: &Path, start: u64) -> Option<Self> {
+        let mut file = File::open(source).ok()?;
+        file.seek(SeekFrom::Start(start)).ok()?;
+        Some(Self {
+            inner: BufReader::with_capacity(256 * 1024, file),
+            pos: start,
+        })
+    }
+
+    fn read_at(&mut self, at: u64, buf: &mut [u8]) -> bool {
+        if at != self.pos {
+            let Ok(delta) = i64::try_from(at as i128 - self.pos as i128) else {
+                return false;
+            };
+            if self.inner.seek_relative(delta).is_err() {
+                return false;
+            }
+            self.pos = at;
+        }
+        if self.inner.read_exact(buf).is_err() {
+            return false;
+        }
+        self.pos += buf.len() as u64;
+        true
+    }
+}
+
+/// Dahua DHAV extent = the chain of frames (`DHAV` header with a valid
+/// type and length, `dhav` footer) from `start`. A DVR recording is
+/// nothing but this chain, so its end is where the next header fails to
+/// parse. Nothing inside a frame is decoded.
+pub(super) fn dav_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
+    let fallback = || {
+        (
+            span,
+            "DHAV frame walk unavailable; heuristic boundary.".to_string(),
+        )
+    };
+    let Some(mut reader) = ChainReader::open(source, start) else {
+        return fallback();
+    };
+    let hard_end = start + span;
+    let mut cursor = start;
+    let (mut frames, mut video, mut audio) = (0u64, 0u64, 0u64);
+    loop {
+        if cursor == hard_end {
+            return (
+                span,
+                format!(
+                    "DHAV frame chain of {frames} frames ({video} video, {audio} audio) tiles the span exactly; when the next candidate starts here the recording continues in it. Frame payloads were not decoded — validate playback with FFmpeg."
+                ),
+            );
+        }
+        if cursor + 24 > hard_end {
+            break;
+        }
+        let mut head = [0u8; 24];
+        if !reader.read_at(cursor, &mut head) {
+            return fallback();
+        }
+        if &head[..4] != b"DHAV" || !matches!(head[4], 0xF0 | 0xF1 | 0xFC | 0xFD) {
+            break;
+        }
+        let len = u64::from(u32::from_le_bytes([head[12], head[13], head[14], head[15]]));
+        if !(24..=MAX_DHAV_FRAME).contains(&len) {
+            break;
+        }
+        if cursor + len > hard_end {
+            if frames == 0 {
+                break;
+            }
+            return (
+                span,
+                format!(
+                    "DHAV frame at +{} declares {} bytes but only {} remain — truncated tail (possible fragmentation or capped span); {frames} complete frames before it.",
+                    cursor - start,
+                    len,
+                    hard_end - cursor
+                ),
+            );
+        }
+        let mut foot = [0u8; 4];
+        if !reader.read_at(cursor + len - 8, &mut foot) {
+            return fallback();
+        }
+        if &foot != b"dhav" {
+            break;
+        }
+        frames += 1;
+        match head[4] {
+            0xFC | 0xFD => video += 1,
+            0xF0 => audio += 1,
+            _ => {}
+        }
+        cursor += len;
+    }
+    if frames == 0 {
+        return (
+            0,
+            "DHAV header without a complete frame (no footer) — not a frame chain.".to_string(),
+        );
+    }
+    (
+        cursor - start,
+        format!(
+            "DHAV frame chain of {frames} frames ({video} video, {audio} audio) ends at +{}: the next frame header does not parse — end of the recording or a fragmentation gap. Frame payloads were not decoded — validate playback with FFmpeg.",
+            cursor - start
+        ),
+    )
+}
+
+/// MPEG program-stream extent = the chain of packs from `start`: each
+/// pack header is followed by PES packets that declare their own length,
+/// and the chain ends at the program end code, at the first byte that is
+/// not a start code where one is due, or at the span boundary.
+pub(super) fn ps_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
+    let fallback = || {
+        (
+            span,
+            "MPEG-PS pack walk unavailable; heuristic boundary.".to_string(),
+        )
+    };
+    let Some(mut reader) = ChainReader::open(source, start) else {
+        return fallback();
+    };
+    let hard_end = start + span;
+    let mut cursor = start;
+    let (mut packs, mut packets) = (0u64, 0u64);
+    let truncated = |at: u64, want: u64, packs: u64| {
+        if packs == 0 {
+            return (
+                0,
+                "MPEG-PS pack header whose first pack runs past the span — not a program stream here."
+                    .to_string(),
+            );
+        }
+        (
+            span,
+            format!(
+                "MPEG-PS packet at +{} declares {} bytes but only {} remain — truncated tail (possible fragmentation or capped span); {packs} complete packs before it.",
+                at - start,
+                want,
+                hard_end - at
+            ),
+        )
+    };
+    loop {
+        if cursor == hard_end {
+            return (
+                span,
+                format!(
+                    "MPEG-PS pack chain of {packs} packs ({packets} PES packets) tiles the span exactly; when the next candidate starts here the stream continues in it. Payloads were not decoded — validate playback with FFmpeg."
+                ),
+            );
+        }
+        let avail = (hard_end - cursor).min(14) as usize;
+        if avail < 4 {
+            break;
+        }
+        let mut head = [0u8; 14];
+        if !reader.read_at(cursor, &mut head[..avail]) {
+            return fallback();
+        }
+        if head[..3] != [0, 0, 1] {
+            break;
+        }
+        match head[3] {
+            0xBA => match ps_pack_header_len(&head[..avail], 0) {
+                Ok(Some(len)) if cursor + len <= hard_end => {
+                    packs += 1;
+                    cursor += len;
+                }
+                Ok(Some(len)) => return truncated(cursor, len, packs),
+                Err(()) => return truncated(cursor, 14, packs),
+                Ok(None) => break,
+            },
+            0xB9 => {
+                cursor += 4;
+                return (
+                    cursor - start,
+                    format!(
+                        "MPEG-PS pack chain of {packs} packs ({packets} PES packets) closed by the program end code at +{} — structurally complete stream. Payloads were not decoded — validate playback with FFmpeg.",
+                        cursor - start
+                    ),
+                );
+            }
+            id if id >= 0xBB => {
+                if avail < 6 {
+                    return truncated(cursor, 6, packs);
+                }
+                let len = u64::from(u16::from_be_bytes([head[4], head[5]]));
+                if len == 0 {
+                    break;
+                }
+                if cursor + 6 + len > hard_end {
+                    return truncated(cursor, 6 + len, packs);
+                }
+                packets += 1;
+                cursor += 6 + len;
+            }
+            _ => break,
+        }
+    }
+    if packs == 0 {
+        return (
+            0,
+            "MPEG-PS pack header without a following packet chain — not a program stream."
+                .to_string(),
+        );
+    }
+    (
+        cursor - start,
+        format!(
+            "MPEG-PS pack chain of {packs} packs ({packets} PES packets) ends at +{}: no start code where the next packet is due — end of the recording or a fragmentation gap. Payloads were not decoded — validate playback with FFmpeg.",
+            cursor - start
+        ),
+    )
 }
 
 /// RIFF declares its file size at +4 (u32le, size-8) — the most precise
