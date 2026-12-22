@@ -58,6 +58,10 @@
 /* ---- filter bar: one 40px row (wraps only when the frame is too narrow) ---- */
 :where(.ft-viewer) .topbar { display: flex; align-items: center; gap: 6px; padding: 4px 8px; min-height: 40px; background: var(--surface); border-bottom: 1px solid var(--line); flex-wrap: wrap; min-width: 0; position: relative; z-index: 35; }
 :where(.ft-viewer) .topbar input[type="search"] { flex: 1 1 220px; min-width: 220px; }
+:where(.ft-viewer) .query-hint { position: absolute; top: calc(100% + 4px); left: 48px; z-index: 40; padding: 4px 10px; background: var(--surface); color: var(--text); border: 1px solid var(--accent); border-radius: 6px; box-shadow: var(--shadow); font-size: 13px; }
+:where(.ft-viewer) .query-hint[hidden] { display: none; }
+:where(.ft-viewer) #playheadClock { flex: none; margin-left: auto; font-size: 13px; white-space: nowrap; }
+:where(.ft-viewer) #playheadClock[hidden] { display: none; }
 :where(.ft-viewer) .topbar > select { flex: 0 1 auto; width: auto; max-width: 150px; min-width: 104px; text-overflow: ellipsis; }
 html:root .ft-viewer .count-pills { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
 /* Pressed = filter on: inverted fill + thicker ring (not colour alone). */

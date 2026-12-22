@@ -13,7 +13,8 @@
   </header>
   <div class="topbar" role="search" aria-label="증거 검색과 필터" data-i18n-aria-label="layout.searchLabel">
     <button id="btnRail" type="button" class="quiet icon" aria-expanded="true" aria-controls="leftRail" aria-label="필터 패널 접기/펼치기 (Ctrl+B)" data-i18n-aria-label="layout.railToggle" title="필터 패널 접기/펼치기 (Ctrl+B)" data-i18n-title="layout.railToggle"><svg class="ic" aria-hidden="true"><use href="#i-menu"/></svg></button>
-    <input id="query" type="search" placeholder="경로, ID, 파서, 해시 검색" data-i18n-placeholder="search.placeholder" aria-label="검색" data-i18n-aria-label="layout.search">
+    <input id="query" type="search" placeholder="경로, 해시, 시각(14:32) 검색" data-i18n-placeholder="search.placeholder" aria-label="검색" data-i18n-aria-label="layout.search">
+    <span class="query-hint" id="queryHint" role="status" data-i18n="incident.hint" hidden>Enter: 이 시각의 영상으로 이동</span>
     <select id="kind" title="출처" data-i18n-title="filter.kind" aria-label="출처" data-i18n-aria-label="filter.kind">
       <option value="" data-i18n="filter.kind.all">전체 출처</option>
       <option value="video" data-i18n="filter.kind.video">원본 (논리 파일)</option>
@@ -136,7 +137,7 @@
       <div class="vsplitter" id="vsplitter" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="mainArea" aria-valuemin="28" aria-valuemax="72" aria-valuenow="60" aria-label="목록/뷰어 폭 조절 (←/→)" data-i18n-aria-label="layout.splitV" title="드래그: 목록/뷰어 폭 조절 / 더블클릭: 기본값" data-i18n-title="split.v"></div>
       <section class="media" aria-label="미리보기" data-i18n-aria-label="layout.preview">
       <div class="player">
-        <div class="media-title"><h2 id="mediaTitle">-</h2><span id="mediaStatus" class="badge">-</span></div>
+        <div class="media-title"><h2 id="mediaTitle">-</h2><span id="playheadClock" class="muted num" data-i18n-title="incident.clockTip" title="파일 이름에 적힌 기기 시각에 재생 위치를 더한 값입니다 — 기기 시계의 정확성은 확인되지 않았습니다" hidden></span><span id="mediaStatus" class="badge">-</span></div>
         <div class="media-stage" id="mediaStage" tabindex="0" role="region" aria-label="영상" data-i18n-aria-label="layout.stage"></div>
         <div class="media-toolbar" id="mediaToolbar" data-region="mediaToolbar" role="toolbar" aria-label="영상 도구" data-i18n-aria-label="tb.label">
           <div class="tb-row tb-transport">
@@ -287,6 +288,7 @@
           <tr><td><code>enter</code></td><td data-i18n="sc.preview">현재 증거 미리보기</td></tr>
           <tr><td><code>1</code> / <code>2</code> / <code>3</code></td><td data-i18n="sc.mark">현재 증거 판독 완료 / 중요 / 검증 대기 (다음으로 이동)</td></tr>
           <tr><td><code>0</code></td><td data-i18n="sc.unmarkKeep">현재 증거 마크 해제 (메모는 유지)</td></tr>
+          <tr><td><code>m</code></td><td data-i18n="sc.note">현재 증거의 메모 쓰기 (esc로 돌아가기)</td></tr>
           <tr><td><code>ctrl+z</code> / <code>ctrl+y</code></td><td data-i18n="sc.undo">실행 취소 / 다시 실행 (마크·태그·구간)</td></tr>
           <tr><td><code>ctrl+a</code></td><td data-i18n="sc.selAll">필터 결과 전체 선택</td></tr>
           <tr><td><code>ctrl+d</code></td><td data-i18n="sc.clear">선택 해제</td></tr>

@@ -1,4 +1,7 @@
 let mediaRenderedFor = null;
+// Set by the keyboard triage keys (80-review.js): the record they move to
+// starts playing. A click on a card only shows it.
+let playNextStage = false;
 let telemetryDrawnFor = null;
 let telemetryDrawnKey = "";
 
@@ -116,7 +119,12 @@ function renderDetails() {
       v.addEventListener("loadedmetadata", applyVideoScale);
     });
     mediaRenderedFor = mediaKey;
+    if (playNextStage) playableVideo()?.play().catch(() => {}); // the other pane follows
+    const clocked = currentVideo();
+    if (clocked) for (const type of ["timeupdate", "seeked"]) clocked.addEventListener(type, renderPlayheadClock, { signal: ftSignal });
   }
+  playNextStage = false;
+  renderPlayheadClock();
   applyVideoScale();
   updateRangeLabel();
   const mark = markOf(record);
@@ -620,6 +628,11 @@ function renderActiveFilters() {
     `<button type="button" class="quiet af-chip" data-af="${key}" aria-label="${escapeHtml(tf("layout.clearFilter", { label }))}" title="${escapeHtml(tf("layout.clearFilter", { label }))}"><span>${escapeHtml(label)}</span><span class="af-x" aria-hidden="true">${ftIcon("x")}</span></button>`);
   if (list.length > 1) chips.push(`<button type="button" class="quiet" data-af="all">${escapeHtml(t("layout.clearAll"))}</button>`);
   host.innerHTML = chips.join("");
+}
+
+function clearAllFilters() {
+  state.dirFilter = "";
+  clearActiveFilter("all");
 }
 
 function clearActiveFilter(key) {

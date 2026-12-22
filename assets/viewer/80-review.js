@@ -6,6 +6,7 @@ function moveActive(step) {
   const nextId = filtered[next].id;
   const nextPage = Math.floor(next / state.pageSize) + 1;
   const pageChanged = nextPage !== state.currentPage;
+  playNextStage = nextId !== state.activeId;
   state.activeId = nextId;
   if (pageChanged) {
     state.currentPage = nextPage;
@@ -20,6 +21,17 @@ function moveActive(step) {
   if (card) { card.classList.add("active"); card.tabIndex = 0; }
   card?.scrollIntoView({ block: "nearest" });
   renderDetails();
+}
+
+// m: straight to the note of the active record (Esc returns to its card).
+function editNote() {
+  if (refuseLockedEdit()) return;
+  document.getElementById("tabSummary")?.click();
+  const note = document.getElementById("evidenceNote");
+  if (!note) { toast(t("toast.pickEvidence")); return; }
+  note.scrollIntoView({ block: "center" });
+  note.focus({ preventScroll: true });
+  note.setSelectionRange(note.value.length, note.value.length);
 }
 
 function toggleActiveSelection() {
@@ -506,6 +518,7 @@ function markActive(status) {
     if (indexInList(after, before[i].id) >= 0) { next = before[i]; break; }
   }
   state.activeId = next?.id || after[Math.min(index, after.length - 1)]?.id || null;
+  playNextStage = state.activeId !== id;
   state.currentPage = Math.max(1, Math.floor(indexInList(after, state.activeId) / state.pageSize) + 1);
   render();
 }
@@ -525,6 +538,7 @@ function moveToUnreviewed(step) {
     const index = (((base + step * offset) % total) + total) % total;
     const record = filtered[index];
     if (!isReviewed(record)) {
+      playNextStage = record.id !== state.activeId;
       focusRecordId(record.id);
       render();
       els.recordGrid.querySelector(`.card[data-id="${CSS.escape(state.activeId)}"]`)?.scrollIntoView({ block: "nearest" });
@@ -732,7 +746,11 @@ document.addEventListener("keydown", event => {
   // empty-state column — [data-keys="off"]) never feeds viewer shortcuts.
   if (el && el.closest && el.closest('[data-keys="off"]')) return;
   if (isTypingTarget(el)) {
-    if (event.key === "Escape") el.blur();
+    if (event.key === "Escape") {
+      el.blur();
+      // Back to the card, so the next 1/2/3 or j goes on from the note.
+      if (el.id === "evidenceNote") els.recordGrid.querySelector(".card.active")?.focus({ preventScroll: true });
+    }
     return;
   }
   if ((tag === "SELECT" || tag === "INPUT" || tag === "VIDEO") && NATIVE_NAV_KEYS.has(event.key)) return;
@@ -782,6 +800,7 @@ document.addEventListener("keydown", event => {
     case "]": rateStep(1); break;
     case "i": setRangePoint("in"); break;
     case "o": setRangePoint("out"); break;
+    case "m": event.preventDefault(); editNote(); break;
     case "f": toggleFullscreen(); break;
     case "t": toggleTheater(); break;
     case "p": togglePip(); break;
@@ -806,11 +825,21 @@ document.addEventListener("keydown", event => {
 els.query.addEventListener("input", () => {
   clearTimeout(els.query._debounce);
   els.query._debounce = setTimeout(() => {
-    state.query = els.query.value.trim().toLowerCase();
+    // A time is no text to filter by: Enter goes to the video showing it.
+    const time = parseIncidentInput(els.query.value);
+    queryHint.hidden = !time;
+    state.query = time ? "" : els.query.value.trim().toLowerCase();
     state.currentPage = 1;
     render();
   }, 150);
 });
+els.query.addEventListener("keydown", event => {
+  if (event.key !== "Enter" || event.isComposing) return;
+  if (!jumpToIncident(els.query.value)) return;
+  event.preventDefault();
+  queryHint.hidden = true;
+});
+const queryHint = document.getElementById("queryHint");
 els.kind.addEventListener("change", () => { state.kind = els.kind.value; state.currentPage = 1; render(); });
 els.status.addEventListener("change", () => { state.status = els.status.value; state.currentPage = 1; render(); });
 els.pageSize.addEventListener("change", () => {

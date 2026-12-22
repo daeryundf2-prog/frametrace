@@ -19,6 +19,7 @@ harnesses=(
   "verify-jobs-e2e --no-build"
   "verify-start-screen"
   "verify-cards"
+  "verify-triage"
   "verify-review-batch --unit"
   "bench-viewer"
   "check-a11y"
