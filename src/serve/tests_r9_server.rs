@@ -304,12 +304,12 @@ fn logged_calls(log: &Path) -> Vec<String> {
 /// released would): every promotion rename fails, and the rename budget
 /// is shortened to the bare backoff on this thread (finalize runs on it).
 fn block_promotion() {
-    super::jobs::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(usize::MAX));
+    super::finalize::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(usize::MAX));
     crate::package::RENAME_BUDGET_OVERRIDE.with(|cell| cell.set(Some(Duration::ZERO)));
 }
 
 fn unblock_promotion() {
-    super::jobs::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(0));
+    super::finalize::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(0));
     crate::package::RENAME_BUDGET_OVERRIDE.with(|cell| cell.set(None));
 }
 
@@ -427,9 +427,9 @@ fn r10_s1_promotion_is_retried_past_a_transient_failure() {
     let fake = packaging_fake(&root, &root.join("calls.log"), "package_1", None);
     let state: SharedState = Arc::new(Mutex::new(JobState::new()));
     state_lock(&state).case_dir = Some(case.clone());
-    super::jobs::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(6));
+    super::finalize::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(6));
     let response = finalize_with_exe(&fake, &case, "홍길동", &state);
-    let left = super::jobs::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.replace(0));
+    let left = super::finalize::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.replace(0));
     let value: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(value["ok"], true, "{response}");
     assert_eq!(left, 0, "every injected failure was retried");

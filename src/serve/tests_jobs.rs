@@ -141,7 +141,7 @@ fn import_marks_batch_runs_make_report_once_on_last_chunk() {
         Ok(String::new())
     };
     let send = |req: Request| {
-        parse(&super::jobs::api_import_marks_with_runner(
+        parse(&super::marks::api_import_marks_with_runner(
             &req, &state, &runner,
         ))
     };
@@ -201,7 +201,7 @@ fn import_marks_conflict_response_shape() {
     let state = bound_state(&case_dir, "review-ready");
     let runner = |_: &[String]| Ok(String::new());
     let send = |req: Request| {
-        parse(&super::jobs::api_import_marks_with_runner(
+        parse(&super::marks::api_import_marks_with_runner(
             &req, &state, &runner,
         ))
     };
@@ -374,7 +374,7 @@ fn deferred_drain_records_conflicts_file_and_status_count() {
         Some("server"),
         "stale queued save not applied"
     );
-    let journal_path = case_dir.join(super::jobs::PENDING_MARK_CONFLICTS_FILE);
+    let journal_path = case_dir.join(super::marks::PENDING_MARK_CONFLICTS_FILE);
     let journal = std::fs::read_to_string(&journal_path).unwrap();
     let lines: Vec<serde_json::Value> = journal.lines().map(parse).collect();
     assert_eq!(lines.len(), 1, "{journal}");
@@ -406,7 +406,7 @@ fn deferred_drain_records_conflicts_file_and_status_count() {
     assert_eq!(parse(&api_status(&restarted))["mark_conflicts"]["count"], 1);
     // The examiner decides ("내 값") and saves with the current base.
     let runner = |_: &[String]| Ok(String::new());
-    let resolved = parse(&super::jobs::api_import_marks_with_runner(
+    let resolved = parse(&super::marks::api_import_marks_with_runner(
         &v2_request("vid_1", "mine again", 1, "w-a", None),
         &state,
         &runner,
@@ -433,7 +433,7 @@ fn deferred_drain_records_conflicts_file_and_status_count() {
 
 fn import_body(state: &SharedState, body: serde_json::Value) -> serde_json::Value {
     let runner = |_: &[String]| Ok(String::new());
-    parse(&super::jobs::api_import_marks_with_runner(
+    parse(&super::marks::api_import_marks_with_runner(
         &request(
             "POST",
             "/api/import-marks",
@@ -540,7 +540,7 @@ fn mark_conflicts_endpoint_resolution_rule_and_finalize_block() {
     );
     assert!(
         !case_dir
-            .join(super::jobs::SIGNOFF_PENDING_REL_PATH)
+            .join(super::finalize::SIGNOFF_PENDING_REL_PATH)
             .exists()
     );
     assert!(!case_dir.join(crate::report::SIGNOFF_REL_PATH).exists());
@@ -570,7 +570,7 @@ fn mark_conflicts_endpoint_resolution_rule_and_finalize_block() {
     assert_eq!(v1["applied"], serde_json::json!({"vid_1": 2}), "{v1}");
     assert_eq!(parse(&api_status(&state))["mark_conflicts"]["count"], 1);
     // The window decides with the current base (2 >= journaled 1).
-    let decided = parse(&super::jobs::api_import_marks_with_runner(
+    let decided = parse(&super::marks::api_import_marks_with_runner(
         &v2_request("vid_1", "decided", 2, "w-a", None),
         &state,
         &|_: &[String]| Ok(String::new()),
@@ -603,7 +603,7 @@ fn records_meta_annotations_include_revisions() {
     assert_eq!(empty["annotations"]["marks"], serde_json::json!([]));
     assert_eq!(empty["annotations"]["revisions"], serde_json::json!({}));
     let runner = |_: &[String]| Ok(String::new());
-    let saved = parse(&super::jobs::api_import_marks_with_runner(
+    let saved = parse(&super::marks::api_import_marks_with_runner(
         &v2_request("vid_1", "n", 0, "w-a", None),
         &state,
         &runner,
@@ -1283,7 +1283,7 @@ fn marks_imported_json_is_rewritten_atomically_without_temp_leftovers() {
     let marks_path = case_dir.join("marks-imported.json");
     std::fs::write(&marks_path, b"stale half-written import").unwrap();
     let state = bound_state(&case_dir, "review-ready");
-    let saved = parse(&super::jobs::api_import_marks_with_runner(
+    let saved = parse(&super::marks::api_import_marks_with_runner(
         &marks_request("vid_0007"),
         &state,
         &|_| Ok(String::new()),

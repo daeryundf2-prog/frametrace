@@ -18,10 +18,12 @@ pub(crate) use std::thread;
 pub(crate) use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod discovery;
+mod finalize;
 mod finalize_journal;
 mod fs_tools;
 mod http;
 mod jobs;
+mod marks;
 mod media;
 mod proc;
 mod recent;
@@ -91,18 +93,19 @@ mod tools;
 pub(crate) use discovery::{
     find_running_server, publish_local_server, token_for_port, write_instance_file,
 };
+pub(crate) use finalize::api_finalize;
 pub(crate) use http::{
     MAX_CAPTURE_FRAME_BODY, Request, body_value, instance_fingerprint, is_viewer_page_path, json,
     json_string, page, path_is_under, plain, query_value, request_is_localhost_trusted,
     valid_token, viewer_page, write_simple,
 };
-#[cfg(test)]
-pub(crate) use jobs::api_mark_conflicts;
 pub(crate) use jobs::{
-    api_audio_measure, api_carve, api_finalize, api_import_marks, api_marks_pending,
-    api_recover_deleted, api_start, api_verify_sources, case_job_json, default_case_dir_checked,
-    pending_marks_count, run_step, run_step_cancellable,
+    api_audio_measure, api_carve, api_recover_deleted, api_start, api_verify_sources,
+    case_job_json, default_case_dir_checked, run_step, run_step_cancellable,
 };
+#[cfg(test)]
+pub(crate) use marks::api_mark_conflicts;
+pub(crate) use marks::{api_import_marks, api_marks_pending, pending_marks_count};
 #[cfg(test)]
 pub(crate) use media::newest_package_dir;
 pub(crate) use media::{
@@ -147,8 +150,8 @@ pub(crate) use http::{
 #[cfg(test)]
 pub(crate) use jobs::{
     STEP_OUTPUT_TAIL_BYTES, build_selection_file, carve_with_exe, drain_capped,
-    enter_review_partial, finalize_with_exe, phase1_scan_args, recover_deleted_with_exe,
-    run_folder_enrichment, source_is_volume_root, start_media_roots, warn_step,
+    enter_review_partial, phase1_scan_args, recover_deleted_with_exe, run_folder_enrichment,
+    source_is_volume_root, start_media_roots, warn_step,
 };
 #[cfg(test)]
 pub(crate) use jobs::{audio_measure_with_exe, enrichment_plan};
@@ -158,7 +161,7 @@ pub(crate) use media::{
 };
 // The fake-CLI tests use these (unix scripts and Windows `.cmd` fakes).
 #[cfg(test)]
-pub(crate) use jobs::SIGNOFF_PENDING_REL_PATH;
+pub(crate) use finalize::{SIGNOFF_PENDING_REL_PATH, finalize_with_exe};
 // Unused by the current Windows test set; kept for the fake-CLI tests.
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -1578,7 +1581,7 @@ pub(crate) fn route(request: &Request, state: &SharedState) -> Vec<u8> {
         ("GET", "/api/records") => json(api_records(request, state)),
         ("GET", "/api/records-meta") => json(api_records_meta(state)),
         ("GET", "/api/status") => json(api_status(state)),
-        ("GET", "/api/mark-conflicts") => json(jobs::api_mark_conflicts_page(request, state)),
+        ("GET", "/api/mark-conflicts") => json(marks::api_mark_conflicts_page(request, state)),
         ("GET", "/api/marks-pending") => json(api_marks_pending(request, state)),
         ("POST", "/api/launch-code") => json(api_launch_code(state)),
         ("POST", "/api/start") => json(api_start(request, state)),

@@ -181,7 +181,7 @@ fn large_manifest_case(
 ) -> super::finalize_journal::FinalizeJournal {
     use super::tests_r16_server::{finalize_ok, interrupted_finalize};
     finalize_ok(bin, case, "홍길동");
-    let journal = interrupted_finalize(bin, case, super::jobs::FinalizeStop::Package);
+    let journal = interrupted_finalize(bin, case, super::finalize::FinalizeStop::Package);
     let manifest = case
         .join("reports")
         .join(&journal.package_name)
@@ -455,7 +455,7 @@ fn r18_s4_writer_gone_prints_the_recovery_log() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Chain);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Chain);
         super::finalize_journal::FAIL_LOCAL_PAST_OPEN.with(|cell| cell.set(true));
         let out = super::finalize_journal::cli_writer_gone(&case, false);
         super::finalize_journal::FAIL_LOCAL_PAST_OPEN.with(|cell| cell.set(false));

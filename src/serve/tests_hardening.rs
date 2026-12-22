@@ -10,7 +10,7 @@ mod fake_tools;
 use fake_tools::{cmd_grandchild_sleeper, kill_pid, pid_alive, write_fake};
 // mod.rs re-exports this only for unix (B-owned gate): reach it by path elsewhere.
 #[cfg(not(unix))]
-use super::jobs::SIGNOFF_PENDING_REL_PATH;
+use super::finalize::SIGNOFF_PENDING_REL_PATH;
 
 fn scratch(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ft-hard-{label}-{}", std::process::id()));
