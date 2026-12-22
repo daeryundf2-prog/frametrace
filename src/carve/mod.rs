@@ -30,7 +30,8 @@ pub use signatures::{CarveProgress, find_video_signatures_in};
 const CHUNK_SIZE: usize = 1024 * 1024;
 
 /// Overlap must cover the longest signature lookahead: MPEG-TS detection
-/// needs 3 more 0x47 syncs at +188/+376/+564, so 4*188 = 752 bytes.
+/// needs 3 more 0x47 syncs at +188/+376/+564 (M2TS: +4 then +196/+388/
+/// +580), so 4*188 = 752 bytes covers both.
 const OVERLAP_SIZE: usize = 4 * 188;
 
 const DEFAULT_MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -601,10 +602,10 @@ pub fn carve_file(
             refine_extent(&source_path, hit, available, options.max_bytes);
         // Single-run TS noise floor: a real fragment needs more than the
         // 4 detection packets; anything smaller is almost always garbage.
-        let min_bytes = if hit.signature == "mpegts-sync" {
-            (188 * 8) as u64
-        } else {
-            MIN_CARVE_BYTES
+        let min_bytes = match hit.signature.as_str() {
+            "mpegts-sync" => 188 * 8,
+            "m2ts-sync" => 192 * 8,
+            _ => MIN_CARVE_BYTES,
         };
         if size_bytes < min_bytes {
             tiny_skipped.push(hit.offset);

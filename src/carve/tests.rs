@@ -132,10 +132,12 @@ fn annexb_anchors_coalesce_within_one_stream_run() {
 #[test]
 fn mpegts_detects_run_start_not_mid_run() {
     // Eight sync-aligned packets form one run — only the first packet
-    // boundary may produce a hit.
-    let mut buf = vec![0u8; 188 * 8];
+    // boundary may produce a hit. Packets carry a plausible TS header
+    // (the sync byte alone is not one: a timestamp byte in an M2TS
+    // stream reads 0x47 for dozens of packets in a row).
+    let mut buf = Vec::new();
     for i in 0..8 {
-        buf[i * 188] = 0x47;
+        buf.extend_from_slice(&ts_packet(0x100, i, true));
     }
     let mut hits = Vec::new();
     scan_buffer(&buf, 0, 0, &mut hits);
@@ -147,15 +149,26 @@ fn mpegts_detects_run_start_not_mid_run() {
     assert_eq!(ts[0].offset, 0);
 
     // A run starting at offset 500 inside other data.
-    let mut buf2 = vec![0u8; 2000];
+    let mut buf2 = vec![0u8; 500];
     for i in 0..6 {
-        buf2[500 + i * 188] = 0x47;
+        buf2.extend_from_slice(&ts_packet(0x100, i, true));
     }
+    buf2.extend_from_slice(&[0u8; 372]);
     let mut hits2 = Vec::new();
     scan_buffer(&buf2, 0, 0, &mut hits2);
     assert_eq!(hits2.len(), 1);
     assert_eq!(hits2[0].offset, 500);
     assert_eq!(hits2[0].extension, "ts");
+
+    // Bare sync bytes with a reserved adaptation_field_control (00) are
+    // not a TS run.
+    let mut bare = vec![0u8; 188 * 8];
+    for i in 0..8 {
+        bare[i * 188] = 0x47;
+    }
+    let mut hits3 = Vec::new();
+    scan_buffer(&bare, 0, 0, &mut hits3);
+    assert!(hits3.is_empty(), "{hits3:?}");
 }
 
 #[test]
@@ -217,7 +230,7 @@ fn extents_follow_container_structure() {
         tsdata[i * 188] = 0x47;
     }
     fs::write(&ts, &tsdata).unwrap();
-    let (extent, note) = super::ts_extent(&ts, 0, tsdata.len() as u64);
+    let (extent, note) = super::ts_extent(&ts, 0, tsdata.len() as u64, 188, 0);
     assert_eq!(extent, 188 * 10);
     assert!(note.contains("sync lost"), "{note}");
 
@@ -1754,6 +1767,64 @@ fn jpeg_extent_follows_markers_and_rejects_bare_soi() {
     assert!(result.artifacts.is_empty(), "{:?}", result.artifacts);
     assert!(result.scan_complete);
     let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+    let _ = fs::remove_dir_all(&root);
+}
+
+// --- BDAV / M2TS (192-byte packets) -------------------------------------
+
+/// A 192-byte-packet stream is one m2ts-sync candidate; a plain 188-byte
+/// stream never reads as M2TS and vice versa.
+#[test]
+fn m2ts_run_is_detected_once_and_not_confused_with_plain_ts() {
+    let mut rng = super::test_fixtures::Rng::new(31);
+    let mut buf = rng.bytes(2_001);
+    let start = buf.len() as u64;
+    buf.extend(super::test_fixtures::m2ts_stream(&mut rng, 400));
+    buf.extend(rng.bytes(1_500));
+    let plain = buf.len() as u64;
+    for i in 0..300u32 {
+        let mut packet = ts_packet(0x11, (i & 15) as u8, true);
+        packet[4..].copy_from_slice(&rng.payload(184));
+        buf.extend_from_slice(&packet);
+    }
+    buf.extend(rng.bytes(999));
+    let hits = scan_with_rules(&buf, u64::MAX);
+    let runs: Vec<(u64, &str)> = hits
+        .iter()
+        .filter(|h| h.signature.ends_with("-sync"))
+        .map(|h| (h.offset, h.signature.as_str()))
+        .collect();
+    assert_eq!(runs, vec![(start, "m2ts-sync"), (plain, "mpegts-sync")]);
+    assert_eq!(
+        hits.iter().find(|h| h.offset == start).unwrap().extension,
+        "m2ts"
+    );
+    // Split at max_bytes lands on packet boundaries.
+    let stream = super::test_fixtures::m2ts_stream(&mut rng, 4_000);
+    let split = scan_with_rules(&stream, 200_000);
+    let offsets: Vec<u64> = split.iter().map(|h| h.offset).collect();
+    assert!(offsets.len() >= 3, "{offsets:?}");
+    for pair in offsets.windows(2) {
+        assert!(pair[1] - pair[0] <= 200_000);
+        assert_eq!(pair[1] % 192, 0);
+    }
+}
+
+/// The M2TS extent is the sync-aligned run of 192-byte packets.
+#[test]
+fn m2ts_extent_follows_the_packet_run() {
+    let root = std::env::temp_dir().join(format!("ft-m2ts-extent-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut rng = super::test_fixtures::Rng::new(32);
+    let stream = super::test_fixtures::m2ts_stream(&mut rng, 250);
+    let mut data = stream.clone();
+    data.extend(rng.bytes(3_000));
+    let path = root.join("a.m2ts");
+    fs::write(&path, &data).unwrap();
+    let (extent, note) = super::ts_extent(&path, 0, data.len() as u64, 192, 4);
+    assert_eq!(extent, stream.len() as u64);
+    assert!(note.contains("sync lost"), "{note}");
     let _ = fs::remove_dir_all(&root);
 }
 

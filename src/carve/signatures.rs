@@ -242,6 +242,9 @@ pub(super) fn validation_note_for_signature(signature: &str) -> &'static str {
         "mpegts-sync" => {
             "MPEG-TS sync-aligned packet run (188-byte packets, 0x47 sync); a fragmented TS file may appear as multiple separate run candidates."
         }
+        "m2ts-sync" => {
+            "BDAV/M2TS sync-aligned packet run (192-byte packets: 4-byte arrival timestamp + 188-byte TS packet); AVCHD camcorder footage; a fragmented file may appear as multiple run candidates."
+        }
         _ => {
             "Signature-based contiguous carve only; verify playback/container integrity before reporting as recovered video."
         }
@@ -571,25 +574,54 @@ pub(super) fn scan_buffer_state(
         // A run longer than segment_bytes gets a hit at the first
         // packet boundary past the limit (mid-run, so the previous
         // segment ends exactly there).
-        let ts_aligned = scan[index] == 0x47
-            && scan.get(index + 188) == Some(&0x47)
-            && scan.get(index + 376) == Some(&0x47)
-            && scan.get(index + 564) == Some(&0x47);
-        if ts_aligned {
-            suppress.chain_until = suppress.chain_until.max(absolute + 4 * 188);
-            let run_start = if index >= 188 {
-                scan[index - 188] != 0x47
+        //
+        // BDAV/M2TS (AVCHD camcorders, Blu-ray) wraps each TS packet in a
+        // 4-byte arrival timestamp: 192-byte stride, sync at +4. The two
+        // strides never match the same bytes (the other stride's sync
+        // position falls inside a packet header or timestamp).
+        //
+        // Timestamp bytes change slowly, so one of them reads 0x47 for
+        // dozens of packets in a row and would pass as a sync column in a
+        // shifted phase; every probed header must therefore also look
+        // like a TS header (transport_error_indicator clear, adaptation
+        // field control not the reserved 00), and the column 4 bytes
+        // after the sync may not be 0x47 throughout (that is the real
+        // sync seen from the timestamp's first byte).
+        for (stride, sync_at, signature, extension) in [
+            (188usize, 0usize, "mpegts-sync", "ts"),
+            (192, 4, "m2ts-sync", "m2ts"),
+        ] {
+            let header_ok = |sync: usize| {
+                scan.get(sync) == Some(&0x47)
+                    && scan.get(sync + 1).is_some_and(|b| b & 0x80 == 0)
+                    && scan.get(sync + 3).is_some_and(|b| b & 0x30 != 0)
+            };
+            let aligned = (0..4).all(|packet| header_ok(index + sync_at + packet * stride))
+                && !(0..4)
+                    .all(|packet| scan.get(index + sync_at + packet * stride + 4) == Some(&0x47));
+            if !aligned {
+                continue;
+            }
+            suppress.chain_until = suppress.chain_until.max(absolute + (4 * stride) as u64);
+            // The previous packet's sync byte sits `stride` before this
+            // one's; index < 188 cannot see it and is only trusted at file
+            // start (the previous chunk judged those positions).
+            let previous_sync = index + sync_at >= stride;
+            let run_start = if previous_sync {
+                scan[index + sync_at - stride] != 0x47
             } else {
                 overlap_len == 0
             };
-            let mid_run = index >= 188 && !run_start;
-            if (run_start || (mid_run && segment_due(188))) && absolute >= suppress.embedded_until {
+            let mid_run = previous_sync && !run_start;
+            if (run_start || (mid_run && segment_due(stride as u64)))
+                && absolute >= suppress.embedded_until
+            {
                 push_hit(
                     hits,
                     CarveHit {
                         offset: absolute,
-                        signature: "mpegts-sync".to_string(),
-                        extension: "ts".to_string(),
+                        signature: signature.to_string(),
+                        extension: extension.to_string(),
                         nested_in: None,
                     },
                 );
