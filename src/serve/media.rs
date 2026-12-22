@@ -1424,9 +1424,9 @@ enum MediaRefusal {
     Other(String),
 }
 
-/// What `make-proxy`, `extract-telemetry` or a clip export is asked to read. A `vid_*` id
-/// is resolved through the index only (C12). Carved / filesystem records
-/// carry non-indexed ids (carve_*, fls_*): for those the viewer also sends
+/// What `make-proxy`, `extract-telemetry` or a clip export is asked to read.
+/// A `vid_*` id is resolved through the index only (C12). Carved / filesystem
+/// records carry non-indexed ids (carve_*, fls_*): for those the viewer also sends
 /// the record's file path, honoured only inside the approved media roots.
 fn playable_selector(
     request: &Request,
@@ -1440,19 +1440,21 @@ fn playable_selector(
     }
     let alt = body_value(&request.body, "path").unwrap_or_default();
     let candidate = PathBuf::from(alt.trim());
+    let roots = state_lock(state).media_roots.clone();
+    // Item 8: a UNC/device path is refused before anything on disk is read.
+    if super::http::reject_remote_path(&alt, &roots).is_err() {
+        return Err(MediaRefusal::Outside);
+    }
     // A deleted-video candidate not read out of the image yet is read out
     // first.
     crate::lazy_extract::ensure_materialized(case_dir, &candidate)
         .map_err(|err| MediaRefusal::Other(format!("이미지에서 영상을 읽지 못했습니다: {err}")))?;
-    let roots = state_lock(state).media_roots.clone();
-    // Item 8: a UNC/device path never reaches canonicalize.
-    let allowed = super::http::reject_remote_path(&alt, &roots).is_ok()
-        && candidate.canonicalize().is_ok_and(|canonical| {
-            roots
-                .iter()
-                .filter_map(|root| root.canonicalize().ok())
-                .any(|root| path_is_under(&root, &canonical))
-        });
+    let allowed = candidate.canonicalize().is_ok_and(|canonical| {
+        roots
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .any(|root| path_is_under(&root, &canonical))
+    });
     if !allowed {
         return Err(MediaRefusal::Outside);
     }

@@ -499,6 +499,33 @@ fn undeletable_queue_file_never_overwrites_a_newer_save() {
     let _ = std::fs::remove_dir_all(case_dir);
 }
 
+/// A queue folder that cannot be listed is not an empty queue: a save during
+/// a short step must not be applied ahead of what may be waiting in it (the
+/// older queued body would then land on top of it).
+#[test]
+fn unlistable_queue_refuses_a_direct_save() {
+    let case_dir = temp_case("unlistable-queue");
+    let state = bound_state(&case_dir, "review-partial");
+    {
+        let mut guard = state_lock(&state);
+        guard.busy = true;
+        guard.enrichment = Some(Enrichment {
+            step: "validate",
+            label: "test",
+            stage: 2,
+            stages: 4,
+        });
+    }
+    std::fs::write(case_dir.join("marks-pending"), b"not a folder").unwrap();
+    let saved = parse(&api_import_marks(
+        &v2_request("vid_1", "new", 0, "w-a", None),
+        &state,
+    ));
+    assert_eq!(saved["ok"], false, "{saved}");
+    assert!(!saved["error"].as_str().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(case_dir);
+}
+
 /// Marks queued when the workstation was killed are applied when the case is
 /// opened again, not only after the next edit.
 #[test]
@@ -560,6 +587,15 @@ fn torn_conflict_journal_keeps_its_open_conflicts() {
         sealed["error"].as_str().unwrap().contains("저장 충돌 1건"),
         "{sealed}"
     );
+    // The examiner decides: the "resolved" line must be a line of its own.
+    let runner = |_: &[String]| Ok(String::new());
+    let decided = parse(&super::marks::api_import_marks_with_runner(
+        &v2_request("vid_1", "mine again", 1, "w-a", None),
+        &state,
+        &runner,
+    ));
+    assert_eq!(decided["ok"], true, "{decided}");
+    assert_eq!(status(&state)["mark_conflicts"]["count"], 0);
     let _ = std::fs::remove_dir_all(case_dir);
 }
 

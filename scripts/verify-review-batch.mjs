@@ -685,6 +685,7 @@ async function unitTests() {
   // §10.3: unresolved server queue conflicts (/api/status.mark_conflicts.count) block.
   assert.ok(levels({ pendingMarks: 0, saveState: 'saved', drafts: 0, markConflicts: 2 }).includes('block'), 'queue conflicts block the finalize');
   assert.ok(ex.unsavedMarksChecks({ pendingMarks: 0, saveState: 'saved', drafts: 0, markConflicts: 2 }).some(c => /저장 충돌 2건/.test(c.text)));
+  assert.ok(ex.unsavedMarksChecks({ pendingMarks: 0, saveState: 'saved', drafts: 0, conflictsError: '읽기 실패' }).some(c => c.level === 'block' && /저장 충돌/.test(c.text)), 'an unreadable conflict journal is not "no conflicts"');
   assert.equal(JSON.stringify(levels({ pendingMarks: 0, saveState: 'saved', drafts: 0, markConflicts: 0 })), '["ok"]');
   // Browser-only drafts are counted from the per-id keys (+ an unmigrated legacy key).
   const lsKeys = { 'ft.draft.c1.w1.vid_1': '{}', 'ft.draft.c1.w2.vid_2': '{}', 'ft.draft.c10.w1.vid_3': '{}', 'ft.viewer.c1.annotations.v1': '{"vid_4":{}}', other: '1' };
