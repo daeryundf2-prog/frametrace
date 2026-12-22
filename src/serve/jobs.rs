@@ -1234,6 +1234,8 @@ pub(crate) fn run_step_detailed_opts(
     // R10-I14: the audit key variables this process adopted (removed from
     // its environment at start) go to FrameTrace's own step child only.
     crate::audit_key::forward_adopted_key_env(&mut command);
+    #[cfg(test)]
+    super::finalize_journal::isolate_local_state(&mut command);
     // Spawned as a process tree (own group / Job object) so cancel reaches
     // the ffmpeg/ffprobe grandchildren, not just the direct child.
     let mut tracked = super::proc::spawn_tracked(&mut command)

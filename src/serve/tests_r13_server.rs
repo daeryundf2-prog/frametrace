@@ -33,7 +33,9 @@ fn cli_bin() -> Option<PathBuf> {
 }
 
 fn run_cli(bin: &Path, args: &[&str]) {
-    let output = std::process::Command::new(bin).args(args).output().unwrap();
+    let mut command = std::process::Command::new(bin);
+    super::finalize_journal::isolate_local_state(&mut command);
+    let output = command.args(args).output().unwrap();
     assert!(
         output.status.success(),
         "frametrace {args:?} failed: {}",
@@ -491,7 +493,9 @@ fn r13_s6_dismiss_moves_the_journal_aside() {
     let older = finalize_ok(&bin, &case, "이전검토자");
     let good = finalize_ok(&bin, &case, "홍길동");
     plant_forged_journal(&case, &good, &older);
-    let shown = std::process::Command::new(&bin)
+    let mut show = std::process::Command::new(&bin);
+    super::finalize_journal::isolate_local_state(&mut show);
+    let shown = show
         .args(["finalize-journal", case.to_str().unwrap()])
         .output()
         .unwrap();

@@ -699,7 +699,7 @@ fn local_state_dir() -> Option<PathBuf> {
 
 /// Unit tests never touch the user's real local state: one scratch base per
 /// test process. A CLI child a test starts gets it through
-/// [`isolate_local_state`] (`LOCALAPPDATA` / `XDG_CONFIG_HOME`).
+/// [`isolate_local_state`]; every step child gets it (`jobs.rs`).
 #[cfg(test)]
 fn local_state_dir() -> Option<PathBuf> {
     Some(test_local_base().join("frametrace"))
@@ -710,10 +710,12 @@ pub(crate) fn test_local_base() -> PathBuf {
     std::env::temp_dir().join(format!("ft-test-local-{}", std::process::id()))
 }
 
-/// Test helper: points a CLI child at this test process's local state.
+/// Test helper: points a CLI child at this test process's scratch config and
+/// local state, so it never reads or writes the examiner's own.
 #[cfg(test)]
 pub(crate) fn isolate_local_state(command: &mut std::process::Command) {
     let base = test_local_base();
+    command.env("APPDATA", &base);
     command.env("LOCALAPPDATA", &base);
     command.env("XDG_CONFIG_HOME", &base);
 }

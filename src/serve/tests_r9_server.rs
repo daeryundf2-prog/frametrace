@@ -223,7 +223,9 @@ fn cli_bin() -> Option<PathBuf> {
 }
 
 fn run_cli(bin: &Path, args: &[&str]) {
-    let output = std::process::Command::new(bin).args(args).output().unwrap();
+    let mut command = std::process::Command::new(bin);
+    super::finalize_journal::isolate_local_state(&mut command);
+    let output = command.args(args).output().unwrap();
     assert!(
         output.status.success(),
         "frametrace {args:?} failed: {}",
@@ -768,6 +770,7 @@ fn r10_s5_real_step_binary_keeps_the_token_from_its_grandchildren() {
     let token = "5e5e0123456789abcdef0123456789ab";
     let probe = "r10-s5-probe-visible";
     let mut command = std::process::Command::new(&bin);
+    super::finalize_journal::isolate_local_state(&mut command);
     command
         .arg("deepfake-screen")
         .arg(&media)
