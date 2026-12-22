@@ -1121,7 +1121,9 @@ fn parse_fls_entry(line: &str) -> Option<FlsEntry> {
     })
 }
 
-fn path_has_video_extension(path: &str) -> bool {
+/// Whether `path` ends in one of the video extensions the listing marks
+/// as `video_candidate` (the deleted-video triage uses the same rule).
+pub(crate) fn path_has_video_extension(path: &str) -> bool {
     let Some((_, extension)) = path.rsplit_once('.') else {
         return false;
     };
