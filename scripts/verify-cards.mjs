@@ -3,7 +3,8 @@
 // GET /api/cards is scripted (its server side has unit tests); the "card" is
 // a folder of demo clips and everything after it is the real analysis.
 //
-//   a. a card without videos, or no card: nothing is shown
+//   a. no card: nothing is shown; one without visible videos is offered for
+//      its deleted ones but never starts by itself
 //   b. the examiner typed a path: the card is offered, nothing starts
 //   c. a card with videos counts down; [취소] stops it for good
 //   c2. evidence picked during the countdown stays; the card does not start
@@ -60,7 +61,8 @@ try {
   check('a. no card: nothing shown', await box(page).isHidden());
   cards = [card('usb', 0)];
   await polled(page, 2);
-  check('a. a drive without videos: nothing shown', await box(page).isHidden());
+  await page.waitForTimeout(8000);
+  check('a. a card without visible videos is offered, never started', starts === 0 && /보이는 영상 없음/.test(await box(page).innerText()) && await box(page).getByRole('button', { name: '삭제된 영상 찾기' }).isVisible());
 
   await page.locator('#sourcePath').pressSequentially('D');
   cards = [card('one')];
@@ -116,6 +118,30 @@ try {
   await box(page).getByRole('button', { name: '결과 열기' }).click();
   const again = await until(async () => (await page.locator('#hViewerHost #recordGrid .card').count()) || null, 30000);
   check('e. [결과 열기] shows that case', !!again && (await server.getJson('/api/status')).case_dir === (ready && ready.case_dir) && starts === 1);
+  // f. Windows wants an administrator for the deleted videos: asked in one line.
+  let admin = true;
+  const asked = [];
+  await page.route('**/api/status', async (route) => { const r = await route.fetch(); const json = await r.json(); await route.fulfill({ json: { ...json, card_needs_admin: admin } }); });
+  await page.route('**/api/recover-deleted*', (route) => { asked.push(route.request().url()); admin = false; return route.fulfill({ json: { ok: false, error: '관리자 승인을 받지 못했습니다' } }); });
+  await page.locator('#cardAdminBar').waitFor({ state: 'visible', timeout: 15000 });
+  const bar = await page.evaluate(() => { const r = document.getElementById('cardAdminBar').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); return { over: r.bottom > m.top + 1, wide: document.documentElement.scrollWidth > innerWidth, foot: document.getElementById('selectionBar').getBoundingClientRect().bottom <= innerHeight + 1 }; });
+  check('f. the offer covers nothing and keeps the page in the window', !bar.over && !bar.wide && bar.foot, JSON.stringify(bar));
+  await shot(page, 'card-admin');
+  await page.click('#btnCardAdmin');
+  await until(async () => asked.length, 10000);
+  check('f. approving asks the server with admin=1 and the line goes', asked.length === 1 && /admin=1$/.test(asked[0]) && await page.locator('#cardAdminBar').isHidden(), asked.join());
+  await page.unroute('**/api/status');
+
+  // g. A formatted card: nothing visible, still analysed when asked for.
+  await page.click('#hProjectBtn');
+  await page.click('#hProjectNew');
+  await page.waitForSelector('#inputCard:not([hidden])');
+  const emptyDir = join(work, 'FORMATTED');
+  mkdirSync(emptyDir);
+  cards = [{ ...card('formatted', 0), root: emptyDir }];
+  await box(page).getByRole('button', { name: '삭제된 영상 찾기' }).click({ timeout: 15000 });
+  const empty = await until(async () => { const s = await server.getJson('/api/status'); return /FORMATTED/.test(s.case_dir || '') && !s.busy && s.phase !== 'running' && s; }, 60000);
+  check('g. a card without visible videos becomes a case', !!empty && empty.phase === 'review-ready', empty && `${empty.phase} ${empty.error || ''}`);
   check('no page errors', errors.length === 0, errors.join(' | ').slice(0, 300));
 } catch (err) {
   failed++;

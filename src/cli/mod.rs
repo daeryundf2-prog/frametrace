@@ -401,6 +401,17 @@ pub enum Commands {
     /// them out: grade deleted entries (overwrite check) and carve the
     /// unallocated space; each candidate is read when first played/exported
     ScanDeleted { case_dir: PathBuf },
+    /// Find the deleted videos of the memory card the case was made from and
+    /// read them out into the case (Windows; the card must be plugged in)
+    RecoverCard {
+        case_dir: PathBuf,
+        /// Ask Windows for administrator rights to read the card
+        #[arg(long)]
+        admin: bool,
+    },
+    /// Internal helper of recover-card --admin
+    #[command(name = "open-volume", hide = true)]
+    OpenVolume { letter: char, pid: u32 },
     /// Build a playable derived copy of a broken/recovered video (AVI
     /// re-index, moov-less MP4 rebuild); the source is never modified
     RepairVideo { case_dir: PathBuf, video: PathBuf },
@@ -1076,6 +1087,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         ),
         Commands::IndexImageFiles { case_dir } => index_image_files(&case_dir),
         Commands::ScanDeleted { case_dir } => scan_deleted(&case_dir),
+        Commands::RecoverCard { case_dir, admin } => recover_card(&case_dir, admin),
+        Commands::OpenVolume { letter, pid } => open_volume_for(letter, pid),
         Commands::RepairVideo { case_dir, video } => repair_video(&case_dir, &video),
         Commands::ValidateArtifact {
             case_dir,

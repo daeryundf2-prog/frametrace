@@ -93,7 +93,11 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
     };
     // Stats the source (canonicalize): done before the state lock.
     let volume_root = input_kind == InputKind::Folder && source_is_volume_root(&source_path);
-    let card = volume_root && super::cards::is_removable_root(&source_path);
+    let card_letter = volume_root
+        .then(|| super::cards::removable_root(&source_path))
+        .flatten();
+    // Read now, while it is certainly the card the examiner started with.
+    let card = card_letter.and_then(card_in);
     // P2: the pipeline's `busy` is a lease the worker thread owns, so a
     // panicking worker can never leave the workstation "busy" for good.
     let lease = {
@@ -111,8 +115,13 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
             Ok(lease) => lease,
             Err(err) => return api_err(&err),
         };
-        begin_pipeline_locked(&mut guard, &job, volume_root && !card, case_dir_warning);
-        if card {
+        begin_pipeline_locked(
+            &mut guard,
+            &job,
+            volume_root && card_letter.is_none(),
+            case_dir_warning,
+        );
+        if card_letter.is_some() {
             guard.logs.push(format!(
                 "메모리카드 전체({})를 검토 범위로 엽니다.",
                 source_path.display()
@@ -127,6 +136,7 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
     );
     record_recent_case(&case_dir, Some(source_path.as_path()));
     let worker_state = Arc::clone(state);
+    let case_of_card = case_dir.clone();
     let image_case =
         matches!(input_kind, InputKind::E01 | InputKind::E01Direct).then(|| case_dir.clone());
     // Direct triage reads the E01 in place, so its hash check (ewfverify,
@@ -147,6 +157,9 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
             // gone (it takes `busy` for itself).
             if let Some(case_dir) = image_case {
                 start_deleted_scan_after_review(&worker_state, &case_dir, verify_e01.as_deref());
+            }
+            if let Some(card) = card {
+                start_card_recovery_after_review(&worker_state, &case_of_card, &card);
             }
         });
     if spawned.is_err() {
@@ -179,6 +192,7 @@ fn begin_pipeline_locked(
     guard.error = None;
     guard.package_dir = None;
     guard.raw_reimport = None;
+    guard.card_needs_admin = false;
     if guard.case_dir.as_deref() != Some(job.case_dir.as_path()) {
         // R11-S5/S6: a finalize's leftovers belong to its own case (the
         // pipeline renders no report, so the same case keeps them).
@@ -1677,17 +1691,21 @@ pub(crate) fn verify_sources_with_exe(state: &SharedState, exe: &Path) -> String
 /// UX-06: runs as a background job. The response is immediate —
 /// `{ok:true, job:{kind, started_unix}}` — and progress, cancel and the
 /// final outcome travel through `/api/status` (`job_kind`, `job`).
-pub(crate) fn api_recover_deleted(state: &SharedState) -> String {
+/// For a case made from a memory card, `?admin=1` lets Windows ask for the
+/// rights to read the card; without it a refusal answers `needs_admin`.
+pub(crate) fn api_recover_deleted(request: &Request, state: &SharedState) -> String {
+    let admin = query_value(&request.query, "admin").as_deref() == Some("1");
     match std::env::current_exe() {
-        Ok(exe) => recover_deleted_with_exe(state, &exe),
+        Ok(exe) => recover_deleted_then_verify(state, &exe, None, admin),
         Err(err) => api_err(&err.to_string()),
     }
 }
 
 /// [`api_recover_deleted`] parameterised on the CLI executable (tests run
 /// a fake step binary).
+#[cfg(test)]
 pub(crate) fn recover_deleted_with_exe(state: &SharedState, exe: &Path) -> String {
-    recover_deleted_then_verify(state, exe, None)
+    recover_deleted_then_verify(state, exe, None, false)
 }
 
 /// [`recover_deleted_with_exe`]; with `verify_e01`, the E01 analysed in
@@ -1697,12 +1715,19 @@ pub(crate) fn recover_deleted_then_verify(
     state: &SharedState,
     exe: &Path,
     verify_e01: Option<&Path>,
+    admin: bool,
 ) -> String {
     let case_dir = state_lock(state).case_dir.clone();
     let Some(case_dir) = case_dir else {
         return "{\"ok\":false,\"error\":\"먼저 INPUT 분석을 실행하십시오.\"}".to_string();
     };
-    let Some((image_path, partition_offset)) = newest_tsk_inspection(&case_dir) else {
+    let inspected = newest_tsk_inspection(&case_dir);
+    if inspected.is_none()
+        && let Some(card) = crate::card_recovery::source_of(&case_dir)
+    {
+        return recover_card(state, exe, case_dir, &card, admin);
+    }
+    let Some((image_path, partition_offset)) = inspected else {
         return "{\"ok\":false,\"error\":\"파일시스템 조사 결과가 없습니다 — 먼저 E01/이미지 분석을 실행하십시오.\"}"
             .to_string();
     };
@@ -1736,6 +1761,105 @@ pub(crate) fn recover_deleted_then_verify(
     )
 }
 
+/// The card in drive `letter`, as the case remembers it.
+#[cfg(windows)]
+fn card_in(letter: char) -> Option<crate::card_recovery::CardSource> {
+    crate::card_recovery::CardSource::of(letter).ok()
+}
+
+#[cfg(not(windows))]
+fn card_in(_letter: char) -> Option<crate::card_recovery::CardSource> {
+    None
+}
+
+/// Whether the card can be read below its file system without administrator
+/// rights (tried now: Windows decides per device).
+#[cfg(windows)]
+fn card_needs_admin(card: &crate::card_recovery::CardSource) -> bool {
+    crate::volume::open_volume(card.letter)
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+#[cfg(not(windows))]
+fn card_needs_admin(_card: &crate::card_recovery::CardSource) -> bool {
+    false
+}
+
+/// Finds the deleted videos of the case's memory card and reads them out.
+fn recover_card(
+    state: &SharedState,
+    exe: &Path,
+    case_dir: PathBuf,
+    card: &crate::card_recovery::CardSource,
+    admin: bool,
+) -> String {
+    if !admin && card_needs_admin(card) {
+        state_lock(state).card_needs_admin = true;
+        return serde_json::json!({
+            "ok": false,
+            "needs_admin": true,
+            "error": crate::card_recovery::NEEDS_ADMIN,
+        })
+        .to_string();
+    }
+    let mut args = vec![
+        "recover-card".to_string(),
+        case_dir.to_string_lossy().to_string(),
+    ];
+    if admin {
+        args.push("--admin".into());
+    }
+    let response = start_case_job(
+        state,
+        exe,
+        CaseJobSpec {
+            kind: "recover-deleted",
+            stage_label: "삭제 영상 찾기",
+            case_dir,
+            main_args: args,
+            start_log: format!(
+                "삭제 영상 찾는 중… {} — 찾은 영상은 케이스로 꺼냅니다. 끝날 때까지 카드를 빼지 마십시오. 그동안 뷰어를 계속 쓸 수 있습니다",
+                card.describe()
+            ),
+            done_log: "삭제 영상 찾기 완료 — 꺼낸 영상은 카드를 뺀 뒤에도 볼 수 있습니다. 뷰어를 새로 고치면 삭제 영상 후보가 보입니다.",
+            then: None,
+        },
+    );
+    if response.contains("\"ok\":true") {
+        state_lock(state).card_needs_admin = false;
+    }
+    response
+}
+
+/// After a memory card was analysed: remember which card it was and look
+/// for its deleted videos. Where Windows wants an administrator the
+/// examiner is asked first (`card_needs_admin` in the status).
+fn start_card_recovery_after_review(
+    state: &SharedState,
+    case_dir: &Path,
+    card: &crate::card_recovery::CardSource,
+) {
+    {
+        let guard = state_lock(state);
+        if guard.phase != "review-ready" || guard.case_dir.as_deref() != Some(case_dir) {
+            return;
+        }
+    }
+    let started = crate::card_recovery::record_source(case_dir, card)
+        .and_then(|()| std::env::current_exe().map_err(|err| err.to_string()))
+        .map(|exe| recover_card(state, &exe, case_dir.to_path_buf(), card, false));
+    let failure = match started {
+        Err(err) => err,
+        Ok(answer) if answer.contains("\"ok\":true") || answer.contains("\"needs_admin\":true") => {
+            return;
+        }
+        Ok(answer) => answer,
+    };
+    state_lock(state).logs.push(format!(
+        "카드에서 삭제 영상 찾기를 시작하지 못했습니다 — 작업 메뉴의 '삭제 영상 찾기'로 다시 시도하십시오: {failure}"
+    ));
+}
+
 /// After an E01/image analysis reached the review: start the deleted-video
 /// scan in the background, so deleted candidates join the review while the
 /// examiner already works on the live videos. A refusal (another job holds
@@ -1755,7 +1879,7 @@ pub(crate) fn start_deleted_scan_after_review(
         return;
     }
     let response = match std::env::current_exe() {
-        Ok(exe) => recover_deleted_then_verify(state, &exe, verify_e01),
+        Ok(exe) => recover_deleted_then_verify(state, &exe, verify_e01, false),
         Err(err) => api_err(&err.to_string()),
     };
     if !response.contains("\"ok\":true") {

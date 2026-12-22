@@ -758,6 +758,7 @@ fn status_snapshot(guard: &JobState) -> serde_json::Value {
         "writes_running": guard.write_ops,
         // R5-S6: the last E01 run stopped on a raw image it could not
         // confirm; `POST /api/reimport-raw` discards it and re-runs.
+        "card_needs_admin": guard.card_needs_admin,
         "raw_reimport": guard.raw_reimport.as_ref().map(|pending| serde_json::json!({
             "raw_path": pending.raw_path.to_string_lossy(),
             "reason": pending.reason,
@@ -1168,6 +1169,7 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
     // /api/open-folder admitted it as an approved root).
     guard.package_dir = None;
     guard.raw_reimport = None;
+    guard.card_needs_admin = false;
     guard.error = None;
     if has_review {
         guard.phase = "review-ready";
@@ -1186,6 +1188,7 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
         ];
         guard.package_dir = None;
         guard.raw_reimport = None;
+        guard.card_needs_admin = false;
         guard.logs.push(format!(
             "케이스를 열었습니다 (색인만 있음 — 보강·리뷰 생성 전): {}",
             case_dir.display()
@@ -1198,6 +1201,7 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
         guard.steps = [StepStatus::Pending; 5];
         guard.package_dir = None;
         guard.raw_reimport = None;
+        guard.card_needs_admin = false;
         guard.logs.push(format!(
             "케이스를 열었습니다 (검토 결과 없음): {}",
             case_dir.display()
@@ -1658,7 +1662,7 @@ pub(crate) fn preflight_json(
     }
     if source_meta.is_dir()
         && source_canonical.parent().is_none()
-        && !super::cards::is_removable_root(&source_canonical)
+        && super::cards::removable_root(&source_canonical).is_none()
     {
         warnings.push(format!(
             "소스가 볼륨 루트입니다 ({}) — 볼륨 전체가 검토 범위로 열립니다. 증거 폴더만 지정하는 것을 권장합니다.",

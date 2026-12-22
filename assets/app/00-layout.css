@@ -115,6 +115,9 @@ a.h-mi:focus-visible, button.h-mi:focus-visible { outline-offset: -2px; }
 
 /* ---- server-lost banner (§6.2): under the strip, 36px ---- */
 .h-srvbanner { position: sticky; top: var(--h-top); z-index: 39; flex: none; display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 16px; background: var(--failed-bg); color: var(--failed-fg); border-bottom: 1px solid var(--danger); font-size: var(--fs-sm); }
+.h-cardbar { flex: none; display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 16px; background: var(--info-bg); color: var(--info-fg); border-bottom: 1px solid var(--line); }
+.h-cardbar[hidden] { display: none; }
+.h-cardbar button { flex: none; min-height: 36px; }
 .h-srvbanner b { flex: none; font-weight: 600; white-space: nowrap; }
 .h-grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .h-srvbanner button { flex: none; min-height: 28px; }

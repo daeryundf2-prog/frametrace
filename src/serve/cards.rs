@@ -170,22 +170,26 @@ fn on_drive(root: &str, path: &Path) -> bool {
         .is_some_and(|start| start.eq_ignore_ascii_case(root))
 }
 
-/// Whether `path` is the root of a removable drive: the card itself is the
-/// evidence, so taking the whole volume needs no warning.
-#[cfg(windows)]
-pub(crate) fn is_removable_root(path: &Path) -> bool {
+/// The drive letter when `path` is the root of a removable drive: the card
+/// itself is the evidence, so taking the whole volume needs no warning.
+pub(crate) fn removable_root(path: &Path) -> Option<char> {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let text = crate::util::strip_windows_extended_prefix(&resolved);
     let text = text.to_string_lossy();
     let mut drive = text.trim_end_matches(['\\', '/', '.']).chars();
     match (drive.next(), drive.next(), drive.next()) {
-        (Some(letter), Some(':'), None) => crate::volume::is_removable(letter),
-        _ => false,
+        (Some(letter), Some(':'), None) if is_removable(letter) => Some(letter),
+        _ => None,
     }
 }
 
+#[cfg(windows)]
+fn is_removable(letter: char) -> bool {
+    crate::volume::is_removable(letter)
+}
+
 #[cfg(not(windows))]
-pub(crate) fn is_removable_root(_path: &Path) -> bool {
+fn is_removable(_letter: char) -> bool {
     false
 }
 
@@ -193,45 +197,26 @@ pub(crate) fn is_removable_root(_path: &Path) -> bool {
 /// reader has a drive letter but no volume, and is left out.
 #[cfg(windows)]
 fn removable_volumes() -> Vec<RemovableVolume> {
-    use windows::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeInformationW,
-    };
+    use windows::Win32::Storage::FileSystem::GetLogicalDrives;
     use windows::Win32::System::Diagnostics::Debug::{
         SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
     };
-    use windows::core::PCWSTR;
 
     // Without this an empty slot can raise a "no disk in drive" dialog.
     let mut previous = THREAD_ERROR_MODE(0);
     let _ = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut previous)) };
     let present = unsafe { GetLogicalDrives() };
-    let volumes = (0u8..26)
-        .filter(|bit| present & (1 << bit) != 0)
-        .filter_map(|bit| {
-            let root = format!("{}:\\", char::from(b'A' + bit));
-            let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
-            let path = PCWSTR(wide.as_ptr());
-            if !crate::volume::is_removable(char::from(b'A' + bit)) {
-                return None;
-            }
-            let mut name = [0u16; 261];
-            let mut serial = 0u32;
-            unsafe {
-                GetVolumeInformationW(path, Some(&mut name), Some(&mut serial), None, None, None)
-            }
-            .ok()?;
-            let (mut total_bytes, mut free_bytes) = (0u64, 0u64);
-            unsafe {
-                GetDiskFreeSpaceExW(path, None, Some(&mut total_bytes), Some(&mut free_bytes))
-            }
-            .ok()?;
-            let end = name.iter().position(|&unit| unit == 0).unwrap_or(0);
+    let volumes = ('A'..='Z')
+        .enumerate()
+        .filter(|&(bit, letter)| present & (1 << bit) != 0 && crate::volume::is_removable(letter))
+        .filter_map(|(_, letter)| {
+            let info = crate::volume::info(letter).ok()?;
             Some(RemovableVolume {
-                root,
-                label: String::from_utf16_lossy(&name[..end]),
-                serial,
-                total_bytes,
-                free_bytes,
+                root: format!("{letter}:\\"),
+                label: info.label,
+                serial: info.serial,
+                total_bytes: info.total_bytes,
+                free_bytes: info.free_bytes,
             })
         })
         .collect();

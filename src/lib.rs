@@ -3,6 +3,7 @@ pub mod artifacts;
 pub mod audio_level;
 pub mod audit;
 pub mod audit_key;
+pub mod card_recovery;
 pub mod carve;
 pub mod case_compare;
 pub mod case_db;

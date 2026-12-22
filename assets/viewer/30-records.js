@@ -936,7 +936,7 @@ const extractedShaByKey = new Map();
 filesystemLog.forEach(item => {
   // A headerless frame run is read out as .raw and rebuilt at its preview
   // path: the rebuild (repair-video) is that candidate's read.
-  if (!item || !item.output_path || (item.event !== "recover-inode" && item.event !== "extract-inode" && item.event !== "recover-unallocated" && item.event !== "repair-video")) return;
+  if (!item || !item.output_path || (item.event !== "recover-inode" && item.event !== "extract-inode" && item.event !== "recover-unallocated" && item.event !== "recover-fat-entry" && item.event !== "repair-video")) return;
   const key = normalizePath(item.output_path);
   if (recoveryPreviewKeys.has(key)) recoveryReadByKey.set(key, item);
   else if (EXTRACTED_OUTPUT_RE.test(String(item.output_path)) && item.sha256) extractedShaByKey.set(key, item.sha256);
@@ -1118,8 +1118,11 @@ function anomalySummaryNote(record) {
 // What a candidate is, in words: a deleted file keeps its card path; the
 // rest are named by where they were found (the read-out file name such as
 // uframes_33673828.avi stays visible as the path).
+// A deleted directory entry: its name and folder are known. "fat-entry" was
+// read by the built-in FAT32/exFAT reader, "deleted-entry" by Sleuth Kit.
+function isDeletedEntry(row) { return row.source === "deleted-entry" || row.source === "fat-entry"; }
 function recoveryName(row) {
-  if (row.source === "deleted-entry") return row.name || row.card_path || row.id;
+  if (isDeletedEntry(row)) return row.name || row.card_path || row.id;
   const kind = t(row.grade === "frames" ? "rec.name.frames" : "rec.name.carved");
   if (row.stream === "allocated-tails" && row.card_path) return tf("rec.name.tail", { file: row.card_path, kind });
   const offset = Number(row.image_offset);
@@ -1131,14 +1134,14 @@ function recoveryRecord(row) {
   const read = recoveryReadByKey.get(key) || null;
   const validation = validationsByPath.get(key);
   const st = recordStatusOf(read, validation, untrustedValidationsByPath.get(key), "candidate-unvalidated");
-  const entry = row.source === "deleted-entry";
+  const entry = isDeletedEntry(row);
   return {
     id: row.id,
     kind: entry ? "candidate" : "carved",
     name: recoveryName(row),
     path,
     fileUrl: fileUrl(path),
-    parser: entry ? "fls + icat -r" : (row.signature || "carve"),
+    parser: row.source === "fat-entry" ? "FrameTrace FAT32/exFAT" : entry ? "fls + icat -r" : (row.signature || "carve"),
     vendor: entry ? t("cand.vendor") : row.grade === "frames" ? t("rec.frames.vendor") : row.stream === "allocated-tails" ? t("rec.tail.vendor") : t("rec.unalloc.vendor"),
     ext: row.extension || extOfPath(path),
     videoCandidate: true,

@@ -122,6 +122,39 @@ pub fn is_removable(letter: char) -> bool {
     (unsafe { GetDriveTypeW(windows::core::PCWSTR(root.as_ptr())) }) == REMOVABLE
 }
 
+/// What Windows says about a mounted volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeInfo {
+    pub label: String,
+    pub serial: u32,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+/// Fails for an empty slot of a card reader and for an unformatted card.
+#[cfg(windows)]
+pub fn info(letter: char) -> io::Result<VolumeInfo> {
+    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumeInformationW};
+    use windows::core::PCWSTR;
+    let root = wide(&format!("{letter}:\\"));
+    let root = PCWSTR(root.as_ptr());
+    let mut name = [0u16; 261];
+    let (mut serial, mut total_bytes, mut free_bytes) = (0u32, 0u64, 0u64);
+    unsafe {
+        GetVolumeInformationW(root, Some(&mut name), Some(&mut serial), None, None, None).and_then(
+            |()| GetDiskFreeSpaceExW(root, None, Some(&mut total_bytes), Some(&mut free_bytes)),
+        )
+    }
+    .map_err(os_error)?;
+    let end = name.iter().position(|&unit| unit == 0).unwrap_or(0);
+    Ok(VolumeInfo {
+        label: String::from_utf16_lossy(&name[..end]),
+        serial,
+        total_bytes,
+        free_bytes,
+    })
+}
+
 #[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()

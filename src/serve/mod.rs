@@ -1590,7 +1590,7 @@ pub(crate) fn route(request: &Request, state: &SharedState) -> Vec<u8> {
         ("POST", "/api/start") => json(api_start(request, state)),
         ("POST", "/api/reimport-raw") => json(jobs::api_reimport_raw(request, state)),
         ("POST", "/api/finalize") => json(api_finalize(request, state)),
-        ("POST", "/api/recover-deleted") => json(api_recover_deleted(state)),
+        ("POST", "/api/recover-deleted") => json(api_recover_deleted(request, state)),
         ("POST", "/api/export-selected") => json(api_export_selected(request, state)),
         ("POST", "/api/verify-audit") => json(api_verify_audit(state)),
         ("POST", "/api/cancel") => json(api_cancel(state)),
