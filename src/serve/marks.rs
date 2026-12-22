@@ -1194,7 +1194,12 @@ fn import_marks_during_enrichment(
         // clock (which can step back or repeat and reorder the queue).
         let path = match claim_queue_file(&dir) {
             Ok(path) => path,
-            Err(err) => return api_err(&format!("대기열 폴더를 만들 수 없습니다: {err}")),
+            Err(err) => {
+                return api_err(&format!(
+                    "저장 대기 폴더를 쓸 수 없습니다 ({}): {err} — 폴더를 확인하십시오. 편집은 화면에 남아 있고 자동으로 다시 저장합니다.",
+                    dir.display()
+                ));
+            }
         };
         if let Err(err) = crate::util::write_text_atomic(&path, marks_body) {
             // The empty claim holds nothing; never leave it half-written.

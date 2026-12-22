@@ -1553,16 +1553,17 @@ pub(crate) fn api_repair_video(request: &Request, state: &SharedState) -> String
         return api_err("복원할 영상의 경로가 없습니다.");
     }
     let candidate = PathBuf::from(alt.trim());
+    let roots = state_lock(state).media_roots.clone();
+    const OUTSIDE: &str = "케이스 안의 영상만 복원할 수 있습니다.";
+    // Item 8: a UNC/device path is refused before anything on disk is read.
+    if super::http::reject_remote_path(&alt, &roots).is_err() {
+        return api_err(OUTSIDE);
+    }
     if let Err(err) = crate::lazy_extract::ensure_materialized(&case_dir, &candidate) {
         return api_err(&format!("이미지에서 영상을 읽지 못했습니다: {err}"));
     }
-    let roots = state_lock(state).media_roots.clone();
-    // Item 8: a UNC/device path never reaches canonicalize.
-    let canonical = match super::http::reject_remote_path(&alt, &roots)
-        .ok()
-        .and_then(|_| candidate.canonicalize().ok())
-    {
-        Some(canonical)
+    let canonical = match candidate.canonicalize() {
+        Ok(canonical)
             if roots
                 .iter()
                 .filter_map(|root| root.canonicalize().ok())
@@ -1570,7 +1571,7 @@ pub(crate) fn api_repair_video(request: &Request, state: &SharedState) -> String
         {
             canonical
         }
-        _ => return api_err("케이스 안의 영상만 복원할 수 있습니다."),
+        _ => return api_err(OUTSIDE),
     };
     let source = crate::util::strip_windows_extended_prefix(&canonical);
     match crate::video_repair::repair_video(&case_dir, &source) {
@@ -2359,7 +2360,12 @@ pub(crate) fn newest_package_dir(case_dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_string_lossy().starts_with("package_") || !entry.path().is_dir() {
+        // A real folder with its manifest: a link, or the empty name an
+        // interrupted finalize reserved, is no package.
+        if !name.to_string_lossy().starts_with("package_")
+            || !is_plain_dir_entry(&entry)
+            || !entry.path().join("manifest.sha256").is_file()
+        {
             continue;
         }
         if crate::package::finalize_incomplete_reason(&entry.path()).is_some() {
