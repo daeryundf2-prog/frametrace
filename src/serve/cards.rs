@@ -15,62 +15,185 @@ pub(crate) struct RemovableVolume {
     pub(crate) free_bytes: u64,
 }
 
+/// What one walk over a card found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CardCount {
+    videos: u64,
+    newest_unix: u64,
+    complete: bool,
+}
+
 impl RemovableVolume {
-    /// The card with its present contents: the same card with other
-    /// recordings on it is another id (dashcams overwrite in a loop).
-    fn id(&self) -> String {
-        format!(
-            "{:08x}-{:x}-{:x}",
-            self.serial, self.total_bytes, self.free_bytes
-        )
+    /// The volume while it stays plugged in.
+    fn key(&self) -> String {
+        format!("{}{:x}-{:x}", self.root, self.serial, self.total_bytes)
+    }
+
+    /// The card with its recordings, which its results are remembered by:
+    /// the same card with other recordings on it is another id (dashcams
+    /// overwrite in a loop, some write one constant serial). Free space is
+    /// no part of it: Windows itself writes to a card it mounts.
+    fn id(&self, count: CardCount) -> String {
+        let (serial, total) = (self.serial, self.total_bytes);
+        if count.complete {
+            format!(
+                "{serial:x}-{total:x}-{}-{}",
+                count.videos, count.newest_unix
+            )
+        } else {
+            format!("{serial:x}-{total:x}-free{:x}", self.free_bytes)
+        }
     }
 }
 
-/// Bounds of the video count of one card (it runs once per card).
-const CARD_MAX_ENTRIES: usize = 20_000;
-const CARD_MAX_TIME: Duration = Duration::from_millis(1_500);
+/// Bounds of the walk of one card (once per plugging in, on its own thread).
+const CARD_MAX_ENTRIES: usize = 200_000;
+const CARD_MAX_TIME: Duration = Duration::from_secs(20);
 
-/// Card id → `(video files, whole card counted)`, for the cards plugged in.
-type CardCounts = HashMap<String, (u64, bool)>;
+/// Volume key → its count, `None` while it is counted.
+type CardCounts = HashMap<String, Option<CardCount>>;
 static CARD_COUNTS: Mutex<Option<CardCounts>> = Mutex::new(None);
 
 /// `GET /api/cards` → `{ok, cards: [{id, root, label, total_bytes,
-/// video_files, complete}]}`. `complete: false` = at least that many.
+/// video_files, complete}]}`. A card still being counted is left out;
+/// `complete: false` = at least that many. The device is never read while
+/// the lock is held: a failing card must not hold up the other requests.
 pub(crate) fn api_cards() -> String {
-    let mut counts = CARD_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
-    cards_json(&removable_volumes(), counts.get_or_insert_default()).to_string()
+    let volumes: Vec<RemovableVolume> = removable_volumes()
+        .into_iter()
+        .filter(|volume| !holds_frametrace(&volume.root))
+        .collect();
+    let (body, uncounted) = {
+        let mut counts = CARD_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
+        cards_json(&volumes, counts.get_or_insert_default())
+    };
+    for volume in uncounted {
+        thread::spawn(move || {
+            let count = count_card(Path::new(&volume.root), CARD_MAX_ENTRIES, CARD_MAX_TIME);
+            let mut counts = CARD_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = counts.get_or_insert_default().get_mut(&volume.key()) {
+                *slot = Some(count);
+            }
+        });
+    }
+    body.to_string()
 }
 
-/// Pure part of [`api_cards`]: counts each new card once and forgets the
-/// ones that are gone.
-pub(crate) fn cards_json(
+/// Pure part of [`api_cards`]: the body, and the volumes to count now.
+/// Forgets the ones that are gone.
+fn cards_json(
     volumes: &[RemovableVolume],
     counts: &mut CardCounts,
-) -> serde_json::Value {
-    counts.retain(|id, _| volumes.iter().any(|volume| volume.id() == *id));
-    let cards: Vec<serde_json::Value> = volumes
-        .iter()
-        .map(|volume| {
-            let id = volume.id();
-            let (videos, complete) = *counts.entry(id.clone()).or_insert_with(|| {
-                super::system::count_videos(
-                    Path::new(&volume.root),
-                    CARD_MAX_ENTRIES,
-                    CARD_MAX_TIME,
-                )
-            });
-            serde_json::json!({
-                "id": id,
+) -> (serde_json::Value, Vec<RemovableVolume>) {
+    counts.retain(|key, _| volumes.iter().any(|volume| volume.key() == *key));
+    let mut cards = Vec::new();
+    let mut uncounted = Vec::new();
+    for volume in volumes {
+        match counts.get(&volume.key()) {
+            None => {
+                counts.insert(volume.key(), None);
+                uncounted.push(volume.clone());
+            }
+            Some(None) => {}
+            Some(Some(count)) => cards.push(serde_json::json!({
+                "id": volume.id(*count),
                 "root": volume.root,
                 "label": volume.label,
                 "total_bytes": volume.total_bytes,
-                "video_files": videos,
-                "complete": complete,
-            })
-        })
-        .collect();
-    serde_json::json!({ "ok": true, "cards": cards })
+                "video_files": count.videos,
+                "complete": count.complete,
+            })),
+        }
+    }
+    (serde_json::json!({ "ok": true, "cards": cards }), uncounted)
 }
+
+/// Counts the videos under `root`. A FrameTrace case folder is not entered:
+/// its clips and proxies are results, not recordings.
+fn count_card(root: &Path, max_entries: usize, max_time: Duration) -> CardCount {
+    let deadline = std::time::Instant::now() + max_time;
+    let mut count = CardCount {
+        videos: 0,
+        newest_unix: 0,
+        complete: true,
+    };
+    let mut entries = 0usize;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if crate::case_db::case_db_path(&dir).is_file() {
+            continue;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            entries += 1;
+            if entries > max_entries || std::time::Instant::now() > deadline {
+                count.complete = false;
+                return count;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() && super::system::is_video_name(&entry.path()) {
+                count.videos += 1;
+                let modified = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |age| age.as_secs());
+                count.newest_unix = count.newest_unix.max(modified);
+            }
+        }
+    }
+    count
+}
+
+/// Whether FrameTrace runs from that drive or keeps its cases there: a
+/// working drive, never offered as evidence.
+fn holds_frametrace(root: &str) -> bool {
+    let exe = std::env::current_exe().ok();
+    let (cases, _) = super::jobs::default_case_home();
+    [exe, Some(cases)]
+        .into_iter()
+        .flatten()
+        .any(|path| on_drive(root, &path))
+}
+
+fn on_drive(root: &str, path: &Path) -> bool {
+    let path = crate::util::strip_windows_extended_prefix(path);
+    let text = path.to_string_lossy();
+    text.get(..root.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(root))
+}
+
+/// Whether `path` is the root of a removable drive: the card itself is the
+/// evidence, so taking the whole volume needs no warning.
+#[cfg(windows)]
+pub(crate) fn is_removable_root(path: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let text = crate::util::strip_windows_extended_prefix(&resolved);
+    let text = text.to_string_lossy();
+    let drive = text.trim_end_matches(['\\', '/', '.']);
+    if drive.len() != 2 || !drive.ends_with(':') {
+        return false;
+    }
+    let wide: Vec<u16> = format!("{drive}\\").encode_utf16().chain(Some(0)).collect();
+    (unsafe { GetDriveTypeW(windows::core::PCWSTR(wide.as_ptr())) }) == DRIVE_REMOVABLE
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_removable_root(_path: &Path) -> bool {
+    false
+}
+
+/// `DRIVE_REMOVABLE` of `GetDriveTypeW`.
+#[cfg(windows)]
+const DRIVE_REMOVABLE: u32 = 2;
 
 /// The removable drives that hold a mounted volume. An empty slot of a card
 /// reader has a drive letter but no volume, and is left out.
@@ -83,8 +206,6 @@ fn removable_volumes() -> Vec<RemovableVolume> {
         SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
     };
     use windows::core::PCWSTR;
-    /// `DRIVE_REMOVABLE` of `GetDriveTypeW`.
-    const REMOVABLE: u32 = 2;
 
     // Without this an empty slot can raise a "no disk in drive" dialog.
     let mut previous = THREAD_ERROR_MODE(0);
@@ -96,7 +217,7 @@ fn removable_volumes() -> Vec<RemovableVolume> {
             let root = format!("{}:\\", char::from(b'A' + bit));
             let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
             let path = PCWSTR(wide.as_ptr());
-            if unsafe { GetDriveTypeW(path) } != REMOVABLE {
+            if unsafe { GetDriveTypeW(path) } != DRIVE_REMOVABLE {
                 return None;
             }
             let mut name = [0u16; 261];
@@ -134,40 +255,72 @@ fn removable_volumes() -> Vec<RemovableVolume> {
 mod tests {
     use super::*;
 
+    fn volume(root: &Path) -> RemovableVolume {
+        RemovableVolume {
+            root: root.display().to_string(),
+            label: "BLACKBOX".into(),
+            serial: 0xabc,
+            total_bytes: 1000,
+            free_bytes: 400,
+        }
+    }
+
     #[test]
-    fn a_card_is_counted_once_and_again_after_its_contents_changed() {
+    fn a_card_is_counted_once_per_plugging_in_and_known_by_its_recordings() {
         let root = std::env::temp_dir().join(format!("ft-cards-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("DCIM/전방")).unwrap();
         std::fs::write(root.join("DCIM/전방/a.MP4"), b"x").unwrap();
         std::fs::write(root.join("DCIM/전방/b.avi"), b"x").unwrap();
         std::fs::write(root.join("setup.txt"), b"x").unwrap();
-        let mut volume = RemovableVolume {
-            root: root.display().to_string(),
-            label: "BLACKBOX".into(),
-            serial: 0xabc,
-            total_bytes: 1000,
-            free_bytes: 400,
-        };
+        // A case kept on the same stick: its clips are no recordings.
+        std::fs::create_dir_all(root.join("case/db")).unwrap();
+        std::fs::create_dir_all(root.join("case/artifacts/clips")).unwrap();
+        std::fs::write(root.join("case/db/case.db"), b"x").unwrap();
+        std::fs::write(root.join("case/artifacts/clips/c.mp4"), b"x").unwrap();
+        let count = |max| count_card(&root, max, Duration::from_secs(60));
+
+        let mut card = volume(&root);
         let mut counts = CardCounts::new();
-        let first = cards_json(std::slice::from_ref(&volume), &mut counts);
+        let (body, uncounted) = cards_json(std::slice::from_ref(&card), &mut counts);
+        assert_eq!(
+            body["cards"],
+            serde_json::json!([]),
+            "not offered uncounted"
+        );
+        assert_eq!(uncounted, [card.clone()]);
+        let (_, uncounted) = cards_json(std::slice::from_ref(&card), &mut counts);
+        assert_eq!(uncounted, [], "one walk, however often it is polled");
+
+        counts.insert(card.key(), Some(count(1000)));
+        let (first, _) = cards_json(std::slice::from_ref(&card), &mut counts);
         assert_eq!(first["cards"][0]["video_files"], 2, "{first}");
         assert_eq!(first["cards"][0]["complete"], true);
-        assert_eq!(first["cards"][0]["label"], "BLACKBOX");
 
-        // Polled again: the walk is not repeated.
-        std::fs::write(root.join("DCIM/전방/c.mp4"), b"x").unwrap();
-        let again = cards_json(std::slice::from_ref(&volume), &mut counts);
-        assert_eq!(again, first);
+        // Windows writes to a card it mounts: still the same card.
+        card.free_bytes = 300;
+        let (same, uncounted) = cards_json(std::slice::from_ref(&card), &mut counts);
+        assert_eq!((same, uncounted.len()), (first.clone(), 0));
 
-        // New recordings change the free space, hence the id.
-        volume.free_bytes = 300;
-        let changed = cards_json(std::slice::from_ref(&volume), &mut counts);
-        assert_ne!(changed["cards"][0]["id"], first["cards"][0]["id"]);
-        assert_eq!(changed["cards"][0]["video_files"], 3);
-
-        assert_eq!(cards_json(&[], &mut counts)["cards"], serde_json::json!([]));
+        // Pulled out, recorded on, plugged in again: another id.
+        let (none, _) = cards_json(&[], &mut counts);
+        assert_eq!(none["cards"], serde_json::json!([]));
         assert!(counts.is_empty(), "a removed card is forgotten");
+        std::fs::write(root.join("DCIM/전방/c.mp4"), b"x").unwrap();
+        counts.insert(card.key(), Some(count(1000)));
+        let (changed, _) = cards_json(std::slice::from_ref(&card), &mut counts);
+        assert_ne!(changed["cards"][0]["id"], first["cards"][0]["id"]);
+
+        assert!(!count(2).complete, "a bounded walk says so");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_drive_frametrace_works_from_is_recognised() {
+        assert!(on_drive(
+            "E:\\",
+            Path::new(r"e:\FrameTrace\frametrace-app.exe")
+        ));
+        assert!(!on_drive("E:\\", Path::new(r"C:\Users\x\FrameTrace")));
     }
 }

@@ -73,7 +73,7 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
     let (case_dir, case_dir_warning) = match typed_case_dir {
         Some(dir) => (dir, None),
         None => {
-            let (dir, warning) = default_case_dir_checked();
+            let (dir, warning) = default_case_dir_checked(&source_path);
             match super::state::bind_path(&dir, super::http::reject_device_path) {
                 Ok(dir) => (dir, warning),
                 Err(reason) => return api_err(reason),
@@ -93,6 +93,7 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
     };
     // Stats the source (canonicalize): done before the state lock.
     let volume_root = input_kind == InputKind::Folder && source_is_volume_root(&source_path);
+    let card = volume_root && super::cards::is_removable_root(&source_path);
     // P2: the pipeline's `busy` is a lease the worker thread owns, so a
     // panicking worker can never leave the workstation "busy" for good.
     let lease = {
@@ -110,7 +111,13 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
             Ok(lease) => lease,
             Err(err) => return api_err(&err),
         };
-        begin_pipeline_locked(&mut guard, &job, volume_root, case_dir_warning);
+        begin_pipeline_locked(&mut guard, &job, volume_root && !card, case_dir_warning);
+        if card {
+            guard.logs.push(format!(
+                "메모리카드 전체({})를 검토 범위로 엽니다.",
+                source_path.display()
+            ));
+        }
         lease
     };
     let epoch = lease.epoch();
@@ -151,7 +158,7 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
         }
         return "{\"ok\":false,\"error\":\"작업 스레드 시작 실패\"}".to_string();
     }
-    "{\"ok\":true}".to_string()
+    serde_json::json!({"ok": true, "case_dir": case_dir.display().to_string()}).to_string()
 }
 
 /// The state reset every pipeline run starts with (under the state lock,
@@ -362,21 +369,62 @@ pub(crate) fn temp_case_dir_warning(dir: &Path) -> String {
     )
 }
 
-/// The default case folder plus the temp-fallback warning, if any (P1).
-pub(crate) fn default_case_dir_checked() -> (PathBuf, Option<String>) {
+/// The folder new cases go into, and whether it is only the temp fallback.
+pub(crate) fn default_case_home() -> (PathBuf, bool) {
     let (root, temp_fallback) = default_case_root(
         cfg!(windows),
         &|name| std::env::var_os(name),
         &|path| path.is_dir(),
         &std::env::temp_dir(),
     );
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    let dir = root.join("FrameTrace").join(format!("case-{stamp}"));
+    (root.join("FrameTrace"), temp_fallback)
+}
+
+/// The default case folder of an analysis of `source` plus the
+/// temp-fallback warning, if any (P1).
+pub(crate) fn default_case_dir_checked(source: &Path) -> (PathBuf, Option<String>) {
+    let (home, temp_fallback) = default_case_home();
+    let name = case_folder_name(source, &crate::util::local_stamp());
+    // Never an existing folder: that would resume another analysis.
+    let dir = std::iter::once(home.join(&name))
+        .chain((2..).map(|n| home.join(format!("{name}-{n}"))))
+        .find(|dir| std::fs::symlink_metadata(dir).is_err())
+        .unwrap_or_else(|| home.join(&name));
     let warning = temp_fallback.then(|| temp_case_dir_warning(&dir));
     (dir, warning)
+}
+
+/// `BLACKBOX 2026-12-22 201036`: what was analysed and when, so a case is
+/// recognised in the list and in Explorer. Only characters that are plain
+/// in a path, a command line and a URL are kept.
+pub(crate) fn case_folder_name(source: &Path, stamp: &str) -> String {
+    const MAX_CHARS: usize = 40;
+    let named = if source.is_file() {
+        source.file_stem()
+    } else {
+        source.file_name()
+    };
+    let raw = match named {
+        Some(name) => name.to_string_lossy().into_owned(),
+        // A drive root has no name: `E:\` → `E`.
+        None => source.to_string_lossy().into_owned(),
+    };
+    let plain: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || " -()".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(MAX_CHARS)
+        .collect();
+    match plain.trim_matches([' ', '_', '-']) {
+        "" => format!("case {stamp}"),
+        name if named.is_none() => format!("드라이브 {name} {stamp}"),
+        name => format!("{name} {stamp}"),
+    }
 }
 
 pub(crate) fn run_pipeline(state: SharedState, job: PipelineJob) {
