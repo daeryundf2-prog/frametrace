@@ -104,7 +104,7 @@ fn r10_i1_carve_report_never_counts_unauthenticated_entries() {
 fn r10_i1_no_renderer_drops_the_trust_field() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut offenders = Vec::new();
-    for name in ["html_report.rs", "report.rs"] {
+    for name in ["html_report.rs", "report.rs", "report_signoff.rs"] {
         let text = fs::read_to_string(src.join(name))
             .unwrap()
             .replace("\r\n", "\n");
