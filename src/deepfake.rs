@@ -368,13 +368,8 @@ pub fn collect_targets(case_dir: &Path) -> Vec<ScreenTarget> {
             let Some(path) = v.get("output_path").and_then(|x| x.as_str()) else {
                 continue;
             };
-            let offset = v
-                .get("partition_offset")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0);
-            let inode = v.get("inode").and_then(|x| x.as_str()).unwrap_or(path);
             out.push(ScreenTarget {
-                id: format!("inode:{offset}:{inode}"),
+                id: crate::tsk::recovered_record_id(&v),
                 path: std::path::PathBuf::from(path),
                 origin: "recover",
                 id_reused: false,

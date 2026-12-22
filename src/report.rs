@@ -1362,11 +1362,6 @@ pub struct SignoffBindings {
     pub lanes: std::collections::BTreeMap<String, crate::audit::LaneHead>,
 }
 
-/// Every record id → SHA-256 the case (or package) at `root` knows:
-/// indexed videos (`db/videos.jsonl`), carve candidates, recovered inodes
-/// (`inode:<offset>:<inode>`, the report's id) and joined outputs
-/// (`join:<hash16>`). Later log entries win. A missing source is empty; an
-/// unreadable one is an error.
 /// The parseable rows of the case index `db/videos.jsonl` (plain data, not
 /// a chained lane). Missing = empty; unreadable = error.
 fn index_rows(root: &std::path::Path) -> Result<Vec<serde_json::Value>, String> {
@@ -1380,6 +1375,19 @@ fn index_rows(root: &std::path::Path) -> Result<Vec<serde_json::Value>, String> 
     }
 }
 
+/// The non-empty string `key` of a log row.
+fn field(row: &serde_json::Value, key: &str) -> Option<String> {
+    row.get(key)
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// Every record id → SHA-256 the case (or package) at `root` knows:
+/// indexed videos (`db/videos.jsonl`), carve candidates, recovered inodes
+/// (`inode:<offset>:<inode>`, the report's id) and joined outputs
+/// (`join:<hash16>`). Later log entries win. A missing source is empty; an
+/// unreadable one is an error.
 pub fn evidence_hashes(
     root: &std::path::Path,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
@@ -1391,13 +1399,6 @@ pub fn evidence_hashes(
         crate::audit::read_lane_rows(&root.join(rel))
             .map(|lane| lane.usable_values())
             .map_err(|err| format!("{rel}을(를) 읽지 못했습니다: {err}"))
-    };
-    let field = |value: &serde_json::Value, key: &str| -> Option<String> {
-        value
-            .get(key)
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
     };
     let mut out = std::collections::BTreeMap::new();
     for row in index_rows(root)? {
@@ -1414,27 +1415,11 @@ pub fn evidence_hashes(
         if field(&row, "event").as_deref() != Some("recover-inode") {
             continue;
         }
-        let offset = row
-            .get("partition_offset")
-            .filter(|v| !v.is_null())
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| v.to_string())
-            })
-            .unwrap_or_else(|| "0".to_string());
-        let inode = row
-            .get("inode")
-            .filter(|v| !v.is_null() && v.as_str() != Some(""))
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| v.to_string())
-            })
-            .or_else(|| field(&row, "output_path"))
-            .unwrap_or_default();
         if let Some(sha) = field(&row, "sha256") {
-            out.insert(format!("inode:{offset}:{inode}"), sha.to_ascii_lowercase());
+            out.insert(
+                crate::tsk::recovered_record_id(&row),
+                sha.to_ascii_lowercase(),
+            );
         }
     }
     for row in lane_rows("artifacts/joined/join-log.jsonl")? {
@@ -2411,57 +2396,31 @@ pub fn evidence_target_paths(
             .map(|lane| lane.usable_values())
             .unwrap_or_default()
     };
-    let text = |value: &serde_json::Value, key: &str| -> Option<String> {
-        value
-            .get(key)
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    };
     let mut out = std::collections::BTreeMap::new();
     for row in index_rows(root).unwrap_or_default() {
-        if let (Some(id), Some(path)) = (text(&row, "id"), crate::model::record_os_path(&row)) {
+        if let (Some(id), Some(path)) = (field(&row, "id"), crate::model::record_os_path(&row)) {
             out.insert(id, path);
         }
     }
     for row in rows("artifacts/carved/carve-log.jsonl") {
-        if let (Some(id), Some(path)) = (text(&row, "id"), text(&row, "output_path")) {
+        if let (Some(id), Some(path)) = (field(&row, "id"), field(&row, "output_path")) {
             out.insert(id, crate::util::resolve_case_artifact_path(root, &path));
         }
     }
     for row in rows("evidence/logs/tsk-audit.jsonl") {
-        if text(&row, "event").as_deref() != Some("recover-inode") {
+        if field(&row, "event").as_deref() != Some("recover-inode") {
             continue;
         }
-        let offset = row
-            .get("partition_offset")
-            .filter(|v| !v.is_null())
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| v.to_string())
-            })
-            .unwrap_or_else(|| "0".to_string());
-        let inode = row
-            .get("inode")
-            .filter(|v| !v.is_null() && v.as_str() != Some(""))
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| v.to_string())
-            })
-            .or_else(|| text(&row, "output_path"))
-            .unwrap_or_default();
-        if let Some(path) = text(&row, "output_path") {
+        if let Some(path) = field(&row, "output_path") {
             out.insert(
-                format!("inode:{offset}:{inode}"),
+                crate::tsk::recovered_record_id(&row),
                 crate::util::resolve_case_artifact_path(root, &path),
             );
         }
     }
     for row in rows("artifacts/joined/join-log.jsonl") {
         let row = crate::join::with_record_id(row);
-        if let (Some(id), Some(path)) = (text(&row, "record_id"), text(&row, "output_path")) {
+        if let (Some(id), Some(path)) = (field(&row, "record_id"), field(&row, "output_path")) {
             out.insert(id, crate::util::resolve_case_artifact_path(root, &path));
         }
     }
