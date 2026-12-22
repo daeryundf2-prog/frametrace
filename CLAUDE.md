@@ -40,6 +40,7 @@ Playwright 설치는 **한 번에 함께**: `npm install --no-save --no-package-
 - 현재 상태·인수인계: `docs/HANDOFF-2026-10-11.md`
 - 이상 상태·완료/비목표 기록: `docs/PLAN-v100.md` (§2, §6, §7)
 - UI 구조 계약(파일 소유권, ID 맵, FTViewer API, 토큰, 레이아웃 px, 키맵): `docs/ui-rebuild-contract.md` / 원본 계획: `docs/ui-rebuild-plan-omo.md`
+- 서버 작업 코드: `src/serve/jobs.rs`(분석·복구·카빙) · `marks.rs`(마크 저장·대기열·충돌 기록) · `finalize.rs`(서명·보고서·패키지) · `media.rs`(클립·프록시·이어붙이기). 서명 기록과 검증: `src/report_signoff.rs`
 - 백로그 원본: `docs/review-backlog-2026-10.json`
 - Windows 설치·사용: `docs/WINDOWS_USAGE.md`, `docs/WINDOWS_VALIDATION.md`
 - 스크린샷 재생성: `docs/SCREENSHOTS.md` (`node scripts/capture-screens.mjs`, `node scripts/visual-diff.mjs`)
