@@ -41,8 +41,9 @@ pub(super) fn carve_fingerprint(
 pub(super) struct CarveCheckpointState {
     /// Byte offset the signature scan had reached (0 = not started).
     pub(super) scan_offset: u64,
-    /// Cumulative hits at that offset (each `scan` line carries the full
-    /// set found so far; the last line wins).
+    /// Hits found up to that offset: the union of every line's `new_hits`
+    /// (incremental format), or the last line's `hits` (older runs wrote
+    /// the whole set each time).
     pub(super) hits: Vec<CarveHit>,
     /// Artifacts already carved, keyed by their hit's offset.
     pub(super) carved: HashMap<u64, CarvedArtifact>,
@@ -109,19 +110,33 @@ pub(super) fn load_carve_checkpoint(
                 .get("image_limit_reached")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            // Absent before E3: an older checkpoint resumes with no
-            // recorded spans (its suppressed bytes go unreported, as they
-            // did when that checkpoint was written).
-            state.suppressed_spans = serde_json::from_value(
-                scan.get("suppressed_spans")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
-            )
-            .map_err(|err| corrupt(format!("scan record suppressed_spans do not parse: {err}")))?;
-            state.hits = serde_json::from_value(
-                scan.get("hits").cloned().unwrap_or(serde_json::Value::Null),
-            )
-            .map_err(|err| corrupt(format!("scan record hits do not parse: {err}")))?;
+            // Two line shapes: `hits`/`suppressed_spans` carry the whole
+            // set so far (older runs; the last line wins), `new_hits`/
+            // `new_spans` carry only the increment (appended). A run that
+            // resumed an old checkpoint appends new-shape lines after the
+            // old ones, which this order of operations handles. Absent
+            // before E3: an older checkpoint resumes with no recorded
+            // spans (its suppressed bytes go unreported, as they did when
+            // that checkpoint was written).
+            if let Some(spans) = scan.get("suppressed_spans") {
+                state.suppressed_spans = serde_json::from_value(spans.clone()).map_err(|err| {
+                    corrupt(format!("scan record suppressed_spans do not parse: {err}"))
+                })?;
+            }
+            if let Some(spans) = scan.get("new_spans") {
+                let new_spans: Vec<(u64, u64)> = serde_json::from_value(spans.clone())
+                    .map_err(|err| corrupt(format!("scan record new_spans do not parse: {err}")))?;
+                state.suppressed_spans.extend(new_spans);
+            }
+            if let Some(hits) = scan.get("hits") {
+                state.hits = serde_json::from_value(hits.clone())
+                    .map_err(|err| corrupt(format!("scan record hits do not parse: {err}")))?;
+            }
+            if let Some(hits) = scan.get("new_hits") {
+                let new_hits: Vec<CarveHit> = serde_json::from_value(hits.clone())
+                    .map_err(|err| corrupt(format!("scan record new_hits do not parse: {err}")))?;
+                state.hits.extend(new_hits);
+            }
         } else if let Some(carved_value) = value.get("carved") {
             let artifact: CarvedArtifact = serde_json::from_value(carved_value.clone())
                 .map_err(|err| corrupt(format!("carved record does not parse: {err}")))?;

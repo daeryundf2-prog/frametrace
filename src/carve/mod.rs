@@ -124,6 +124,8 @@ pub(super) struct ScanRules {
     /// JPEG hits after which further JPEG signatures are dropped (the
     /// scan goes on for videos).
     max_image_candidates: usize,
+    /// Chunks between checkpoint lines.
+    checkpoint_chunks: usize,
 }
 
 impl Default for ScanRules {
@@ -132,6 +134,7 @@ impl Default for ScanRules {
             segment_bytes: DEFAULT_MAX_BYTES,
             max_candidates: DEFAULT_MAX_CANDIDATES,
             max_image_candidates: DEFAULT_MAX_IMAGE_CANDIDATES,
+            checkpoint_chunks: CHECKPOINT_CHUNK_INTERVAL,
         }
     }
 }
@@ -142,6 +145,7 @@ impl ScanRules {
             segment_bytes: options.max_bytes,
             max_candidates: options.max_candidates,
             max_image_candidates: options.max_image_candidates,
+            ..Self::default()
         }
     }
 }
@@ -575,8 +579,8 @@ pub fn carve_file(
     // inside a span already claimed by an earlier candidate are the same
     // file's payload — suppress them instead of shredding one file into
     // fragments. Container signatures are never suppressed.
-    let is_fragment_sig = |sig: &str| sig.ends_with("-annexb") || sig == "jpeg";
     let mut covered_until = 0u64;
+    let next_bound = next_bounds(&hits, source_size);
     let replayed_ids: std::collections::HashSet<String> = carved_map
         .values()
         .map(|artifact| artifact.id.clone())
@@ -592,19 +596,7 @@ pub fn carve_file(
         if is_fragment_sig(&hit.signature) && hit.offset < covered_until {
             continue;
         }
-        // Extents run to the next container signature; mid-run fragment-sig
-        // anchors inside the same span would otherwise truncate it. A
-        // container signature nested inside THIS hit's RIFF span (E3) is
-        // a candidate of its own, not this AVI's end boundary.
-        let next_offset = hits
-            .iter()
-            .filter(|candidate| !is_fragment_sig(&candidate.signature))
-            .filter(|candidate| candidate.nested_in != Some(hit.offset))
-            .map(|candidate| candidate.offset)
-            .filter(|offset| offset > &hit.offset)
-            .min()
-            .unwrap_or(source_size);
-        let available = next_offset.saturating_sub(hit.offset);
+        let available = next_bound[index].saturating_sub(hit.offset);
         let (size_bytes, boundary_note) =
             refine_extent(&source_path, hit, available, options.max_bytes);
         // Single-run TS noise floor: a real fragment needs more than the
@@ -827,6 +819,42 @@ pub(super) fn carve_run_tag(run_id: &str) -> String {
     format!("{unix}-{}", &digest[..4])
 }
 
+/// Fragment-prone signatures: elementary-stream anchors and stills,
+/// which never bound another candidate's extent and are skipped inside
+/// a span an earlier candidate already covers.
+fn is_fragment_sig(signature: &str) -> bool {
+    signature.ends_with("-annexb") || signature == "jpeg"
+}
+
+/// For every hit, the offset its extent may run to: the next container
+/// signature (fragment anchors never truncate a span), skipping
+/// container signatures nested inside THIS hit's RIFF span (E3) — those
+/// are candidates of their own, not the AVI's end — or `source_size`.
+/// One backward pass plus one hop per nested hit: linear in the hits.
+fn next_bounds(hits: &[CarveHit], source_size: u64) -> Vec<u64> {
+    // next_container[i] = index of the first container hit after i.
+    let mut next_container = vec![None::<usize>; hits.len()];
+    let mut following = None;
+    for index in (0..hits.len()).rev() {
+        next_container[index] = following;
+        if !is_fragment_sig(&hits[index].signature) {
+            following = Some(index);
+        }
+    }
+    hits.iter()
+        .enumerate()
+        .map(|(index, hit)| {
+            let mut candidate = next_container[index];
+            while let Some(at) = candidate
+                && hits[at].nested_in == Some(hit.offset)
+            {
+                candidate = next_container[at];
+            }
+            candidate.map_or(source_size, |at| hits[at].offset)
+        })
+        .collect()
+}
+
 /// Parts of `spans` not covered by any artifact's carved extent.
 pub(super) fn uncovered_parts(
     spans: &[(u64, u64)],
@@ -845,11 +873,22 @@ pub(super) fn uncovered_parts(
         })
         .collect();
     covered.sort_unstable();
+    let mut sorted_spans = spans.to_vec();
+    sorted_spans.sort_unstable();
+    // Both lists ascend, so one cursor over `covered` serves every span:
+    // an extent that ended before this span cannot touch a later one.
     let mut out = Vec::new();
-    for &(start, end) in spans {
+    let mut first = 0usize;
+    for (start, end) in sorted_spans {
+        while first < covered.len() && covered[first].1 <= start {
+            first += 1;
+        }
         let mut cursor = start;
-        for &(cov_start, cov_end) in &covered {
-            if cov_end <= cursor || cov_start >= end {
+        for &(cov_start, cov_end) in &covered[first..] {
+            if cov_start >= end {
+                break;
+            }
+            if cov_end <= cursor {
                 continue;
             }
             if cov_start > cursor {
