@@ -492,6 +492,7 @@ pub fn scan_deleted(case_dir: &Path) -> Result<(), String> {
         "scan-deleted completed",
     )?;
     println!("deleted video scan complete (nothing read out yet)");
+    println!("reader: {}", summary.backend);
     println!(
         "deleted entries: {} (intact {}, partly overwritten {}, overwritten {}, unknown {})",
         summary.deleted_entries,

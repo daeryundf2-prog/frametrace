@@ -46,6 +46,26 @@ pub fn evidence_source_paths(case_dir: &Path) -> Result<Vec<String>, String> {
         .map_err(|err| format!("failed to read evidence sources: {err}"))
 }
 
+/// The path of the newest registered evidence source of `kind` (the one
+/// seen last); `None` without a db, a table or such a source.
+pub fn newest_source_path(case_dir: &Path, kind: &str) -> Result<Option<String>, String> {
+    let path = case_db_path(case_dir);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let conn = open_readonly_case_db(&path)?;
+    if !table_exists(&conn, "evidence_sources")? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT path FROM evidence_sources WHERE kind = ?1 ORDER BY last_seen_unix DESC, registered_unix DESC LIMIT 1",
+        [kind],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|err| format!("failed to query evidence sources: {err}"))
+}
+
 /// Where a recorded evidence hash came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashOrigin {
