@@ -366,7 +366,7 @@ fn deferred_drain_records_conflicts_file_and_status_count() {
         e01_direct: false,
     };
     run_folder_enrichment(&state, &job, |_| Ok("ok".into()));
-    assert_eq!(pending_marks_count(&case_dir), 0);
+    assert_eq!(pending_marks_count(&case_dir), Some(0));
     assert_eq!(state_lock(&state).phase, "review-ready");
     let stored = crate::case_db::load_review_marks(&case_dir).unwrap();
     assert_eq!(
@@ -481,21 +481,35 @@ fn undeletable_queue_file_never_overwrites_a_newer_save() {
     assert_eq!(note_of("vid_1").as_deref(), Some("old"));
     let newer = save("vid_1", "new", 1);
     save("vid_3", "other", 0);
-    if newer["ok"] == true {
-        assert_eq!(
-            note_of("vid_1").as_deref(),
-            Some("new"),
-            "a save reported as stored was overwritten by the old queue body"
-        );
-    } else {
-        assert!(!newer["error"].as_str().unwrap().is_empty(), "{newer}");
-    }
+    assert_eq!(newer["ok"], true, "{newer}");
+    assert_eq!(
+        note_of("vid_1").as_deref(),
+        Some("new"),
+        "a save reported as stored was overwritten by the old queue body"
+    );
+    // Applied, so nothing waits — although the file is still there.
+    assert_eq!(pending_marks_count(&case_dir), Some(0));
+    let queue = || {
+        std::fs::read_dir(case_dir.join("marks-pending"))
+            .unwrap()
+            .count()
+    };
+    assert_eq!(queue(), 2, "the body and its marker");
+    // Nor does a restarted workstation apply it again.
+    let restarted = bound_state(&case_dir, "review-ready");
+    super::marks::drain_leftover_queue(&restarted);
+    parse(&super::marks::api_import_marks_with_runner(
+        &v2_request("vid_4", "other", 0, "w-a", None),
+        &restarted,
+        &runner,
+    ));
+    assert_eq!(note_of("vid_1").as_deref(), Some("new"));
 
     super::marks::FAIL_QUEUE_REMOVAL.with(|fail| fail.set(false));
-    assert_eq!(save("vid_1", "new", 1)["ok"], true);
-    assert_eq!(save("vid_3", "other", 0)["ok"], true);
+    assert_eq!(save("vid_5", "other", 0)["ok"], true);
+    assert_eq!(queue(), 0, "both go once the file is free");
     assert_eq!(note_of("vid_1").as_deref(), Some("new"));
-    assert_eq!(pending_marks_count(&case_dir), 0);
+    assert_eq!(pending_marks_count(&case_dir), Some(0));
     let _ = std::fs::remove_dir_all(case_dir);
 }
 
@@ -555,7 +569,7 @@ fn opening_a_case_applies_the_marks_left_in_its_queue() {
         &restarted,
     ));
     assert_eq!(opened["ok"], true, "{opened}");
-    assert_eq!(pending_marks_count(&case_dir), 0);
+    assert_eq!(pending_marks_count(&case_dir), Some(0));
     let stored = crate::case_db::load_review_marks(&case_dir).unwrap();
     assert_eq!(stored[0].note.as_deref(), Some("left"));
     assert!(!state_lock(&restarted).busy);

@@ -426,7 +426,7 @@ fn b4_index_only_case_save_is_not_queued_behind_a_short_busy_job() {
     assert_eq!(refused["retry"], true, "{refused}");
     assert_eq!(
         pending_marks_count(&case),
-        0,
+        Some(0),
         "must not be queued: nothing would ever drain it"
     );
     drop(held);
@@ -448,10 +448,10 @@ fn b4_queued_marks_are_applied_when_busy_is_released() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(format!("{:032}.json", 7)), queued.to_string()).unwrap();
     let state = bound(&case, "review-partial");
-    assert_eq!(pending_marks_count(&case), 1);
+    assert_eq!(pending_marks_count(&case), Some(1));
     let busy = try_acquire_busy(&state).unwrap();
     drop(busy);
-    assert_eq!(pending_marks_count(&case), 0, "drained on release");
+    assert_eq!(pending_marks_count(&case), Some(0), "drained on release");
     assert_eq!(stored_ids(&case), ["vid_9"]);
     let _ = std::fs::remove_dir_all(case);
 }
@@ -708,9 +708,9 @@ fn b10_queue_names_are_monotonic_even_after_a_clock_step_back() {
     assert!(first > ahead, "{first:?} must sort after {ahead:?}");
     assert!(second > first, "{second:?} after {first:?}");
     // Claims are empty until written; the queue ignores empty files.
-    assert_eq!(pending_marks_count(&case), 1);
+    assert_eq!(pending_marks_count(&case), Some(1));
     std::fs::write(&first, "{\"marks\":[]}").unwrap();
-    assert_eq!(pending_marks_count(&case), 2);
+    assert_eq!(pending_marks_count(&case), Some(2));
     let _ = std::fs::remove_dir_all(case);
 }
 

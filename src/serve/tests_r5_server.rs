@@ -584,7 +584,7 @@ fn s10_save_queued_as_the_job_ends_is_applied_at_once() {
     assert_eq!(saved["ok"], true, "{saved}");
     assert_eq!(
         pending_marks_count(&case),
-        0,
+        Some(0),
         "the queued save must not be stranded"
     );
     let stored: Vec<String> = crate::case_db::load_review_marks(&case)

@@ -513,7 +513,7 @@ async function gatherFinalizeChecks() {
   // the examiner's latest marks is a silent loss.
   const drafts = caseId ? unsavedDraftCount(caseId) : null;
   unsavedMarksChecks({
-    pendingMarks: st ? Number(st.pending_marks) || 0 : null,
+    pendingMarks: st && st.pending_marks !== null ? Number(st.pending_marks) || 0 : null,
     saveState: finViewerSaveState(),
     drafts,
     markConflicts: st && st.mark_conflicts ? Number(st.mark_conflicts.count) || 0 : 0,
@@ -1109,6 +1109,7 @@ async function finLateBlocker() {
   if (first) return first;
   const st = await jgetSoft("/api/status");
   if (!st || st.ok === false || st.malformed) return "서버 상태를 확인할 수 없습니다.";
+  if (st.pending_marks === null) return "서버의 마크 저장 대기열을 확인할 수 없습니다.";
   if (Number(st.pending_marks) > 0) return `저장 대기 마크 ${Number(st.pending_marks)}건이 아직 케이스에 반영되지 않았습니다.`;
   if (st.mark_conflicts && st.mark_conflicts.error) return `저장 충돌이 있는지 확인할 수 없습니다 — ${st.mark_conflicts.error}`;
   if (st.mark_conflicts && Number(st.mark_conflicts.count) > 0) return `해결하지 않은 저장 충돌 ${Number(st.mark_conflicts.count)}건이 있습니다.`;
