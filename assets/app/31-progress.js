@@ -46,6 +46,7 @@ function liveReloadOffer(S) {
 }
 
 // state: idle | running | enriching | failed | cancelled | stopped | ready
+// (`enrichment`: a "failed" that hit the second stage — review stays open)
 function pipelineView(S) {
   const p = (S.jobs && S.jobs.pipeline) || {};
   const raw = String(p.phase || "");
@@ -57,14 +58,14 @@ function pipelineView(S) {
   const err = String(p.error || "");
   let state = "idle";
   if (raw === "running") state = "running";
-  else if (raw === "review-partial") state = p.busy ? "enriching" : "stopped";
+  else if (raw === "review-partial") state = p.busy ? "enriching" : err && !/중단|cancel/i.test(err) ? "failed" : "stopped";
   else if (raw === "error") state = /중단|cancel/i.test(err) ? "cancelled" : "failed";
   else if ((pipeReloadWaits || liveReloadOffer(S)) && ["review-ready", "done", "finalized"].includes(raw)) state = "ready";
   const active = state === "running" || state === "enriching";
   const noticeKey = state === "idle" || active ? "" : `${state}|${err}`;
   const notice = !!noticeKey && noticeKey !== pipeDismissed;
   return {
-    state, active, stepNo, stepCount: labels.length, stepName: labels[stepNo - 1] || "",
+    state, active, enrichment: raw === "review-partial", stepNo, stepCount: labels.length, stepName: labels[stepNo - 1] || "",
     notice, noticeKey, dismissible: notice,
     errorLine: err.split(/\r?\n/)[0].slice(0, 160),
   };
@@ -142,7 +143,7 @@ function chipModel(S, now) {
   if (cj && cj.outcome) return caseChip(cj, now);
   if (joinReloadWaits) return { mode: "join", cls: "deferred", title: "이어붙이기 완료", detail: "새 데이터 반영 대기", elapsed: null };
   if (pv.notice) {
-    if (pv.state === "failed") return { mode: "pipeline", cls: "failed", title: "분석 실패", detail: pv.errorLine, elapsed: null };
+    if (pv.state === "failed") return { mode: "pipeline", cls: "failed", title: pv.enrichment ? "보강 실패" : "분석 실패", detail: pv.errorLine, elapsed: null };
     if (pv.state === "cancelled") return { mode: "pipeline", cls: "cancelled", title: "분석 중단됨", detail: "같은 소스로 다시 분석하면 이어서 진행합니다", elapsed: null };
     if (pv.state === "stopped") return { mode: "pipeline", cls: "cancelled", title: "보강 중단됨", detail: "해시·검증 미완료 — 검토는 계속할 수 있습니다", elapsed: null };
     if (pv.state === "ready") return { mode: "pipeline", cls: "deferred", title: "보강 완료", detail: "새 데이터 반영 대기", elapsed: null };
@@ -156,7 +157,7 @@ function caseChip(job, now) {
     ok: `${title} 완료`,
     failed: `${title} 실패`,
     cancelled: `${title} 중단됨`,
-    deferred: `${title} 완료 — 뷰어 새로 고침 대기`,
+    deferred: `${title} 완료 — 새 데이터 반영 대기`,
   }[job.outcome] || (job.cancel ? `${title} 중단 요청 중…` : `${title} 진행 중…`);
   const detail = job.message || job.detail || (job.async ? "" : "서버 응답 대기 중");
   return { mode: "case", cls: job.outcome || "running", title: label, detail, elapsed: caseJobElapsed(job), live: !job.outcome };
@@ -239,7 +240,7 @@ function onJobsStoreChange() {
   // A failure is never silent: sticky toast once per distinct error.
   if (was !== null && pv.notice && pv.state === "failed" && pipeToastKey !== pv.noticeKey) {
     pipeToastKey = pv.noticeKey;
-    toast(`분석 실패: ${pv.errorLine}`, "err");
+    toast(pv.enrichment ? `보강 실패: ${pv.errorLine} — 검토는 계속할 수 있습니다` : `분석 실패: ${pv.errorLine}`, "err");
   }
   pipePrevState = pv.state;
   noteClipFailures(S);

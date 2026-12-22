@@ -33,8 +33,8 @@ async function readJson(r, kind) {
   if (!data || typeof data !== "object") return { ok: false, malformed: true, error: "서버 응답을 해석할 수 없습니다 (JSON 아님)" };
   return data;
 }
-function netError(err) {
-  return { ok: false, network: true, status: 0, error: "서버에 연결할 수 없습니다: " + ((err && err.message) || err || "network") };
+function netError() {
+  return { ok: false, network: true, status: 0, error: "서버에 연결할 수 없습니다 — frametrace-app이 실행 중인지 확인하십시오." };
 }
 // jget throws on failure (existing callers wrap it and treat a throw as
 // "unknown"); jpost never throws — it always resolves to { ok, error }.
@@ -54,7 +54,7 @@ async function jgetSoft(url) {
     const r = await fetch(url, { cache: "no-store" });
     return await readJson(r, "read");
   } catch (err) {
-    return netError(err);
+    return netError();
   }
 }
 // True when a soft call failed because the server does not have the
@@ -67,7 +67,7 @@ async function jpost(url, body) {
     const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
     return await readJson(r, "write");
   } catch (err) {
-    return netError(err);
+    return netError();
   }
 }
 
