@@ -437,8 +437,8 @@ fn update_clip_job(state: &SharedState, id: &str, update: impl FnOnce(&mut ClipJ
 
 /// Worker: runs export-video (killed as a tree on a per-job cancel), then
 /// hashes the finished clip. A failed/cancelled export never leaves a
-/// partial file posing as a deliverable.
-fn run_clip_job(state: &SharedState, exe: &Path, id: &str, args: &[String]) {
+/// partial file posing as a deliverable; a finished one is never deleted.
+pub(crate) fn run_clip_job(state: &SharedState, exe: &Path, id: &str, args: &[String]) {
     let cancelled = || {
         state_lock(state)
             .clip_jobs
@@ -452,23 +452,27 @@ fn run_clip_job(state: &SharedState, exe: &Path, id: &str, args: &[String]) {
         .find(|job| job.id == id)
         .map(|job| job.output.clone());
     let Some(output) = output else { return };
-    let result = run_step_cancellable(exe, args, &cancelled, state);
+    // An export that exited successfully has logged its clip: a cancel that
+    // came too late keeps it (as package-case and join do).
+    let result = super::jobs::run_step_detailed_opts(exe, args, &cancelled, true, state);
     let finished = crate::util::now_unix().ok();
+    let was_cancelled = result.is_err() && cancelled();
     let outcome = match result {
         Ok(_) => match crate::audit::digest_file(&output) {
             Ok(digest) => Ok((
                 digest,
                 std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0),
             )),
-            Err(err) => Err(format!("클립은 만들어졌지만 SHA-256 계산 실패: {err}")),
+            Err(err) => Err(format!(
+                "클립은 만들어졌지만 SHA-256을 다시 계산하지 못했습니다 — 파일은 그대로 두었습니다: {err}"
+            )),
         },
-        Err(err) => Err(err),
+        Err(err) => {
+            // A torn clip must not linger as a deliverable.
+            let _ = std::fs::remove_file(&output);
+            Err(err)
+        }
     };
-    let was_cancelled = cancelled();
-    if outcome.is_err() {
-        // A torn or unverified clip must not linger as a deliverable.
-        let _ = std::fs::remove_file(&output);
-    }
     let mut guard = state_lock(state);
     let mut log = None;
     if let Some(job) = guard.clip_jobs.iter_mut().find(|job| job.id == id) {
@@ -2489,6 +2493,7 @@ pub(crate) fn step_part_dirs(args: &[String]) -> Vec<std::path::PathBuf> {
             "artifacts/recovered/filesystem",
             "artifacts/extracted",
             "artifacts/clips",
+            "artifacts/proxies",
             "reports",
             "review/thumbs",
         ] {

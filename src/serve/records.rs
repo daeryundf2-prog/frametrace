@@ -857,19 +857,10 @@ pub(crate) fn record_proxy_paths(
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut out = serde_json::Map::new();
     let dir = case_dir.join("artifacts/proxies");
-    let mut names: Vec<String> = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".mp4"))
-            .collect(),
-        Err(_) => return out,
-    };
+    let names = crate::artifacts::proxy_file_names(&dir);
     if names.is_empty() {
         return out;
     }
-    names.sort();
     // stem (sanitized id) → [(hash8, name)] for D5 names; legacy prefix →
     // first name.
     let mut fresh: HashMap<String, Vec<(String, String)>> = HashMap::new();

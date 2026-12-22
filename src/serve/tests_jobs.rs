@@ -1124,6 +1124,54 @@ printf clip > "$out""#,
     std::fs::write(&gate, b"go").unwrap();
 }
 
+/// A cancel that arrives after export-video finished must not delete the
+/// clip: its audit entry is already written.
+#[test]
+fn cancel_after_the_export_finished_keeps_the_clip() {
+    let case_dir = temp_case("clip-late-cancel");
+    let exe = fake_cli(&case_dir, FAKE_EXPORT, &fake_export_cmd());
+    let state = bound_state(&case_dir, "review-ready");
+    let output = case_dir.join("late.mp4");
+    state_lock(&state).clip_jobs.push(ClipJob {
+        id: "clip-1".into(),
+        kind: "export-clip",
+        key: "k".into(),
+        record_id: "vid_000001".into(),
+        output: output.clone(),
+        rel_path: "late.mp4".into(),
+        started_unix: 1,
+        finished_unix: None,
+        state: "running",
+        sha256: None,
+        size_bytes: None,
+        error: None,
+        cancel_requested: false,
+        progress_path: None,
+        expected_bytes: None,
+        join: None,
+    });
+    super::jobs::CANCEL_AFTER_EXIT.with(|hook| hook.set(Some("export-video")));
+    super::media::run_clip_job(
+        &state,
+        &exe,
+        "clip-1",
+        &[
+            "export-video".to_string(),
+            "--output".to_string(),
+            output.to_string_lossy().to_string(),
+        ],
+    );
+    let job = state_lock(&state).clip_jobs[0].clone();
+    assert!(job.cancel_requested, "the hook must have fired");
+    assert!(output.is_file(), "a finished, logged clip was deleted");
+    assert_eq!(job.state, "done", "{:?}", job.error);
+    assert_eq!(
+        job.sha256.as_deref(),
+        Some(crate::audit::digest_file(&output).unwrap().as_str())
+    );
+    let _ = std::fs::remove_dir_all(case_dir);
+}
+
 #[test]
 fn clip_cancel_endpoint_kills_only_that_export() {
     let case_dir = temp_case("clip-cancel");

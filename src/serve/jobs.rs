@@ -1187,8 +1187,8 @@ pub(crate) fn run_step_detailed(
 thread_local! {
     /// R12-S1 test hook: a cancel arrives right after the step exited —
     /// in the gap between the last poll and the post-exit cancel check
-    /// (sets the job's global cancel flag there, once, for the step whose
-    /// first argument is the one named).
+    /// (sets the global cancel flag and every running clip's there, once,
+    /// for the step whose first argument is the one named).
     pub(crate) static CANCEL_AFTER_EXIT: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
 }
@@ -1272,7 +1272,9 @@ pub(crate) fn run_step_detailed_opts(
         }
         fire
     }) {
-        state_lock(state).cancel_requested = true;
+        let mut guard = state_lock(state);
+        guard.cancel_requested = true;
+        super::cancel_all_clip_jobs(&mut guard);
     }
     // The child has exited, so both pipes are normally at EOF and these
     // joins return immediately with whatever tail was retained. C10: a
