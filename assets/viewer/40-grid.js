@@ -57,6 +57,8 @@ const PRESET_CHIPS = [
   ["status:validation-failed", "chip.failed", true],
   ["status:duplicate-candidate", "chip.duplicate", true],
   ["mark:reviewed", "chip.markReviewed", true],
+  ["mark:needs_verification", "chip.markNeedsVer", true],
+  ["mark:important:nonote", "chip.markNoNote", true],
 ];
 
 // PERF-03: the haystack fields and sort keys are immutable per record, so
@@ -248,6 +250,7 @@ function passesRest(record, chip, query) {
     const wanted = chip.slice(5);
     const mark = state.marks[record.id];
     if (wanted === "none") { if (mark) return false; }
+    else if (wanted === "important:nonote") { if (!mark || mark.status !== "important" || (state.notes[record.id] || "").trim()) return false; }
     else if (!mark || mark.status !== wanted) return false;
   }
   return !query || searchHaystack(record).includes(query);

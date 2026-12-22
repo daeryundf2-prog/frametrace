@@ -2267,6 +2267,7 @@ const SERVER_ONLY_CONTROLS = [
   ["btnCaptureFrame", "offline.serverOnly"],
   ["btnExportClip", "offline.serverOnly"],
   ["btnExportClipBurn", "offline.serverOnly"],
+  ["btnExportRanges", "offline.serverOnly"],
   ["btnProxy", "offline.serverOnly"],
   ["btnTelemetry", "offline.serverOnly"],
   ["btnTranscodeQueue", "offline.serverOnly"],

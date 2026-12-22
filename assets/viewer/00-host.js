@@ -233,6 +233,9 @@ const FTViewer = (() => {
     setTheme(theme) { applyTheme(theme); },
     getTheme() { return validTheme(document.documentElement.dataset.theme) || "light"; },
     focus() { return impl ? impl.focus() : false; },
+    /** Shows exactly the records of a preset filter chip ("mark:none", …);
+     *  false while unmounted or for an unknown chip. */
+    showFilter(chip) { return impl && impl.showFilter ? impl.showFilter(chip) : false; },
     summary() { return impl ? impl.summary() : null; },
     saveState() { return impl ? impl.saveState() : null; },
     /** save({ timeoutMs }) = hard total; save({ patient: true }) = explicit

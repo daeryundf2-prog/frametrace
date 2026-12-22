@@ -525,9 +525,9 @@ async function gatherFinalizeChecks() {
   if (marks) {
     const real = marks.filter(m => m && m.status && m.status !== "noted");
     const waiting = real.filter(m => m.status === "needs_verification").length;
-    if (waiting) add("warn", `검증 대기 ${waiting}건`, "보고서에 '검증 대기'로 표시되며 확정 소견이 아닙니다.");
+    if (waiting) add("warn", `검증 대기 ${waiting}건`, "보고서에 '검증 대기'로 표시되며 확정 소견이 아닙니다.", undefined, { chip: "mark:needs_verification" });
     const impNoNote = real.filter(m => m.status === "important" && !String(m.note || "").trim()).length;
-    if (impNoNote) add("warn", `메모 없는 '중요' 마크 ${impNoNote}건`, "중요 판단의 근거를 메모로 남기는 것을 권장합니다.");
+    if (impNoNote) add("warn", `메모 없는 '중요' 마크 ${impNoNote}건`, "중요 판단의 근거를 메모로 남기는 것을 권장합니다.", undefined, { chip: "mark:important:nonote" });
     // Counted from the case DB (records-meta), never guessed. A report must
     // not go out with marks nobody is answerable for: block, with a
     // one-click fix that records the name typed above on exactly these.
@@ -542,11 +542,11 @@ async function gatherFinalizeChecks() {
     const total = summary.total || 0;
     const failed = (summary.byStatus && summary.byStatus["validation-failed"]) || 0;
     const cand = (summary.byKind && summary.byKind.candidate) || 0;
-    if (failed) add("warn", `검증 실패 항목 ${failed}건`, "보고서에 검증 실패로 표시됩니다.");
+    if (failed) add("warn", `검증 실패 항목 ${failed}건`, "보고서에 검증 실패로 표시됩니다.", undefined, { chip: "status:validation-failed" });
     if (cand) add("warn", `복구 전 후보 ${cand}건`, "검증되지 않은 후보는 보고서에서 확정 복구로 주장되지 않습니다.");
     const unmarked = Math.max(0, total - (summary.marked || 0));
     add(unmarked ? "warn" : "ok", unmarked ? `미검토 ${unmarked}건 (전체 ${total}건)` : `전체 ${total}건 모두 검토됨`,
-      unmarked ? "마크가 없는 항목은 보고서에 '검토 안 됨'으로 남습니다." : "");
+      unmarked ? "마크가 없는 항목은 보고서에 '검토 안 됨'으로 남습니다." : "", undefined, unmarked ? { chip: "mark:none" } : undefined);
   }
   // Source re-verification: only what actually ran is claimed.
   if (FIN.verify) {
@@ -584,7 +584,7 @@ function finRowHtml(c) {
   const lv = FIN_LEVEL[c.level] || FIN_LEVEL.info;
   const fix = c.attribute
     ? `<button type="button" id="btnFinalAttribute"${FIN.attributing ? ' disabled aria-busy="true"' : ""}>현재 이름으로 귀속</button>`
-    : "";
+    : c.chip ? `<button type="button" data-chip="${esc(c.chip)}" aria-label="${esc(c.text)} — 해당 영상 보기">보기</button>` : "";
   return `<li class="h-check h-check-${esc(c.level)}" data-level="${esc(c.level)}"${c.tip ? ` title="${esc(c.tip)}"` : ""}>${finIcon(lv.icon)}` +
     `<span class="h-check-text"><span class="sr-only">${lv.word}: </span>${esc(c.text)}` +
     (c.sub ? `<small>${esc(c.sub)}</small>` : "") + finCheckItemsHtml(c) + fix + `</span></li>`;
@@ -1292,6 +1292,12 @@ async function finOnClick(e) {
     case "btnImportMarks": return finEl("marksFile").click();
     // The shell closes the sheet (delegated click, 97-shell.js).
     case "hFinalizeClose": if (typeof hCloseSheet !== "function") finClose(); return;
+  }
+  if (t.dataset && t.dataset.chip) {
+    if (!FTViewer.showFilter(t.dataset.chip)) { toast("검토 화면이 아직 준비되지 않았습니다 — 잠시 뒤 다시 누르십시오.", "warn"); return; }
+    hCloseSheet("finalize", false);
+    FTViewer.focus();
+    return;
   }
   if (t.dataset && t.dataset.adv) return finAdvanced(t);
 }
