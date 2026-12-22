@@ -991,26 +991,34 @@ function updateRangeLabel() {
 // would make OUT <= IN is rejected and the existing range kept intact.
 function setRangePoint(which) {
   if (refuseLockedEdit()) return; // R5 U1
-  const video = currentVideo();
   const record = selectedRecord();
-  const now = video ? Number(video.currentTime) : NaN;
-  if (!video || !record || !Number.isFinite(now)) { toast(t("toast.pickEvidence")); return; }
-  const existing = state.ranges[record.id] || { in: null, out: null };
-  const range = { in: existing.in ?? null, out: existing.out ?? null };
-  if (which === "in") range.in = now; else range.out = now;
-  if (Number.isFinite(range.in) && Number.isFinite(range.out) && range.out <= range.in) {
-    toast(t("toast.outBeforeIn"));
-    return;
+  // Dual playback: the point is set on every pane's record, each at its own
+  // position (same order as the panes, 60-details.js).
+  const videos = [...els.mediaStage.querySelectorAll("video")];
+  const shown = record && videos.length > 1 ? [record, ...matesOf(record)] : [record];
+  const points = videos.length ? shown.map((item, i) => ({ item, now: Number(videos[i]?.currentTime) })) : [];
+  if (!record || !points.length || points.some(p => !Number.isFinite(p.now))) { toast(t("toast.pickEvidence")); return; }
+  for (const p of points) {
+    const existing = state.ranges[p.item.id] || {};
+    p.range = { in: existing.in ?? null, out: existing.out ?? null };
+    p.range[which === "in" ? "in" : "out"] = p.now;
+    if (Number.isFinite(p.range.in) && Number.isFinite(p.range.out) && p.range.out <= p.range.in) {
+      toast(t("toast.outBeforeIn"));
+      return;
+    }
   }
-  journaled(t("journal.range"), [record.id], () => {
-    state.ranges[record.id] = range;
-    // Ranges persist server-side (FOR-01, R4 A1): the draft carries the
-    // range and the next save sends it explicitly.
-    touchAnnotation(record.id);
+  const range = points[0].range;
+  journaled(t("journal.range"), points.map(p => p.item.id), () => {
+    for (const p of points) {
+      state.ranges[p.item.id] = p.range;
+      // Ranges persist server-side (FOR-01, R4 A1): the draft carries the
+      // range and the next save sends it explicitly.
+      touchAnnotation(p.item.id);
+    }
   }, tf("range.label", {
     in: Number.isFinite(range.in) ? `${range.in.toFixed(1)}s` : "—",
     out: Number.isFinite(range.out) ? `${range.out.toFixed(1)}s` : "—"
-  }));
+  }) + (points.length > 1 ? tf("range.channels", { names: points.map(p => channelLabel(p.item.channelCode)).join(" · ") }) : ""));
   updateRangeLabel();
 }
 document.getElementById("btnSetIn").addEventListener("click", () => setRangePoint("in"));
@@ -1102,7 +1110,7 @@ function jobProgressText(job, kind) {
   return tf("join.prog", { sec });
 }
 // Persistent progress row (in the toast host) with a cancel button.
-function clipProgressUi(onCancel, kind) {
+function clipProgressUi(onCancel, kind, prefix = "") {
   const host = document.getElementById("toastHost");
   const item = document.createElement("div");
   item.className = "toast clip-progress" + (kind ? " job-" + kind : "");
@@ -1121,7 +1129,7 @@ function clipProgressUi(onCancel, kind) {
   if (host) host.appendChild(item);
   return {
     set(job) {
-      text.textContent = jobProgressText(job, kind || job.kind || "");
+      text.textContent = prefix + jobProgressText(job, kind || job.kind || "");
     },
     remove() { item.remove(); }
   };
@@ -1182,6 +1190,79 @@ async function cancelExportJob(job, failKey) {
   } catch (err) { toast(err && err.ftAuth ? err.message : t("toast.clipOffline")); }
 }
 
+// Starts one clip export and waits for it: the finished job, or one with
+// state "cancelled". A refusal or a failed job throws.
+async function runClipJob(body, { btn = null, prefix = "", onCancel = null } = {}) {
+  let data;
+  try {
+    data = await viewerPost("/api/export-clip", body);
+  } catch (err) {
+    if (err && err.ftAuth) throw err;
+    throw new Error(t("toast.clipOffline"));
+  }
+  if (!data.ok) throw new Error(data.error || "");
+  let job = data.job || null;
+  if (job && job.state === "running") {
+    if (data.deduped) toast(t("clip.joined"));
+    const ui = clipProgressUi(() => { if (onCancel) onCancel(); cancelExportJob(job, "toast.clipFail"); }, "", prefix);
+    try { job = await pollExportJob(job, btn, ui); } finally { ui.remove(); }
+  }
+  if (job && job.state === "failed") throw new Error(job.error || "export failed");
+  return { ...(job || {}), path: (job && job.path) || data.path || "", sha256: (job && job.sha256) || data.sha256 || "" };
+}
+
+// "구간 지정 영상 모두 내보내기": every record of the current filter with a
+// complete IN/OUT range, one after another, with one summary at the end.
+function rangedRecords() {
+  return filteredRecords().filter(record => {
+    const range = rangeOf(record);
+    return range && Number.isFinite(range.in) && Number.isFinite(range.out) && range.out > range.in;
+  });
+}
+function syncRangesButton() {
+  const btn = document.getElementById("btnExportRanges");
+  if (!btn || !joinServed || btn.dataset.busy === "1") return;
+  const n = rangedRecords().length;
+  btn.textContent = tf("export.ranges", { n });
+  btn.disabled = !n;
+  btn.dataset.i18nTitle = n ? "tip.ranges" : "ranges.none";
+  btn.title = t(btn.dataset.i18nTitle);
+}
+async function exportRanges(btn) {
+  const list = rangedRecords().map(record => ({ record, range: { ...rangeOf(record) } }));
+  if (!list.length) { toast(t("ranges.none")); return; }
+  const total = list.reduce((sum, item) => sum + item.range.out - item.range.in, 0);
+  const ans = await askDialog({
+    title: t("ranges.title"),
+    message: tf("ranges.msg", { n: list.length, len: fmtDuration(total) }),
+    fields: [{ name: "exhibit", label: t("ranges.exhibit"), value: "" }],
+    ok: t("clip.go")
+  });
+  if (!ans) return;
+  const exhibit = (ans.exhibit || "").trim();
+  await withBusy(btn, async () => {
+    const lines = [];
+    let done = 0, stopped = false;
+    for (const [i, { record, range }] of list.entries()) {
+      const name = record.originalName || record.name || record.id;
+      if (stopped) { lines.push(`– ${name}: ${t("ranges.notStarted")}`); continue; }
+      const body = { id: record.id, path: record.path || "", start: range.in.toFixed(3), duration: (range.out - range.in).toFixed(3) };
+      if (exhibit) { body.burn_in = "true"; body.exhibit = `${exhibit}-${i + 1}`; }
+      try {
+        const job = await runClipJob(body, { prefix: `${i + 1}/${list.length} · `, onCancel: () => { stopped = true; } });
+        if (job.state === "cancelled") { stopped = true; lines.push(`– ${name}: ${t("ranges.cancelled")}`); continue; }
+        done += 1;
+        lines.push(`✓ ${exhibit ? `${body.exhibit} · ` : ""}${name} (${range.in.toFixed(3)}s – ${range.out.toFixed(3)}s)\n   ${caseAbsPath(job.path) || "-"}\n   SHA-256: ${job.sha256 || t("clip.noSha")}`);
+      } catch (err) {
+        if (err && err.ftAuth) throw err;
+        lines.push(`✗ ${name}: ${err?.message || ""}`);
+      }
+    }
+    await askDialog({ title: tf("ranges.done", { done, n: list.length }), message: lines.join("\n"), single: true });
+  }, { fail: err => tf("toast.clipFail", { err: err?.message || "" }) });
+  syncRangesButton();
+}
+
 async function exportClip(btn, burn) {
   const record = selectedRecord();
   const range = rangeOf(record);
@@ -1201,24 +1282,9 @@ async function exportClip(btn, burn) {
   const body = { id: record.id, path: record.path || "", start: tin.toFixed(3), duration: (tout - tin).toFixed(3) };
   if (burn) { body.burn_in = "true"; body.exhibit = (ans.exhibit || "").trim(); }
   await withBusy(btn, async () => {
-    let data;
-    try {
-      data = await viewerPost("/api/export-clip", body);
-    } catch (err) {
-      if (err && err.ftAuth) throw err;
-      throw new Error(t("toast.clipOffline"));
-    }
-    if (!data.ok) throw new Error(data.error || "");
-    let job = data.job || null;
-    if (job && job.state === "running") {
-      if (data.deduped) toast(t("clip.joined"));
-      const ui = clipProgressUi(() => cancelExportJob(job, "toast.clipFail"));
-      try { job = await pollExportJob(job, btn, ui); } finally { ui.remove(); }
-    }
-    if (job && job.state === "cancelled") { toast(t("toast.clipCancelled")); return; }
-    if (job && job.state === "failed") throw new Error(job.error || "export failed");
-    const path = (job && job.path) || data.path || "";
-    const sha = (job && job.sha256) || data.sha256 || "";
+    const job = await runClipJob(body, { btn });
+    if (job.state === "cancelled") { toast(t("toast.clipCancelled")); return; }
+    const { path, sha256: sha } = job;
     const full = caseAbsPath(path);
     toast(path ? tf("toast.clipDone", { path }) : t("clip.doneNoPath"));
     // Exhibit summary: what was cut, from what, where it is, and its hash.
@@ -1228,7 +1294,7 @@ async function exportClip(btn, burn) {
         `${t("clip.src")}: ${record.name || record.id}`,
         `${t("clip.range")}: ${tin.toFixed(3)}s – ${tout.toFixed(3)}s (${(tout - tin).toFixed(3)}s)`,
         `${t("clip.out.path")}: ${full || "-"}`,
-        job && job.size_bytes ? `${t("clip.size")}: ${fmtClipBytes(job.size_bytes)} (${Number(job.size_bytes).toLocaleString()} B)` : "",
+        job.size_bytes ? `${t("clip.size")}: ${fmtClipBytes(job.size_bytes)} (${Number(job.size_bytes).toLocaleString()} B)` : "",
         `SHA-256: ${sha || t("clip.noSha")}`,
         burn && body.exhibit ? `${t("clip.exhibit")}: ${body.exhibit}` : ""
       ].filter(Boolean).join("\n"),
@@ -1237,6 +1303,8 @@ async function exportClip(btn, burn) {
   }, { fail: err => tf("toast.clipFail", { err: err?.message || "" }) });
 }
 document.getElementById("btnExportClip").addEventListener("click", ev => exportClip(ev.currentTarget, false));
+document.getElementById("btnExportRanges").addEventListener("click", ev => exportRanges(ev.currentTarget));
+document.getElementById("btnExportMenu").addEventListener("click", () => syncRangesButton());
 document.getElementById("btnExportClipBurn").addEventListener("click", ev => exportClip(ev.currentTarget, true));
 
 // --- Lossless join (docs/PLAN_PHASE2_JOIN_AUDIO_2026-10-13.md §1.6-§1.8) ---

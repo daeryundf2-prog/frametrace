@@ -9,9 +9,12 @@
 //      file name with digits is still an ordinary search
 //   e. m writes the note, Esc returns to the card, and the next mark key
 //      keeps the note
+//   f. i / o during dual playback set both channels in one undoable step;
+//      구간 지정 영상 모두 내보내기 writes one clip per range
+//   g. a count in the finalize checklist opens exactly those videos
 //
 //   node scripts/verify-triage.mjs [--shots DIR]
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -110,6 +113,44 @@ try {
   await page.keyboard.press('2');
   const saved = await until(async () => (await server.getJson('/api/records-meta')).annotations.marks.find((m) => m.status === 'important' && m.note === '신호 위반 장면'));
   check('e. Esc, then 2: the mark is stored with the note', !!saved, JSON.stringify(saved && [saved.status, saved.note]));
+  await card('143000_전방').click();
+  await page.evaluate(() => document.getElementById('btnDual').click());
+  await until(async () => page.evaluate(() => { const v = [...document.querySelectorAll('#mediaStage video')]; return v.length === 2 && v.every((x) => x.readyState >= 1); }));
+  const seek = async (s) => { await page.evaluate((x) => { document.querySelector('#mediaStage video').currentTime = x; }, s); await until(async () => page.evaluate((x) => [...document.querySelectorAll('#mediaStage video')].every((v) => !v.seeking && Math.abs(v.currentTime - x) < 0.05), s)); };
+  const ranges = async () => (await server.getJson('/api/records-meta')).annotations.marks.filter((m) => m.range_in != null || m.range_out != null || (m.range && (m.range.in != null || m.range.out != null)));
+  await seek(2); await page.keyboard.press('i');
+  await seek(4); await page.keyboard.press('o');
+  check('f. the toast names both channels', /전방.*후방.*함께 지정/.test(await toastText()), (await toastText()).replace(/\s+/g, ' ').slice(0, 200));
+  const openMenu = async () => { await page.click('#btnExportMenu'); await page.locator('#btnExportRanges').waitFor({ state: 'visible' }); return page.locator('#btnExportRanges').innerText(); };
+  check('f. two ranges to export', /\(2\)/.test(await openMenu()));
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+z');
+  await page.keyboard.press('Control+z');
+  check('f. undo takes both back', /\(0\)/.test(await openMenu()) && await page.locator('#btnExportRanges').isDisabled());
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+y');
+  await page.keyboard.press('Control+y');
+  check('f. redo sets both again', /\(2\)/.test(await openMenu()));
+  await page.click('#btnExportRanges');
+  const dialog = page.locator('[role="dialog"]:visible, dialog[open]').last();
+  await dialog.waitFor();
+  await shot('triage-ranges');
+  await dialog.getByRole('button', { name: '내보내기', exact: true }).click();
+  const summary = await until(async () => { const text = await page.locator('[role="dialog"]:visible, dialog[open]').last().innerText(); return /내보내기 결과/.test(text) && text; }, 90000);
+  check('f. the summary lists both clips with their hash', !!summary && /2개 중 2개 완료/.test(summary) && (summary.match(/SHA-256: [0-9a-f]{64}/g) || []).length === 2, String(summary).replace(/\s+/g, ' ').slice(0, 500));
+  await shot('triage-ranges-done');
+  const files = readdirSync(join(work, 'case'), { recursive: true }).map(String).filter((f) => /^artifacts[\\/]clips[\\/].*\.mp4$/i.test(f));
+  check('f. two clip files in the case', files.length === 2, files.join(', '));
+  await page.keyboard.press('Escape');
+
+  await card('143100_후방').click();
+  await page.keyboard.press('2');
+  await until(async () => (await server.getJson('/api/records-meta')).annotations.marks.filter((m) => m.status === 'important').length === 2);
+  const jump = async (row) => { await page.click('#hBtnFinalize'); const b = page.locator('.h-check', { hasText: row }).getByRole('button', { name: /보기/ }); await b.waitFor({ timeout: 20000 }); if (/메모/.test(row)) await shot('triage-checklist'); await b.click(); await page.locator('#hFinalizeSheet').waitFor({ state: 'hidden' }); return until(async () => { const names = await page.locator('#recordGrid .card').allInnerTexts(); return names.length < 4 && names; }); };
+  const noNote = await jump("메모 없는 '중요'");
+  check('g. 메모 없는 중요 → that one video', !!noNote && noNote.length === 1 && /143100/.test(noNote[0]), JSON.stringify(noNote));
+  const unmarked = await jump('미검토 2건');
+  check('g. 미검토 2건 → those two', !!unmarked && unmarked.length === 2, JSON.stringify(unmarked));
   check('no page errors', errors.length === 0, errors.join(' | ').slice(0, 300));
 } catch (err) {
   failed++;

@@ -235,6 +235,13 @@ FTViewer._attach({
   getLocale: () => state.locale,
   syncTheme: syncThemeBtn,
   focus: viewerFocus,
+  showFilter(chip) {
+    if (!PRESET_CHIPS.some(([value]) => value === chip)) return false;
+    clearAllFilters();
+    applyPresetChip(chip);
+    render();
+    return true;
+  },
   summary: viewerSummary,
   saveState: () => (saveStateEl && saveStateEl.dataset.state) || null,
   // The save contract (budgets: hard / patient / default) is viewerSave's

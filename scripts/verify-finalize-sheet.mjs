@@ -620,8 +620,8 @@ await check('5 advanced: collapsed by default, holds data-adv x8, marks import, 
   assert.deepEqual(inside.adv, ['compare', 'deepfake', 'dfxml', 'known-hash', 'merge', 'qa-consistency', 'qa-defense', 'timeline']);
   assert.equal(inside.ids.length, 7);
   assert.equal(await page.$eval('[data-adv="deepfake"]', (b) => b.disabled), true, 'deepfake greyed when the tool is missing');
-  // outside the <details> there is no tool button
-  assert.equal(await page.$$eval('#hFinalizeSheet button', (bs) => bs.filter((b) => !b.closest('#finalAdvanced')).map((b) => b.id).sort().join(',')),
+  // outside the <details> there is no tool button (a count row's 보기 only opens the viewer's filter)
+  assert.equal(await page.$$eval('#hFinalizeSheet button', (bs) => bs.filter((b) => !b.closest('#finalAdvanced') && !b.dataset.chip).map((b) => b.id).sort().join(',')),
     'btnFinalRecheck,btnFinalRetrySave,btnFinalize,hFinalizeClose');
   // verify-sources: one POST, the honest partial verdict lands in the checklist
   await page.click('#finalAdvanced > summary');
