@@ -21,6 +21,8 @@ pub(super) fn carve_fingerprint(
             .unwrap_or_else(|| "unknown".to_string()),
         &options.max_bytes.to_string(),
         &options.max_candidates.to_string(),
+        &options.max_image_candidates.to_string(),
+        &options.max_total_bytes.to_string(),
         &options.reassemble.to_string(),
         &options
             .scan_offset
@@ -56,6 +58,9 @@ pub(super) struct CarveCheckpointState {
     pub(super) ps_expect: u64,
     pub(super) ps_seen_until: u64,
     pub(super) segment_start: u64,
+    /// Image-budget state at the checkpoint.
+    pub(super) image_hits: usize,
+    pub(super) image_limit_reached: bool,
 }
 
 /// Decodes a prior run's carve checkpoint lines into `CarveCheckpointState`.
@@ -99,6 +104,11 @@ pub(super) fn load_carve_checkpoint(
             state.ps_expect = field("ps_expect");
             state.ps_seen_until = field("ps_seen_until");
             state.segment_start = field("segment_start");
+            state.image_hits = field("image_hits") as usize;
+            state.image_limit_reached = scan
+                .get("image_limit_reached")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             // Absent before E3: an older checkpoint resumes with no
             // recorded spans (its suppressed bytes go unreported, as they
             // did when that checkpoint was written).

@@ -1533,6 +1533,8 @@ fn chain_state_round_trips_through_the_checkpoint_line() {
         ps_expect: 280,
         ps_seen_until: 270,
         segment_start: 100,
+        image_hits: 7,
+        image_limit_reached: true,
     };
     let line = scan_progress_line(400, &[], &suppress);
     let (case_dir, _, _) = resume_fixture("chain-state");
@@ -1553,8 +1555,201 @@ fn chain_state_round_trips_through_the_checkpoint_line() {
         ),
         (300, 280, 270, 100)
     );
+    assert_eq!((state.image_hits, state.image_limit_reached), (7, true));
     checkpoint.finish().unwrap();
     let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+// --- budgets: videos, stills, total bytes --------------------------------
+
+fn small_mp4(rng: &mut super::test_fixtures::Rng, payload: usize) -> Vec<u8> {
+    let mut mp4 = super::test_fixtures::ftyp();
+    mp4.extend(super::test_fixtures::bx(b"mdat", &rng.payload(payload)));
+    mp4
+}
+
+fn carve_image(
+    name: &str,
+    image: &super::test_fixtures::Image,
+    options: &super::CarveOptions,
+) -> (super::CarveResult, PathBuf) {
+    let (case_dir, source) = image.write(name);
+    let result = carve_file(&case_dir, &source, options, ResumeMode::Disabled, None).unwrap();
+    (result, case_dir)
+}
+
+fn recovered_names<'a>(
+    image: &'a super::test_fixtures::Image,
+    artifacts: &[super::CarvedArtifact],
+) -> Vec<&'a str> {
+    super::test_fixtures::tally(image, artifacts)
+        .0
+        .into_iter()
+        .filter(|(_, hit)| hit.is_some())
+        .map(|(plant, _)| plant.name)
+        .collect()
+}
+
+/// The default video cap fits a real image, and JPEG stills are counted
+/// against their own budget: with the video cap exactly at the number of
+/// videos, every video and every still is still carved.
+#[test]
+fn stills_never_consume_the_video_candidate_budget() {
+    assert_eq!(super::CarveOptions::default().max_candidates, 50_000);
+    let mut rng = super::test_fixtures::Rng::new(21);
+    let mut image = super::test_fixtures::Image::new();
+    for n in 0..6 {
+        image.guard("junk", rng.bytes(777));
+        image.plant("jpeg", super::test_fixtures::jpeg(&mut rng, 3_000 + n));
+        if n < 3 {
+            image.guard("junk", rng.bytes(333));
+            image.plant("mp4", small_mp4(&mut rng, 20_000 + n));
+        }
+    }
+    image.guard("junk", rng.bytes(4_096));
+    let options = super::CarveOptions {
+        max_candidates: 3,
+        ..Default::default()
+    };
+    let (result, case_dir) = carve_image("still-budget", &image, &options);
+    let recovered = recovered_names(&image, &result.artifacts);
+    assert_eq!(recovered.iter().filter(|n| **n == "mp4").count(), 3);
+    assert_eq!(recovered.iter().filter(|n| **n == "jpeg").count(), 6);
+    assert!(result.candidate_limit_reached);
+    assert!(!result.image_limit_reached);
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+/// Past the image budget JPEG signatures are dropped, the result says
+/// so, and videos are unaffected.
+#[test]
+fn image_candidate_limit_is_separate_and_reported() {
+    let mut rng = super::test_fixtures::Rng::new(22);
+    let mut image = super::test_fixtures::Image::new();
+    for n in 0..5 {
+        image.guard("junk", rng.bytes(500));
+        image.plant("jpeg", super::test_fixtures::jpeg(&mut rng, 2_000 + n));
+    }
+    image.guard("junk", rng.bytes(500));
+    image.plant("mp4", small_mp4(&mut rng, 30_000));
+    image.guard("junk", rng.bytes(500));
+    let options = super::CarveOptions {
+        max_image_candidates: 2,
+        ..Default::default()
+    };
+    let (result, case_dir) = carve_image("image-cap", &image, &options);
+    let recovered = recovered_names(&image, &result.artifacts);
+    assert_eq!(recovered.iter().filter(|n| **n == "jpeg").count(), 2);
+    assert_eq!(recovered.iter().filter(|n| **n == "mp4").count(), 1);
+    assert!(result.image_limit_reached);
+    assert!(!result.candidate_limit_reached);
+    assert!(result.scan_complete);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("image candidate limit reached at 2")),
+        "{:?}",
+        result.warnings
+    );
+    let json: serde_json::Value = serde_json::from_str(&result.to_json()).unwrap();
+    assert_eq!(json["image_limit_reached"], true);
+    assert_eq!(json["options"]["max_image_candidates"], 2);
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+/// Carving stops at --max-total-bytes; the candidates left are counted
+/// in the result and the warning, never silently dropped.
+#[test]
+fn total_bytes_limit_stops_carving_and_reports_the_rest() {
+    let mut rng = super::test_fixtures::Rng::new(23);
+    let mut image = super::test_fixtures::Image::new();
+    for _ in 0..5 {
+        image.plant("mp4", small_mp4(&mut rng, 20_000));
+        image.guard("junk", rng.bytes(1_000));
+    }
+    let size = image.plants[0].end - image.plants[0].start;
+    let options = super::CarveOptions {
+        max_bytes: size,
+        max_total_bytes: size * 2 + size / 2,
+        ..Default::default()
+    };
+    let (result, case_dir) = carve_image("total-bytes", &image, &options);
+    assert_eq!(result.artifacts.len(), 2);
+    assert!(result.total_bytes_limit_reached);
+    assert_eq!(result.uncarved_candidates, 3);
+    assert_eq!(result.carved_bytes, size * 2);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("total output limit") && w.contains("3 candidate(s)")),
+        "{:?}",
+        result.warnings
+    );
+    let json: serde_json::Value = serde_json::from_str(&result.to_json()).unwrap();
+    assert_eq!(json["total_bytes_limit_reached"], true);
+    assert_eq!(json["uncarved_candidates"], 3);
+    assert_eq!(json["carved_bytes"], size * 2);
+    // A limit below one artifact's cap is refused up front.
+    let bad = super::CarveOptions {
+        max_bytes: 1_000,
+        max_total_bytes: 999,
+        ..Default::default()
+    };
+    let (case_dir2, source) = image.write("total-bytes-bad");
+    let err = carve_file(&case_dir2, &source, &bad, ResumeMode::Disabled, None).unwrap_err();
+    assert!(err.contains("--max-total-bytes"), "{err}");
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+    let _ = fs::remove_dir_all(case_dir2.parent().unwrap());
+}
+
+/// A JPEG is carved along its marker segments to EOI; bare SOI bytes in
+/// random data are no image and yield no artifact.
+#[test]
+fn jpeg_extent_follows_markers_and_rejects_bare_soi() {
+    let root = std::env::temp_dir().join(format!("ft-jpeg-extent-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut rng = super::test_fixtures::Rng::new(24);
+    let jpeg = super::test_fixtures::jpeg(&mut rng, 40_000);
+    let mut data = jpeg.clone();
+    data.extend(rng.bytes(20_000));
+    let path = root.join("a.jpg");
+    fs::write(&path, &data).unwrap();
+    let (extent, note) = super::jpeg_extent(&path, 0, data.len() as u64);
+    assert_eq!(extent, jpeg.len() as u64);
+    assert!(note.contains("EOI"), "{note}");
+    // Cut before EOI: carved to the span, flagged truncated.
+    let cut = jpeg.len() - 1_000;
+    fs::write(&path, &jpeg[..cut]).unwrap();
+    let (extent, note) = super::jpeg_extent(&path, 0, cut as u64);
+    assert_eq!(extent, cut as u64);
+    assert!(note.contains("no EOI"), "{note}");
+    // SOI + APP0 marker followed by random bytes: segments break before
+    // any scan — no image.
+    let mut bogus = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    bogus.extend(rng.bytes(5_000));
+    fs::write(&path, &bogus).unwrap();
+    let (extent, note) = super::jpeg_extent(&path, 0, bogus.len() as u64);
+    assert_eq!(extent, 0, "{note}");
+
+    // Scan level: SOI must be followed by a real marker, and the stills
+    // planted in random and compressed data make no artifact.
+    let mut image = super::test_fixtures::Image::new();
+    let mut junk = rng.bytes(2 << 20);
+    for n in 0..20 {
+        let at = 1_000 + n * 90_000;
+        junk[at..at + 4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+        junk[at + 50_000..at + 50_003].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+    }
+    image.guard("junk", junk);
+    image.guard("compressed", super::test_fixtures::compressed(1 << 20));
+    let (result, case_dir) = carve_image("jpeg-false", &image, &Default::default());
+    assert!(result.artifacts.is_empty(), "{:?}", result.artifacts);
+    assert!(result.scan_complete);
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

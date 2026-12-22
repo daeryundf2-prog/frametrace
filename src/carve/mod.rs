@@ -35,9 +35,24 @@ const OVERLAP_SIZE: usize = 4 * 188;
 
 const DEFAULT_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
-const DEFAULT_MAX_CANDIDATES: usize = 64;
+/// Video candidates the scan collects before it stops. A 256 GB dashcam
+/// or DVR image holds tens of thousands of clips; the old cap of 64 was
+/// spent by the live files at the front of the image.
+const DEFAULT_MAX_CANDIDATES: usize = 50_000;
+
+/// JPEG stills have their own budget so snapshots and thumbnails never
+/// eat into the video candidates; past it JPEG hits are dropped and the
+/// result says so.
+const DEFAULT_MAX_IMAGE_CANDIDATES: usize = 5_000;
+
+/// Bytes the run may write in total; reaching it stops carving and is
+/// reported with the number of candidates left uncarved.
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
 const MIN_CARVE_BYTES: u64 = 16;
+
+/// Longest JPEG a structural walk follows for its EOI marker.
+const MAX_JPEG_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Longest DHAV frame accepted when following a chain (a 4K key frame
 /// stays far below; a corrupt length field must not claim gigabytes).
@@ -75,6 +90,11 @@ struct ScanSuppress {
     embedded_until: u64,
     /// Next absolute offset at which an Annex-B anchor may emit.
     annexb_next_emit: u64,
+    /// JPEG hits emitted so far (their own budget, see
+    /// `ScanRules::max_image_candidates`).
+    image_hits: usize,
+    /// A JPEG hit was dropped because the image budget was spent.
+    image_limit_reached: bool,
     /// Every RIFF-declared span `[riff_offset, end)` inside which
     /// fragment-prone signatures were not emitted (E3), in offset order.
     spans: Vec<(u64, u64)>,
@@ -99,8 +119,11 @@ pub(super) struct ScanRules {
     /// Length after which a frame/pack chain is split into another
     /// candidate (= `max_bytes`, so each piece is carved whole).
     segment_bytes: u64,
-    /// Hits at which the scan stops.
+    /// Video hits at which the scan stops.
     max_candidates: usize,
+    /// JPEG hits after which further JPEG signatures are dropped (the
+    /// scan goes on for videos).
+    max_image_candidates: usize,
 }
 
 impl Default for ScanRules {
@@ -108,6 +131,7 @@ impl Default for ScanRules {
         Self {
             segment_bytes: DEFAULT_MAX_BYTES,
             max_candidates: DEFAULT_MAX_CANDIDATES,
+            max_image_candidates: DEFAULT_MAX_IMAGE_CANDIDATES,
         }
     }
 }
@@ -117,14 +141,43 @@ impl ScanRules {
         Self {
             segment_bytes: options.max_bytes,
             max_candidates: options.max_candidates,
+            max_image_candidates: options.max_image_candidates,
         }
     }
+}
+
+fn is_image_hit(hit: &CarveHit) -> bool {
+    hit.signature == "jpeg"
+}
+
+/// Video hits in `hits` (everything but stills).
+fn video_hit_count(hits: &[CarveHit]) -> usize {
+    hits.iter().filter(|hit| !is_image_hit(hit)).count()
+}
+
+/// Keeps the first `cap` video hits (and every image hit before the
+/// last of them): the scan stopped there.
+fn truncate_video_hits(hits: &mut Vec<CarveHit>, cap: usize) {
+    let mut seen = 0usize;
+    hits.retain(|hit| {
+        if is_image_hit(hit) {
+            return true;
+        }
+        seen += 1;
+        seen <= cap
+    });
 }
 
 #[derive(Debug, Clone)]
 pub struct CarveOptions {
     pub max_bytes: u64,
+    /// Video candidates the scan collects before it stops.
     pub max_candidates: usize,
+    /// JPEG stills the scan collects; never counted against
+    /// `max_candidates`.
+    pub max_image_candidates: usize,
+    /// Bytes the run may write in total across every artifact.
+    pub max_total_bytes: u64,
     /// Opt-in fragment reassembly pass. Off by default: joins are
     /// hypotheses, not evidence — enabling emits additional
     /// `reassembled-*` candidate artifacts alongside (never instead of)
@@ -146,6 +199,8 @@ impl Default for CarveOptions {
         Self {
             max_bytes: DEFAULT_MAX_BYTES,
             max_candidates: DEFAULT_MAX_CANDIDATES,
+            max_image_candidates: DEFAULT_MAX_IMAGE_CANDIDATES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             reassemble: false,
             scan_offset: None,
             scan_length: None,
@@ -227,7 +282,16 @@ pub struct CarveResult {
     /// Byte offset the signature scan resumed from (0 = full scan ran).
     pub resumed_scan_offset: u64,
     pub warnings: Vec<String>,
+    /// The scan stopped at `max_candidates` video hits.
     pub candidate_limit_reached: bool,
+    /// JPEG hits past `max_image_candidates` were dropped by the scan.
+    pub image_limit_reached: bool,
+    /// Carving stopped at `max_total_bytes`; `uncarved_candidates` were
+    /// found but not written.
+    pub total_bytes_limit_reached: bool,
+    pub uncarved_candidates: usize,
+    /// Bytes written by this run's artifacts (replayed ones included).
+    pub carved_bytes: u64,
     /// The signature scan reached the end of its window (EOF, or the
     /// `--scan-length` bound) without stopping at the candidate cap.
     /// With a bounded window it says nothing about bytes outside it.
@@ -282,6 +346,13 @@ impl CarveResult {
             self.candidate_limit_reached, self.scan_complete
         ));
         out.push_str(&format!(
+            "  \"image_limit_reached\": {},\n  \"total_bytes_limit_reached\": {},\n  \"uncarved_candidates\": {},\n  \"carved_bytes\": {},\n",
+            self.image_limit_reached,
+            self.total_bytes_limit_reached,
+            self.uncarved_candidates,
+            self.carved_bytes
+        ));
+        out.push_str(&format!(
             "  \"scan_start_offset\": {},\n  \"scan_end_offset\": {},\n",
             self.scan_start_offset, self.scan_end_offset
         ));
@@ -296,6 +367,10 @@ impl CarveResult {
         out.push_str(&format!(
             "    \"max_candidates\": {},\n",
             self.options.max_candidates
+        ));
+        out.push_str(&format!(
+            "    \"max_image_candidates\": {},\n    \"max_total_bytes\": {},\n",
+            self.options.max_image_candidates, self.options.max_total_bytes
         ));
         out.push_str(&format!(
             "    \"reassemble\": {},\n",
@@ -365,6 +440,12 @@ pub fn carve_file(
     if options.max_candidates == 0 {
         return Err("--max-candidates must be greater than 0".to_string());
     }
+    if options.max_total_bytes < options.max_bytes {
+        return Err(format!(
+            "--max-total-bytes ({}) must be at least --max-bytes ({})",
+            options.max_total_bytes, options.max_bytes
+        ));
+    }
 
     let metadata = std::fs::metadata(&source_path)
         .map_err(|err| format!("failed to read source metadata: {err}"))?;
@@ -428,6 +509,8 @@ pub fn carve_file(
         ScanSuppress {
             embedded_until: prior.embedded_until,
             annexb_next_emit: prior.annexb_next_emit,
+            image_hits: prior.image_hits,
+            image_limit_reached: prior.image_limit_reached,
             spans: prior.suppressed_spans,
             chain_until: prior.chain_until,
             ps_expect: prior.ps_expect,
@@ -456,7 +539,8 @@ pub fn carve_file(
                 .to_string(),
         );
     }
-    let candidate_limit_reached = hits.len() >= options.max_candidates;
+    let candidate_limit_reached = video_hit_count(&hits) >= options.max_candidates;
+    let image_limit_reached = suppress.image_limit_reached;
     // Complete only if the walk covered the whole source: no candidate cap,
     // no narrowed window, and every requested byte was actually read (a short
     // read — file shrank, I/O ended early — leaves `scanned_to < scan_end`).
@@ -472,6 +556,12 @@ pub fn carve_file(
         warnings.push(format!(
             "candidate limit reached at {}; scan completeness is not established (conservative even at EOF); additional candidates may exist; rerun with a higher --max-candidates",
             options.max_candidates
+        ));
+    }
+    if image_limit_reached {
+        warnings.push(format!(
+            "image candidate limit reached at {}: further JPEG signatures were not recorded as candidates (video candidates were unaffected); rerun with a higher --max-image-candidates to collect them",
+            options.max_image_candidates
         ));
     }
 
@@ -492,7 +582,13 @@ pub fn carve_file(
         .map(|artifact| artifact.id.clone())
         .collect();
     let mut next_number = 0usize;
-    for hit in &hits {
+    let mut carved_bytes = 0u64;
+    let mut total_bytes_limit_reached = false;
+    let mut uncarved_candidates = 0usize;
+    // One warning for every tiny candidate skipped, not one per hit: a
+    // large image has thousands of signatures without a parseable unit.
+    let mut tiny_skipped: Vec<u64> = Vec::new();
+    for (index, hit) in hits.iter().enumerate() {
         if is_fragment_sig(&hit.signature) && hit.offset < covered_until {
             continue;
         }
@@ -519,8 +615,17 @@ pub fn carve_file(
             MIN_CARVE_BYTES
         };
         if size_bytes < min_bytes {
-            warnings.push(format!("skipped tiny candidate at offset {}", hit.offset));
+            tiny_skipped.push(hit.offset);
             continue;
+        }
+        // The total-output limit is checked before the copy so the run
+        // never writes past it; what was left is counted and reported.
+        if carved_bytes.saturating_add(size_bytes) > options.max_total_bytes
+            && !carved_map.contains_key(&hit.offset)
+        {
+            total_bytes_limit_reached = true;
+            uncarved_candidates = hits.len() - index;
+            break;
         }
 
         let mut validation_note = format!(
@@ -559,6 +664,7 @@ pub fn carve_file(
             let mut replayed = artifact.clone();
             replayed.validation_note = validation_note;
             covered_until = covered_until.max(hit.offset + size_bytes);
+            carved_bytes = carved_bytes.saturating_add(artifact.size_bytes);
             artifacts.push(replayed);
             continue;
         }
@@ -615,7 +721,24 @@ pub fn carve_file(
         // before this line re-carves the range, a crash after it replays.
         checkpoint.append_line(&format!("{{\"carved\":{}}}", artifact.to_json()))?;
         covered_until = covered_until.max(hit.offset + size_bytes);
+        carved_bytes = carved_bytes.saturating_add(size_bytes);
         artifacts.push(artifact);
+    }
+    if !tiny_skipped.is_empty() {
+        warnings.push(format!(
+            "skipped {} tiny candidate(s) without a complete unit at offset(s) {}",
+            tiny_skipped.len(),
+            offset_list(&tiny_skipped)
+        ));
+    }
+    if total_bytes_limit_reached {
+        warnings.push(format!(
+            "total output limit of {} bytes reached after {} artifact(s) ({} bytes): {} candidate(s) were found but not carved; rerun with a higher --max-total-bytes (or a narrower --scan-length window) to carve them",
+            options.max_total_bytes,
+            artifacts.len(),
+            carved_bytes,
+            uncarved_candidates
+        ));
     }
 
     if options.reassemble {
@@ -665,6 +788,10 @@ pub fn carve_file(
         resumed_scan_offset: resume_offset,
         warnings,
         candidate_limit_reached,
+        image_limit_reached,
+        total_bytes_limit_reached,
+        uncarved_candidates,
+        carved_bytes,
         scan_complete,
         scan_start_offset: scan_start,
         scan_end_offset: scan_end,
@@ -738,6 +865,15 @@ pub(super) fn uncovered_parts(
         }
     }
     out
+}
+
+/// At most 16 offsets spelled out, then a count.
+fn offset_list(offsets: &[u64]) -> String {
+    let mut parts: Vec<String> = offsets.iter().take(16).map(u64::to_string).collect();
+    if offsets.len() > 16 {
+        parts.push(format!("and {} more", offsets.len() - 16));
+    }
+    parts.join(", ")
 }
 
 /// At most 16 spans spelled out, then a count — warnings stay readable.

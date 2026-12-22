@@ -31,13 +31,15 @@ pub(super) fn scan_progress_line(
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"scan\":{{\"offset\":{offset},\"embedded_until\":{},\"annexb_next_emit\":{},\"chain_until\":{},\"ps_expect\":{},\"ps_seen_until\":{},\"segment_start\":{},\"suppressed_spans\":[{spans_json}],\"hits\":[{hits_json}]}}}}",
+        "{{\"scan\":{{\"offset\":{offset},\"embedded_until\":{},\"annexb_next_emit\":{},\"chain_until\":{},\"ps_expect\":{},\"ps_seen_until\":{},\"segment_start\":{},\"image_hits\":{},\"image_limit_reached\":{},\"suppressed_spans\":[{spans_json}],\"hits\":[{hits_json}]}}}}",
         suppress.embedded_until,
         suppress.annexb_next_emit,
         suppress.chain_until,
         suppress.ps_expect,
         suppress.ps_seen_until,
-        suppress.segment_start
+        suppress.segment_start,
+        suppress.image_hits,
+        suppress.image_limit_reached
     )
 }
 
@@ -76,9 +78,9 @@ pub(super) fn scan_signatures(
     let mut hits = prior_hits;
     hits.sort_by_key(|hit| hit.offset);
     hits.dedup_by_key(|hit| hit.offset);
-    if hits.len() >= max_candidates {
+    if video_hit_count(&hits) >= max_candidates {
         // The interrupted run had already stopped scanning at the cap.
-        hits.truncate(max_candidates);
+        truncate_video_hits(&mut hits, max_candidates);
         return Ok((hits, resume_offset, prior_suppress));
     }
     let mut file =
@@ -111,10 +113,8 @@ pub(super) fn scan_signatures(
         scan.extend_from_slice(&chunk);
         let scan_start = offset.saturating_sub(overlap.len() as u64);
         scan_buffer_state(&scan, scan_start, offset, &mut hits, &mut suppress, rules);
-        hits.sort_by_key(|hit| hit.offset);
-        hits.dedup_by_key(|hit| hit.offset);
-        if hits.len() >= max_candidates {
-            hits.truncate(max_candidates);
+        if video_hit_count(&hits) >= max_candidates {
+            truncate_video_hits(&mut hits, max_candidates);
             break;
         }
 
@@ -182,7 +182,7 @@ pub(super) fn validation_note_for_signature(signature: &str) -> &'static str {
             "H.265 Annex-B elementary-stream run (no container header) — deleted-recording body or recorder stream temp file; remux with ffmpeg -f hevc for playback; original filename/metadata unrecoverable."
         }
         "jpeg" => {
-            "JPEG signature found; carved contiguously to the next signature — verify EOI marker (FF D9) and decode before reporting."
+            "JPEG still carved along its marker segments to the EOI marker (FF D9) — decode before reporting."
         }
         "mpeg-ps" => {
             "MPEG program-stream pack chain carved from its first pack header to the last intact packet — verify playback before reporting."
@@ -232,10 +232,8 @@ pub fn find_video_signatures_in(
         scan.extend_from_slice(&chunk);
         let scan_start = offset.saturating_sub(overlap.len() as u64);
         scan_buffer_state(&scan, scan_start, offset, &mut hits, &mut suppress, &rules);
-        hits.sort_by_key(|hit| hit.offset);
-        hits.dedup_by_key(|hit| hit.offset);
-        if hits.len() >= rules.max_candidates {
-            hits.truncate(rules.max_candidates);
+        if video_hit_count(&hits) >= rules.max_candidates {
+            truncate_video_hits(&mut hits, rules.max_candidates);
             break;
         }
 
@@ -245,9 +243,24 @@ pub fn find_video_signatures_in(
         offset = offset.saturating_add(read as u64);
     }
 
-    hits.sort_by_key(|hit| hit.offset);
-    hits.dedup_by_key(|hit| hit.offset);
     Ok(hits)
+}
+
+/// Appends a hit in offset order. Positions ascend within a buffer, and
+/// the chunk overlap re-scans the last bytes of the previous one, so a
+/// hit at or before the latest offset is either a duplicate (dropped) or
+/// a late find (a signature whose lookahead the previous buffer lacked)
+/// that slots in a few places back. Returns whether it was new.
+pub(super) fn push_hit(hits: &mut Vec<CarveHit>, hit: CarveHit) -> bool {
+    let mut at = hits.len();
+    while at > 0 && hits[at - 1].offset > hit.offset {
+        at -= 1;
+    }
+    if at > 0 && hits[at - 1].offset == hit.offset {
+        return false;
+    }
+    hits.insert(at, hit);
+    true
 }
 
 #[cfg(test)]
@@ -339,7 +352,7 @@ pub(super) fn scan_buffer_state(
             nested_in,
         };
         if index >= 4 && scan.get(index..index + 4) == Some(b"ftyp") {
-            hits.push(container_hit(absolute - 4, "mp4-ftyp", "mp4"));
+            push_hit(hits, container_hit(absolute - 4, "mp4-ftyp", "mp4"));
         }
         // A RIFF header re-seen in the chunk overlap is the one that opened
         // its own span — never a hit nested inside itself.
@@ -351,7 +364,7 @@ pub(super) fn scan_buffer_state(
             && scan.get(index + 8..index + 11) == Some(b"AVI")
             && !span_owner
         {
-            hits.push(container_hit(absolute, "riff-avi", "avi"));
+            push_hit(hits, container_hit(absolute, "riff-avi", "avi"));
             // The RIFF header declares its own file extent: the size
             // field counts bytes after it, so the payload ends at
             // absolute + 8 + declared. Fragment signatures inside that
@@ -390,26 +403,38 @@ pub(super) fn scan_buffer_state(
             let mid_chain = index >= 8 && &scan[index - 8..index - 4] == b"dhav";
             let key_due = kind == 0xFD && since_segment >= rules.segment_bytes / 4 * 3;
             if !mid_chain || segment_due(len) || key_due {
-                hits.push(container_hit(absolute, "dahua-dhav", "dav"));
+                push_hit(hits, container_hit(absolute, "dahua-dhav", "dav"));
                 suppress.segment_start = absolute;
             }
         }
         if scan.get(index..index + 4) == Some(b"IMKH") {
-            hits.push(container_hit(absolute, "hikvision-imkh", "mpg"));
+            push_hit(hits, container_hit(absolute, "hikvision-imkh", "mpg"));
         }
         // JPEG stills: dashcam snapshots / embedded thumbnails —
         // thumbnails inside a declared container span or a frame/pack
-        // chain are payload.
+        // chain are payload. SOI must be followed by a real first marker
+        // (APPn, DQT, SOFn, DHT, DRI, COM): three bytes alone match once
+        // per 16 MiB of random data. Stills have their own budget.
         if scan.get(index..index + 3) == Some(&[0xff, 0xd8, 0xff][..])
+            && scan
+                .get(index + 3)
+                .is_some_and(|m| matches!(m, 0xC0..=0xCF | 0xDB | 0xDD | 0xE0..=0xEF | 0xFE))
             && absolute >= suppress.embedded_until
             && absolute >= suppress.chain_until
         {
-            hits.push(CarveHit {
-                offset: absolute,
-                signature: "jpeg".to_string(),
-                extension: "jpg".to_string(),
-                nested_in: None,
-            });
+            if suppress.image_hits >= rules.max_image_candidates {
+                suppress.image_limit_reached = true;
+            } else if push_hit(
+                hits,
+                CarveHit {
+                    offset: absolute,
+                    signature: "jpeg".to_string(),
+                    extension: "jpg".to_string(),
+                    nested_in: None,
+                },
+            ) {
+                suppress.image_hits += 1;
+            }
         }
         // MPEG program stream (DVR exports): a chain of packs, each a
         // pack header (00 00 01 BA) followed by PES packets that declare
@@ -444,12 +469,15 @@ pub(super) fn scan_buffer_state(
                         if (!at_expect || segment_due(PS_SEGMENT_MARGIN))
                             && absolute >= suppress.embedded_until
                         {
-                            hits.push(CarveHit {
-                                offset: absolute,
-                                signature: "mpeg-ps".to_string(),
-                                extension: "mpg".to_string(),
-                                nested_in: None,
-                            });
+                            push_hit(
+                                hits,
+                                CarveHit {
+                                    offset: absolute,
+                                    signature: "mpeg-ps".to_string(),
+                                    extension: "mpg".to_string(),
+                                    nested_in: None,
+                                },
+                            );
                             suppress.segment_start = absolute;
                         }
                     }
@@ -482,7 +510,7 @@ pub(super) fn scan_buffer_state(
         // EBML header — Matroska/WebM containers. Inside a declared AVI
         // span it is emitted as a nested candidate (see above).
         if scan.get(index..index + 4) == Some(&[0x1a, 0x45, 0xdf, 0xa3][..]) {
-            hits.push(container_hit(absolute, "ebml-mkv", "mkv"));
+            push_hit(hits, container_hit(absolute, "ebml-mkv", "mkv"));
         }
         // MPEG-TS: 188-byte packets with a 0x47 sync byte. Require 3 more
         // syncs ahead (kills random 0x47 noise) and none 188 bytes behind
@@ -507,12 +535,15 @@ pub(super) fn scan_buffer_state(
             };
             let mid_run = index >= 188 && !run_start;
             if (run_start || (mid_run && segment_due(188))) && absolute >= suppress.embedded_until {
-                hits.push(CarveHit {
-                    offset: absolute,
-                    signature: "mpegts-sync".to_string(),
-                    extension: "ts".to_string(),
-                    nested_in: None,
-                });
+                push_hit(
+                    hits,
+                    CarveHit {
+                        offset: absolute,
+                        signature: "mpegts-sync".to_string(),
+                        extension: "ts".to_string(),
+                        nested_in: None,
+                    },
+                );
                 suppress.segment_start = absolute;
             }
         }
@@ -545,12 +576,15 @@ pub(super) fn scan_buffer_state(
                     .map(|tail| tail.windows(4).any(|w| w == [0, 0, 0, 1]))
                     .unwrap_or(false);
                 if has_second {
-                    hits.push(CarveHit {
-                        offset: absolute,
-                        signature: signature.to_string(),
-                        extension: extension.to_string(),
-                        nested_in: None,
-                    });
+                    push_hit(
+                        hits,
+                        CarveHit {
+                            offset: absolute,
+                            signature: signature.to_string(),
+                            extension: extension.to_string(),
+                            nested_in: None,
+                        },
+                    );
                     suppress.annexb_next_emit = absolute + ANNEXB_COALESCE_BYTES;
                 }
             }

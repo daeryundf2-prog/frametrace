@@ -36,6 +36,7 @@ pub(super) fn refine_extent(
         "mpegts-sync" => ts_extent(source, hit.offset, span),
         "dahua-dhav" => dav_extent(source, hit.offset, span),
         "mpeg-ps" => ps_extent(source, hit.offset, span),
+        "jpeg" => jpeg_extent(source, hit.offset, span),
         _ => (
             span,
             "End boundary uses the next retained signature or EOF, limited by max_bytes; signature boundaries are heuristics, not proof of a complete recovered file.".to_string(),
@@ -383,6 +384,121 @@ pub(super) fn ps_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
         format!(
             "MPEG-PS pack chain of {packs} packs ({packets} PES packets) ends at +{}: no start code where the next packet is due — end of the recording or a fragmentation gap. Payloads were not decoded — validate playback with FFmpeg.",
             cursor - start
+        ),
+    )
+}
+
+/// JPEG extent = the marker segments from SOI through SOS, then the
+/// entropy-coded data (where every 0xFF is stuffed or a restart marker)
+/// up to and including the EOI marker. A signature whose segments do not
+/// parse to a scan is no image at all; one cut before its EOI is carved
+/// to the span with a note.
+pub(super) fn jpeg_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
+    let fallback = || {
+        (
+            span,
+            "JPEG marker walk unavailable; heuristic boundary.".to_string(),
+        )
+    };
+    let not_jpeg = |at: u64| {
+        (
+            0,
+            format!(
+                "JPEG SOI whose marker segments break at +{at} before any scan data — not an image."
+            ),
+        )
+    };
+    let Some(mut reader) = ChainReader::open(source, start) else {
+        return fallback();
+    };
+    let hard_end = start + span.min(MAX_JPEG_BYTES);
+    let mut cursor = start + 2;
+    let mut segments = 0u32;
+    let mut scans = 0u32;
+    let mut block = vec![0u8; 64 * 1024];
+    loop {
+        if cursor + 2 > hard_end {
+            break;
+        }
+        let mut marker = [0u8; 4];
+        let avail = ((hard_end - cursor) as usize).min(4);
+        if !reader.read_at(cursor, &mut marker[..avail]) {
+            return fallback();
+        }
+        if marker[0] != 0xFF {
+            if scans == 0 {
+                return not_jpeg(cursor - start);
+            }
+            break;
+        }
+        match marker[1] {
+            0xFF => cursor += 1,
+            0xD9 => {
+                return (
+                    cursor + 2 - start,
+                    format!(
+                        "JPEG marker segments ({segments}) and {scans} scan(s) end at the EOI marker — structurally complete still; decode before reporting."
+                    ),
+                );
+            }
+            0x01 | 0xD0..=0xD7 => cursor += 2,
+            0xD8 if segments == 0 && scans == 0 => cursor += 2,
+            0xDA => {
+                if avail < 4 {
+                    break;
+                }
+                let len = u64::from(u16::from_be_bytes([marker[2], marker[3]]));
+                if len < 2 || cursor + 2 + len > hard_end {
+                    break;
+                }
+                cursor += 2 + len;
+                scans += 1;
+                // Entropy-coded data runs to the next marker that is not
+                // byte stuffing (FF 00) or a restart marker (FF D0-D7).
+                let mut carry = false;
+                'scan: while cursor < hard_end {
+                    let want = ((hard_end - cursor) as usize).min(block.len());
+                    if !reader.read_at(cursor, &mut block[..want]) {
+                        return fallback();
+                    }
+                    for (i, &byte) in block[..want].iter().enumerate() {
+                        if carry {
+                            carry = false;
+                            if !matches!(byte, 0x00 | 0xD0..=0xD7 | 0xFF) {
+                                cursor += i as u64 - 1;
+                                break 'scan;
+                            }
+                        }
+                        if byte == 0xFF {
+                            carry = true;
+                        }
+                    }
+                    cursor += want as u64;
+                }
+            }
+            _ => {
+                if avail < 4 {
+                    break;
+                }
+                let len = u64::from(u16::from_be_bytes([marker[2], marker[3]]));
+                if len < 2 {
+                    return not_jpeg(cursor - start);
+                }
+                if cursor + 2 + len > hard_end {
+                    break;
+                }
+                cursor += 2 + len;
+                segments += 1;
+            }
+        }
+    }
+    if scans == 0 {
+        return not_jpeg(cursor - start);
+    }
+    (
+        span,
+        format!(
+            "JPEG with {segments} marker segments and {scans} scan(s) has no EOI marker within the span — truncated still (possible fragmentation or capped span)."
         ),
     )
 }
