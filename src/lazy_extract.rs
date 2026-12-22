@@ -164,7 +164,17 @@ fn newest_in_filesystem_dir(case_dir: &Path, prefix: &str, suffix: &str) -> Opti
 pub(crate) fn allocated_video_selectors(
     entries_jsonl: &Path,
 ) -> Result<Vec<SelectionItem>, String> {
-    Ok(read_entries(entries_jsonl)?
+    Ok(read_entries(entries_jsonl, Listed::Allocated)?
+        .into_iter()
+        .map(|entry| entry.item)
+        .collect())
+}
+
+/// Deleted video-candidate selectors from an inspect-image entries file —
+/// the auto-target list for `recover-batch --deleted-videos`. The path is
+/// kept as a note so the audit record shows what each inode was.
+pub(crate) fn deleted_video_selectors(entries_jsonl: &Path) -> Result<Vec<SelectionItem>, String> {
+    Ok(read_entries(entries_jsonl, Listed::Deleted)?
         .into_iter()
         .map(|entry| entry.item)
         .collect())
@@ -172,19 +182,26 @@ pub(crate) fn allocated_video_selectors(
 
 /// `fls -l` sizes of the live videos in an entries file, by inode.
 pub(crate) fn listed_sizes(entries_jsonl: &Path) -> Result<HashMap<String, u64>, String> {
-    Ok(read_entries(entries_jsonl)?
+    Ok(read_entries(entries_jsonl, Listed::Allocated)?
         .into_iter()
         .filter_map(|entry| Some((entry.item.selector, entry.size_bytes?)))
         .collect())
 }
 
-/// One live video row of an entries file.
-struct AllocatedEntry {
+/// Which video rows of an entries file to read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    Allocated,
+    Deleted,
+}
+
+/// One video row of an entries file.
+struct VideoEntry {
     item: SelectionItem,
     size_bytes: Option<u64>,
 }
 
-fn read_entries(entries_jsonl: &Path) -> Result<Vec<AllocatedEntry>, String> {
+fn read_entries(entries_jsonl: &Path, listed: Listed) -> Result<Vec<VideoEntry>, String> {
     let text = fs::read_to_string(entries_jsonl)
         .map_err(|err| format!("failed to read {}: {err}", entries_jsonl.display()))?;
     let mut entries = Vec::new();
@@ -206,12 +223,22 @@ fn read_entries(entries_jsonl: &Path) -> Result<Vec<AllocatedEntry>, String> {
         let Some(inode) = value.get("inode").and_then(|v| v.as_str()) else {
             continue;
         };
-        if !deleted && video && !inode.is_empty() && seen.insert(inode.to_string()) {
-            entries.push(AllocatedEntry {
+        if deleted == (listed == Listed::Deleted)
+            && video
+            && !inode.is_empty()
+            && seen.insert(inode.to_string())
+        {
+            entries.push(VideoEntry {
                 item: SelectionItem {
                     selector: inode.to_string(),
                     kind: Some("filesystem".to_string()),
-                    action: Some("extract".to_string()),
+                    action: Some(
+                        match listed {
+                            Listed::Allocated => "extract",
+                            Listed::Deleted => "recover",
+                        }
+                        .to_string(),
+                    ),
                     format: None,
                     time_seconds: None,
                     notes: value
@@ -272,7 +299,7 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
         .get("partition_offset")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| format!("{} names no partition_offset", summary_path.display()))?;
-    let entries = read_entries(&entries_path)?;
+    let entries = read_entries(&entries_path, Listed::Allocated)?;
     let items: Vec<SelectionItem> = entries.iter().map(|entry| entry.item.clone()).collect();
     let targets = plan_extract_targets(&items, true);
     // Merge review M1 for the listing: a file already at a planned path is

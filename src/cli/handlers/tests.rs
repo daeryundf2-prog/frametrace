@@ -2,6 +2,7 @@ use super::case::publish_case_manifest;
 use super::*;
 use crate::audit;
 use crate::checkpoint::{self, ResumeMode, RunCheckpoint};
+use crate::lazy_extract::{deleted_video_selectors, latest_entries_jsonl};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};

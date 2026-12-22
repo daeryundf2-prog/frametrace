@@ -8,6 +8,7 @@
 //! index row is a recorded claim, not re-verified content.
 
 use crate::audit;
+use crate::model::{optional_string_json, optional_u64_json};
 use crate::util::{json_escape, now_unix};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -329,18 +330,6 @@ fn diff_rows(
     only_b.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
     mismatches.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id_a.cmp(&b.id_a)));
     (both, only_a, only_b, mismatches)
-}
-
-fn optional_string_json(value: Option<&str>) -> String {
-    value
-        .map(|value| format!("\"{}\"", json_escape(value)))
-        .unwrap_or_else(|| "null".to_string())
-}
-
-fn optional_u64_json(value: Option<u64>) -> String {
-    value
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "null".to_string())
 }
 
 struct ReportHeader<'a> {

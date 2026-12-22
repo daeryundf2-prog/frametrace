@@ -99,18 +99,9 @@ fn r10_i1_carve_report_never_counts_unauthenticated_entries() {
 
 /// I1 scan: a renderer that takes lane JSONL (a `…log…`/`…jsonl…` text
 /// parameter, which carries the reader's per-entry `trust`) and parses it
-/// must look at `trust` — or be listed with the reason it keeps the field.
+/// must look at `trust`, or embed it whole through `util::jsonl_to_array`.
 #[test]
 fn r10_i1_no_renderer_drops_the_trust_field() {
-    /// (file, fn): renderers that pass every field through untouched.
-    const KEEPS_TRUST: &[(&str, &str)] = &[
-        // Embeds each parsed object whole (trust included) for the page
-        // script, which filters on it (`usableLog`).
-        ("html_report.rs", "jsonl_to_array"),
-        // The same for the case report, whose script filters with
-        // `usableLog` (R9-I1).
-        ("report.rs", "jsonl_to_array"),
-    ];
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut offenders = Vec::new();
     for name in ["html_report.rs", "report.rs"] {
@@ -133,11 +124,7 @@ fn r10_i1_no_renderer_drops_the_trust_field() {
                 param.contains(": &str") && (param.contains("jsonl") || param.contains("_log"))
             });
             let parses = body.contains("serde_json::from_str") || body.contains(".lines()");
-            if takes_lane_text
-                && parses
-                && !body.contains("trust")
-                && !KEEPS_TRUST.contains(&(name, fn_name.as_str()))
-            {
+            if takes_lane_text && parses && !body.contains("trust") {
                 offenders.push(format!("{name}::{fn_name}"));
             }
         }
