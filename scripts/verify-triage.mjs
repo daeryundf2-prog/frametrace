@@ -1,6 +1,8 @@
 // Triage shortcuts of the review viewer, in a real browser against the REAL
 // server (isolated config, generated clips named like a Korean dashcam's):
 //
+//   u. (no browser) which video covers a moment: only the device clock in a
+//      file's own name, never the timeline of a joined or repaired file
 //   a. 전방/후방 in a file name is its channel; 듀얼 재생 pairs the two
 //   b. a card moved to with the keyboard plays; a clicked one does not
 //   c. the title shows the device clock at the playhead
@@ -14,12 +16,13 @@
 //   g. a count in the finalize checklist opens exactly those videos
 //
 //   node scripts/verify-triage.mjs [--shots DIR]
-import { mkdtempSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import vm from 'node:vm';
 import { startIsolatedServer } from './lib/isolated-server.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -29,6 +32,33 @@ const { chromium } = createRequire(import.meta.url)('playwright');
 let failed = 0;
 const check = (name, ok, detail = '') => { if (!ok) failed++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`); };
 const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) { const v = await fn().catch(() => null); if (v) return v; if (Date.now() > end) return null; await new Promise((r) => setTimeout(r, 100)); } };
+
+{
+  const record = (id, name, extra = {}) => ({ id, name, originalPath: name, kind: 'video', channelCode: null, dirPath: '', duration: 60, ...extra });
+  const records = [
+    record('front', '20261222_143000_F.mp4', { channelCode: 'F' }),
+    record('rear', '20261222_143000_R.mp4', { channelCode: 'R' }),
+    record('copy', '20261222_143000_F.mp4', { channelCode: 'F', kind: 'filesystem' }),
+    record('joined', '20261222_143000_F_joined.mp4', { kind: 'joined', duration: 600 }),
+    record('repaired', '20261222_144000_F.mp4', { kind: 'repaired' }),
+    record('folder', '20261222_150000_export/ch01.mp4'),
+    record('unprobed', '20261222_160000.mp4', { duration: null }),
+    record('late', '20261222_235930.mp4'),
+    record('nodate', '20260230_100000.mp4'),
+  ];
+  const src82 = readFileSync(join(root, 'assets/viewer/82-incident.js'), 'utf8');
+  const src30 = readFileSync(join(root, 'assets/viewer/30-records.js'), 'utf8').replace(/\r\n/g, '\n');
+  const parse = src30.slice(src30.indexOf('const TIME_PATTERNS'), src30.indexOf('function recordingTimeFor'));
+  const context = vm.createContext({ records, state: {}, nameCollator: new Intl.Collator('ko'), selectedRecord: () => null });
+  vm.runInContext(parse + src82, context);
+  const find = (day, time) => { const r = context.findIncident(Date.parse(`${day}T${time}Z`) / 1000); return (r.exact ? '=' : '~') + r.hits.map((h) => h.record.id + (h.guessed ? '?' : '')).join(','); };
+  check('u. the live video first, then its channel, then a recovered copy', find('2026-12-22', '14:30:30') === '=front,rear,copy', find('2026-12-22', '14:30:30'));
+  check('u. a joined or repaired file covers no moment', find('2026-12-22', '14:33:00').startsWith('~') && find('2026-12-22', '14:40:10').startsWith('~') && context.wallStart(records[3]) === null);
+  check('u. the date of a folder is no recording time', find('2026-12-22', '15:00:10').startsWith('~'));
+  check('u. an unknown length is marked as a guess', find('2026-12-22', '16:01:00') === '=unprobed?', find('2026-12-22', '16:01:00'));
+  check('u. past midnight', find('2026-12-23', '00:00:10') === '=late', find('2026-12-23', '00:00:10'));
+  check('u. a date that does not exist breaks nothing', context.incidentCandidates().every((i) => Number.isFinite(i.start)));
+}
 
 const work = mkdtempSync(join(tmpdir(), 'ft-triage-'));
 const src = join(work, 'CARD');
@@ -73,18 +103,26 @@ try {
   check('b. a card reached with j plays', !!(await until(async () => { const v = await video(); return v && !v.paused && v.at > 0; })), JSON.stringify(await video()));
   check('b. it is another record', (await title()) !== before);
 
-  await page.locator('#query').fill('14:31:03');
+  // Another record than the one now playing, so its position can only come from the jump.
+  await page.locator('#query').fill('14:30:05');
   await page.locator('#queryHint').waitFor({ state: 'visible' });
   check('d. a typed time filters nothing away', (await page.locator('#recordGrid .card').count()) === 4);
   await shot('triage-time-hint');
   await page.keyboard.press('Enter');
-  const hit = await until(async () => { const v = await video(); return /143100/.test(await title()) && v && v.at >= 2.5 && v; });
-  check('d. Enter opens the video of that moment, at that moment', !!hit && Math.abs(hit.at - 3) < 1.5, `${await title()} ${JSON.stringify(hit)}`);
+  const hit = await until(async () => { const v = await video(); return /143000_전방/.test(await title()) && v && v.at > 0 && v; });
+  check('d. Enter opens the video of that moment, at that moment', !!hit && hit.paused && Math.abs(hit.at - 5) < 0.2, `${await title()} ${JSON.stringify(hit)}`);
   check('d. the hint is gone after the jump', await page.locator('#queryHint').isHidden());
-  check('d. the other channel of that moment is named', /같은 시각의 다른 영상: .*143100/.test(await toastText()), (await toastText()).replace(/\s+/g, ' '));
+  check('d. the other channel of that moment is named', /같은 시각의 다른 영상: .*143000_후방/.test(await toastText()), (await toastText()).replace(/\s+/g, ' '));
   const clock = await page.locator('#playheadClock').textContent();
-  check('c. the device clock at the playhead', /^기기 시각 14:31:0[345]$/.test(clock), clock);
+  check('c. the device clock at the playhead', /^기기 시각 14:30:05$/.test(clock), clock);
   await shot('triage-time-found');
+
+  // Enter before the debounce of the last key: no "hidden by a filter".
+  await page.locator('#query').fill('14:3');
+  await until(async () => (await page.locator('#recordGrid .card').count()) === 0);
+  await page.locator('#query').fill('14:31:02');
+  await page.keyboard.press('Enter');
+  check('d. a fast Enter is not blocked by the half-typed text', !!(await until(async () => /143100_전방/.test(await title()), 3000)) && !(await page.getByRole('button', { name: '필터 풀고 열기' }).count()));
 
   await page.locator('#query').fill('14:45');
   await page.keyboard.press('Enter');
@@ -120,7 +158,7 @@ try {
   const ranges = async () => (await server.getJson('/api/records-meta')).annotations.marks.filter((m) => m.range_in != null || m.range_out != null || (m.range && (m.range.in != null || m.range.out != null)));
   await seek(2); await page.keyboard.press('i');
   await seek(4); await page.keyboard.press('o');
-  check('f. the toast names both channels', /전방.*후방.*함께 지정/.test(await toastText()), (await toastText()).replace(/\s+/g, ' ').slice(0, 200));
+  check('f. the toast names both channels', /전방\S* 구간 2\.0s ~ 4\.0s · 후방\S* 구간 2\.0s ~ 4\.0s/.test(await toastText()), (await toastText()).replace(/\s+/g, ' ').slice(0, 200));
   const openMenu = async () => { await page.click('#btnExportMenu'); await page.locator('#btnExportRanges').waitFor({ state: 'visible' }); return page.locator('#btnExportRanges').innerText(); };
   check('f. two ranges to export', /\(2\)/.test(await openMenu()));
   await page.keyboard.press('Escape');
@@ -134,6 +172,7 @@ try {
   await page.click('#btnExportRanges');
   const dialog = page.locator('[role="dialog"]:visible, dialog[open]').last();
   await dialog.waitFor();
+  check('f. the dialog lists which number each clip gets', /1\. 20261222_143000_전방[\s\S]*2\. 20261222_143000_후방/.test(await dialog.innerText()));
   await shot('triage-ranges');
   await dialog.getByRole('button', { name: '내보내기', exact: true }).click();
   const summary = await until(async () => { const text = await page.locator('[role="dialog"]:visible, dialog[open]').last().innerText(); return /내보내기 결과/.test(text) && text; }, 90000);
@@ -151,6 +190,18 @@ try {
   check('g. 메모 없는 중요 → that one video', !!noNote && noNote.length === 1 && /143100/.test(noNote[0]), JSON.stringify(noNote));
   const unmarked = await jump('미검토 2건');
   check('g. 미검토 2건 → those two', !!unmarked && unmarked.length === 2, JSON.stringify(unmarked));
+  // The last record leaves the filter: nothing is active any more.
+  for (let i = 0; i < 2; i++) await page.keyboard.press('1');
+  await until(async () => (await page.locator('#recordGrid .card').count()) === 0);
+  await page.keyboard.press('m');
+  check('h. m without an active record asks for one and edits nothing', /먼저 선택/.test(await toastText()) && !(await page.locator('#evidenceNote').count()), (await toastText()).replace(/\s+/g, ' ').slice(-200));
+  await page.evaluate(() => FTViewer.showFilter(''));
+  await card('143000_후방').click();
+  await until(async () => (await video())?.ready >= 1);
+  check('h. a click afterwards still does not play', (await video()).paused === true);
+  await page.keyboard.press('t');
+  await page.keyboard.press('m');
+  check('h. m leaves the theater mode, which hides the note', await page.evaluate(() => document.activeElement === document.getElementById('evidenceNote')));
   check('no page errors', errors.length === 0, errors.join(' | ').slice(0, 300));
 } catch (err) {
   failed++;

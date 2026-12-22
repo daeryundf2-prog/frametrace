@@ -584,7 +584,7 @@ function finRowHtml(c) {
   const lv = FIN_LEVEL[c.level] || FIN_LEVEL.info;
   const fix = c.attribute
     ? `<button type="button" id="btnFinalAttribute"${FIN.attributing ? ' disabled aria-busy="true"' : ""}>현재 이름으로 귀속</button>`
-    : c.chip ? `<button type="button" data-chip="${esc(c.chip)}" aria-label="${esc(c.text)} — 해당 영상 보기">보기</button>` : "";
+    : c.chip ? `<button type="button" data-chip="${esc(c.chip)}" aria-label="${esc(c.text)} — 해당 영상 보기" title="건수는 케이스에 저장된 마크 기준입니다">보기</button>` : "";
   return `<li class="h-check h-check-${esc(c.level)}" data-level="${esc(c.level)}"${c.tip ? ` title="${esc(c.tip)}"` : ""}>${finIcon(lv.icon)}` +
     `<span class="h-check-text"><span class="sr-only">${lv.word}: </span>${esc(c.text)}` +
     (c.sub ? `<small>${esc(c.sub)}</small>` : "") + finCheckItemsHtml(c) + fix + `</span></li>`;
@@ -1295,7 +1295,7 @@ async function finOnClick(e) {
   }
   if (t.dataset && t.dataset.chip) {
     if (!FTViewer.showFilter(t.dataset.chip)) { toast("검토 화면이 아직 준비되지 않았습니다 — 잠시 뒤 다시 누르십시오.", "warn"); return; }
-    hCloseSheet("finalize", false);
+    if (typeof hCloseSheet === "function") hCloseSheet("finalize", false); else finClose();
     FTViewer.focus();
     return;
   }

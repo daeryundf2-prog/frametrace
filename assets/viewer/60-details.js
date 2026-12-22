@@ -61,6 +61,9 @@ function renderDetails() {
     if (telePane) telePane.hidden = true;
     mediaRenderedFor = null;
     telemetryDrawnFor = null;
+    playNextStage = false;
+    renderPlayheadClock();
+    ftRoot.querySelector(".tag-editor-wrap")?.remove(); // it edits the record shown before
     return;
   }
   els.mediaTitle.textContent = record.originalName || record.name || record.id;
@@ -119,9 +122,11 @@ function renderDetails() {
       v.addEventListener("loadedmetadata", applyVideoScale);
     });
     mediaRenderedFor = mediaKey;
-    if (playNextStage) playableVideo()?.play().catch(() => {}); // the other pane follows
+    // The other pane follows. With the popup player open this stage is
+    // hidden and the popup plays the record.
+    if (playNextStage && !FTViewer.isPoppedOut()) playableVideo()?.play().catch(() => {});
     const clocked = currentVideo();
-    if (clocked) for (const type of ["timeupdate", "seeked"]) clocked.addEventListener(type, renderPlayheadClock, { signal: ftSignal });
+    if (clocked) clocked.ontimeupdate = clocked.onseeked = renderPlayheadClock;
   }
   playNextStage = false;
   renderPlayheadClock();

@@ -26,9 +26,11 @@ function moveActive(step) {
 // m: straight to the note of the active record (Esc returns to its card).
 function editNote() {
   if (refuseLockedEdit()) return;
+  if (!selectedRecord()) { toast(t("toast.pickEvidence")); return; }
+  if (state.layout.theater) toggleTheater(); // it hides the details
   document.getElementById("tabSummary")?.click();
   const note = document.getElementById("evidenceNote");
-  if (!note) { toast(t("toast.pickEvidence")); return; }
+  if (!note || !note.offsetParent || getComputedStyle(note).visibility === "hidden") { toast(t("note.hidden")); return; }
   note.scrollIntoView({ block: "center" });
   note.focus({ preventScroll: true });
   note.setSelectionRange(note.value.length, note.value.length);
@@ -800,7 +802,12 @@ document.addEventListener("keydown", event => {
     case "]": rateStep(1); break;
     case "i": setRangePoint("in"); break;
     case "o": setRangePoint("out"); break;
-    case "m": event.preventDefault(); editNote(); break;
+    case "m":
+      // On key-up: with the Korean IME on, the pressed key itself would
+      // otherwise be composed ("ㅡ") into the note that just got the focus.
+      event.preventDefault();
+      if (!event.repeat) document.addEventListener("keyup", editNote, { once: true, signal: ftSignal });
+      break;
     case "f": toggleFullscreen(); break;
     case "t": toggleTheater(); break;
     case "p": togglePip(); break;
@@ -827,19 +834,25 @@ els.query.addEventListener("input", () => {
   els.query._debounce = setTimeout(() => {
     // A time is no text to filter by: Enter goes to the video showing it.
     const time = parseIncidentInput(els.query.value);
-    queryHint.hidden = !time;
+    syncQueryHint();
     state.query = time ? "" : els.query.value.trim().toLowerCase();
     state.currentPage = 1;
     render();
   }, 150);
 });
 els.query.addEventListener("keydown", event => {
-  if (event.key !== "Enter" || event.isComposing) return;
-  if (!jumpToIncident(els.query.value)) return;
+  if (event.key !== "Enter" || event.isComposing || !parseIncidentInput(els.query.value)) return;
   event.preventDefault();
-  queryHint.hidden = true;
+  // A filter by the half-typed time may be active or pending.
+  clearTimeout(els.query._debounce);
+  if (state.query) { state.query = ""; render(); }
+  jumpToIncident(els.query.value);
 });
-const queryHint = document.getElementById("queryHint");
+function syncQueryHint() {
+  document.getElementById("queryHint").hidden = document.activeElement !== els.query || !parseIncidentInput(els.query.value);
+}
+els.query.addEventListener("focus", syncQueryHint);
+els.query.addEventListener("blur", syncQueryHint);
 els.kind.addEventListener("change", () => { state.kind = els.kind.value; state.currentPage = 1; render(); });
 els.status.addEventListener("change", () => { state.status = els.status.value; state.currentPage = 1; render(); });
 els.pageSize.addEventListener("change", () => {
@@ -1003,11 +1016,14 @@ function setRangePoint(which) {
     p.range = { in: existing.in ?? null, out: existing.out ?? null };
     p.range[which === "in" ? "in" : "out"] = p.now;
     if (Number.isFinite(p.range.in) && Number.isFinite(p.range.out) && p.range.out <= p.range.in) {
-      toast(t("toast.outBeforeIn"));
+      toast(points.length > 1 ? tf("range.paneConflict", { name: channelLabel(p.item.channelCode) }) : t("toast.outBeforeIn"));
       return;
     }
   }
-  const range = points[0].range;
+  const shownRange = range => tf("range.label", {
+    in: Number.isFinite(range.in) ? `${range.in.toFixed(1)}s` : "—",
+    out: Number.isFinite(range.out) ? `${range.out.toFixed(1)}s` : "—"
+  });
   journaled(t("journal.range"), points.map(p => p.item.id), () => {
     for (const p of points) {
       state.ranges[p.item.id] = p.range;
@@ -1015,10 +1031,7 @@ function setRangePoint(which) {
       // range and the next save sends it explicitly.
       touchAnnotation(p.item.id);
     }
-  }, tf("range.label", {
-    in: Number.isFinite(range.in) ? `${range.in.toFixed(1)}s` : "—",
-    out: Number.isFinite(range.out) ? `${range.out.toFixed(1)}s` : "—"
-  }) + (points.length > 1 ? tf("range.channels", { names: points.map(p => channelLabel(p.item.channelCode)).join(" · ") }) : ""));
+  }, points.map(p => (points.length > 1 ? channelLabel(p.item.channelCode) + " " : "") + shownRange(p.range)).join(" · "));
   updateRangeLabel();
 }
 document.getElementById("btnSetIn").addEventListener("click", () => setRangePoint("in"));
@@ -1232,22 +1245,26 @@ async function exportRanges(btn) {
   const list = rangedRecords().map(record => ({ record, range: { ...rangeOf(record) } }));
   if (!list.length) { toast(t("ranges.none")); return; }
   const total = list.reduce((sum, item) => sum + item.range.out - item.range.in, 0);
+  const nameOf = record => record.originalName || record.name || record.id;
   const ans = await askDialog({
     title: t("ranges.title"),
-    message: tf("ranges.msg", { n: list.length, len: fmtDuration(total) }),
-    fields: [{ name: "exhibit", label: t("ranges.exhibit"), value: "" }],
+    message: tf("ranges.msg", { n: list.length, len: fmtDuration(total) }) + "\n\n" + list.map((item, i) => `${i + 1}. ${nameOf(item.record)}`).join("\n"),
+    fields: [{ name: "exhibit", label: t("ranges.exhibit"), value: "" }, { name: "first", label: t("ranges.first"), value: "1" }],
     ok: t("clip.go")
   });
   if (!ans) return;
   const exhibit = (ans.exhibit || "").trim();
+  const first = Number(ans.first);
+  if (exhibit && !(Number.isInteger(first) && first >= 1)) { toast(t("ranges.badFirst")); return; }
   await withBusy(btn, async () => {
     const lines = [];
     let done = 0, stopped = false;
     for (const [i, { record, range }] of list.entries()) {
-      const name = record.originalName || record.name || record.id;
+      if (ftSignal.aborted) return; // another case is open; the jobs sheet lists what was done
+      const name = nameOf(record);
       if (stopped) { lines.push(`– ${name}: ${t("ranges.notStarted")}`); continue; }
       const body = { id: record.id, path: record.path || "", start: range.in.toFixed(3), duration: (range.out - range.in).toFixed(3) };
-      if (exhibit) { body.burn_in = "true"; body.exhibit = `${exhibit}-${i + 1}`; }
+      if (exhibit) { body.burn_in = "true"; body.exhibit = `${exhibit}-${first + i}`; }
       try {
         const job = await runClipJob(body, { prefix: `${i + 1}/${list.length} · `, onCancel: () => { stopped = true; } });
         if (job.state === "cancelled") { stopped = true; lines.push(`– ${name}: ${t("ranges.cancelled")}`); continue; }
@@ -1304,7 +1321,6 @@ async function exportClip(btn, burn) {
 }
 document.getElementById("btnExportClip").addEventListener("click", ev => exportClip(ev.currentTarget, false));
 document.getElementById("btnExportRanges").addEventListener("click", ev => exportRanges(ev.currentTarget));
-document.getElementById("btnExportMenu").addEventListener("click", () => syncRangesButton());
 document.getElementById("btnExportClipBurn").addEventListener("click", ev => exportClip(ev.currentTarget, true));
 
 // --- Lossless join (docs/PLAN_PHASE2_JOIN_AUDIO_2026-10-13.md §1.6-§1.8) ---
@@ -1650,6 +1666,7 @@ function closeMenuAndFocusAnchor(list) {
   btn.addEventListener("click", e => {
     e.stopPropagation();
     if (listId === "tagMenuList") rebuildTagMenu();
+    if (listId === "exportMenuList") syncRangesButton();
     // detail === 0: activated from the keyboard (Enter/Space) -> move into the menu.
     toggleMenu(listId, e.detail === 0 ? "first" : null);
   });
@@ -1658,6 +1675,7 @@ function closeMenuAndFocusAnchor(list) {
     e.preventDefault();
     e.stopPropagation();
     if (listId === "tagMenuList") rebuildTagMenu();
+    if (listId === "exportMenuList") syncRangesButton();
     const list = document.getElementById(listId);
     if (list.hidden) toggleMenu(listId, e.key === "ArrowUp" ? "last" : "first");
     else { const items = menuItems(list); (e.key === "ArrowUp" ? items[items.length - 1] : items[0])?.focus(); }

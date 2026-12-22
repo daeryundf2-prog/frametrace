@@ -73,9 +73,11 @@ function channelCodeOf(record) {
   if (/front/i.test(name)) return "F";
   if (/rear/i.test(name)) return "R";
   if (/interior|inside/i.test(name)) return "I";
-  if (/전방/.test(name)) return "F";
-  if (/후방|후면/.test(name)) return "R";
-  if (/실내|내부/.test(name)) return "I";
+  // Korean words only in the file's own name: 건물 내부/ is a place.
+  const base = String(record.originalPath || record.name || "").split(/[\\/]/).pop().normalize("NFC");
+  if (/전방/.test(base)) return "F";
+  if (/후방|후면/.test(base)) return "R";
+  if (/실내|내부/.test(base)) return "I";
   return null;
 }
 
