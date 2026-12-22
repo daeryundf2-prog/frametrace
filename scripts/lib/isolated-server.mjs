@@ -3,8 +3,8 @@
 // Isolation (earlier flakiness came from harnesses attaching to another
 // worker's server): an explicit port — which skips the "reuse the running
 // workstation" discovery (instance file + 8477..8486 port scan) entirely —
-// plus a throwaway HOME / USERPROFILE / XDG_CONFIG_HOME / APPDATA and
-// FRAMETRACE_INSTANCE_FILE, so the real ~/.frametrace/server.json is never
+// plus a throwaway HOME / USERPROFILE / XDG_CONFIG_HOME / APPDATA /
+// LOCALAPPDATA (open-finalize records) and FRAMETRACE_INSTANCE_FILE, so the real ~/.frametrace/server.json is never
 // read or overwritten, and a pinned FRAMETRACE_TOKEN.
 //
 //   const srv = await startIsolatedServer({ root, work });
@@ -38,6 +38,7 @@ export function isolatedEnv(work, extra = {}) {
     USERPROFILE: home,
     XDG_CONFIG_HOME: cfg,
     APPDATA: cfg,
+    LOCALAPPDATA: cfg,
     FRAMETRACE_INSTANCE_FILE: join(cfg, 'server.json'),
     FRAMETRACE_NO_BROWSER: '1',
     ...extra,

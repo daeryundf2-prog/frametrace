@@ -32,7 +32,9 @@ pub(super) fn cli_bin() -> Option<PathBuf> {
 }
 
 fn run_cli(bin: &Path, args: &[&str]) {
-    let output = std::process::Command::new(bin).args(args).output().unwrap();
+    let mut command = std::process::Command::new(bin);
+    super::finalize_journal::isolate_local_state(&mut command);
+    let output = command.args(args).output().unwrap();
     assert!(
         output.status.success(),
         "frametrace {args:?} failed: {}",

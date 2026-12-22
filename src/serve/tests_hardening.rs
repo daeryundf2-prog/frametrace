@@ -255,7 +255,9 @@ fn cli_bin() -> PathBuf {
 }
 
 fn run_cli(args: &[&str]) {
-    let output = Command::new(cli_bin()).args(args).output().unwrap();
+    let mut command = Command::new(cli_bin());
+    super::finalize_journal::isolate_local_state(&mut command);
+    let output = command.args(args).output().unwrap();
     assert!(
         output.status.success(),
         "frametrace {args:?} failed: {}{}",
