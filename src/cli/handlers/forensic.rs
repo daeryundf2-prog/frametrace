@@ -517,6 +517,50 @@ pub fn scan_deleted(case_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// See [`crate::card_recovery`].
+pub fn recover_card(case_dir: &Path, admin: bool) -> Result<(), String> {
+    ensure_case(case_dir)?;
+    let job = case_db::start_job(case_dir, "recover-card", case_dir, None, "{}")?;
+    let job_id = job.job_id.clone();
+    let progress = move |done: u64, total: u64| {
+        let _ = case_db::report_job_progress(case_dir, &job_id, Some(total), done);
+    };
+    let recovery = crate::card_recovery::recover_case_card(case_dir, admin, Some(&progress))
+        .inspect_err(|err| {
+            let _ = case_db::fail_job(case_dir, &job.job_id, err);
+        })?;
+    case_db::complete_job(
+        case_dir,
+        &job.job_id,
+        recovery.read_out as u64,
+        "recover-card completed",
+    )?;
+    println!(
+        "카드에서 삭제된 영상 {}개를 찾아 {}개를 케이스로 꺼냈습니다 (온전 {}, 일부 덮어씀 {}, 전부 덮어씀 {}, 실패 {})",
+        recovery.scan.deleted_entries,
+        recovery.read_out,
+        recovery.scan.intact,
+        recovery.scan.partial,
+        recovery.scan.overwritten,
+        recovery.failed
+    );
+    for warning in &recovery.scan.warnings {
+        crate::util::print_step_warning(warning);
+    }
+    Ok(())
+}
+
+/// Ends this process with the answer of [`crate::volume::hand_over`].
+#[cfg(windows)]
+pub fn open_volume_for(letter: char, pid: u32) -> Result<(), String> {
+    std::process::exit(crate::volume::hand_over(letter, pid) as i32)
+}
+
+#[cfg(not(windows))]
+pub fn open_volume_for(_letter: char, _pid: u32) -> Result<(), String> {
+    Err("Windows only".into())
+}
+
 /// Repairs a broken/recovered video into `artifacts/Recovery/Repaired/`
 /// ([`crate::video_repair`]); the source is never modified.
 pub fn repair_video(case_dir: &Path, video: &Path) -> Result<(), String> {

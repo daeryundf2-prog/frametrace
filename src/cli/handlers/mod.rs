@@ -224,8 +224,8 @@ pub(crate) use doctor::{
     rotate_audit_key, verify_audit,
 };
 pub(crate) use forensic::{
-    carve_file, import_e01, index_image_files, inspect_e01, inspect_image, recover_batch,
-    recover_inode, repair_video, scan_deleted, verify_e01,
+    carve_file, import_e01, index_image_files, inspect_e01, inspect_image, open_volume_for,
+    recover_batch, recover_card, recover_inode, repair_video, scan_deleted, verify_e01,
 };
 pub(crate) use join_audio::{JoinVideoArgs, join_video, measure_audio, split_ids};
 pub(crate) use media::{

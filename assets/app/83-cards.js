@@ -39,15 +39,30 @@ function hcStop() {
   hcAuto = null;
 }
 
+// The card of the open case can hold deleted videos Windows shows only to an
+// administrator (status.card_needs_admin): asked once, never by surprise.
+let hcAdminLater = "";
+function hcAdminRender() {
+  const st = lastStatus;
+  $("cardAdminBar").hidden = !(st && st.card_needs_admin && !st.busy && hMode() === "project" && hcAdminLater !== st.case_dir);
+}
+$("btnCardAdmin").addEventListener("click", () => { hcAdminLater = lastStatus ? lastStatus.case_dir : ""; hcAdminRender(); runCaseJob("recoverAdmin"); });
+$("btnCardAdminLater").addEventListener("click", () => {
+  hcAdminLater = lastStatus ? lastStatus.case_dir : "";
+  hcAdminRender();
+  toast("작업 메뉴의 '삭제 영상 찾기'에서 언제든 다시 할 수 있습니다.");
+});
+
 async function hcPoll() {
   try {
     hcNoteFinished();
+    hcAdminRender();
     if (hcAtHome()) {
       // A failing card can hold the answer up: no answer, no countdown.
       const res = await Promise.race([jgetSoft("/api/cards"), new Promise(resolve => setTimeout(resolve, HC_POLL_TIMEOUT_MS, null))]);
       if (res && res.ok && Array.isArray(res.cards)) {
         hcSeenAt = Date.now();
-        hcSet(res.cards.filter(c => c && c.id && c.root && (Number(c.video_files) > 0 || c.complete === false)));
+        hcSet(res.cards.filter(c => c && c.id && c.root));
       }
     }
   } finally { setTimeout(hcPoll, HC_POLL_MS); }
@@ -76,14 +91,14 @@ function hcTitle(card) {
 }
 function hcMeta(card, result) {
   const n = Number(card.video_files) || 0;
-  const count = card.complete === false ? (n ? `영상 ${n.toLocaleString()}개 이상` : "파일이 많아 영상 수를 다 세지 못했습니다") : `영상 ${n.toLocaleString()}개`;
+  const count = card.complete === false ? (n ? `영상 ${n.toLocaleString()}개 이상` : "파일이 많아 영상 수를 다 세지 못했습니다") : n ? `영상 ${n.toLocaleString()}개` : "보이는 영상 없음 — 포맷했거나 삭제한 카드라면 찾아볼 수 있습니다";
   const state = hcAuto && hcAuto.id === card.id ? `${hcAuto.left}초 뒤 분석을 시작합니다`
     : !result ? "" : result.done ? "분석한 카드입니다" : "분석이 끝나지 않은 카드입니다";
   return [count, state].filter(Boolean).join(" · ");
 }
 function hcActs(card, result) {
   if (hcAuto && hcAuto.id === card.id) return [["cancel", "취소"], ["start", "지금 시작"]];
-  if (!result) return [["start", "이 카드 분석"]];
+  if (!result) return [["start", card.complete !== false && !Number(card.video_files) ? "삭제된 영상 찾기" : "이 카드 분석"]];
   return [["start", "새로 분석"], result.done ? ["open", "결과 열기"] : ["resume", "이어서 분석"]];
 }
 // The rows are rebuilt only when a card or its buttons change; the countdown

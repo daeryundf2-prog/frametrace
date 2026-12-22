@@ -33,6 +33,14 @@ const CASE_JOBS = {
     url: () => "/api/recover-deleted",
     confirm: null,
   },
+  // The same for a memory card Windows lets only an administrator read:
+  // Windows asks for the approval (83-cards.js offers it).
+  recoverAdmin: {
+    serverKind: "recover-deleted",
+    title: "삭제 영상 찾기",
+    url: () => "/api/recover-deleted?admin=1",
+    confirm: null,
+  },
   carve: {
     serverKind: "carve",
     title: "이미지 카빙",
@@ -137,7 +145,7 @@ function setCaseToolsVisible(on) {
   if (sec) sec.hidden = !on;
 }
 const CASE_JOB_TITLES = {
-  btnRecoverDeleted: "조사된 이미지에서 삭제된 영상 후보를 복구한 뒤 뷰어를 갱신합니다",
+  btnRecoverDeleted: "이미지나 메모리카드에서 삭제된 영상을 찾아 뷰어에 표시합니다",
   btnCarve: "export된 raw 이미지에서 영상 시그니처를 카빙합니다 (E01 전체 export 분석 필요)",
 };
 // Whether a case job (or anything the server refuses one beside) runs:

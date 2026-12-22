@@ -1127,7 +1127,7 @@ pub fn scan_deleted_with(
 }
 
 /// Writes the candidate rows of a scan as JSONL and returns the path.
-fn write_candidates(
+pub(crate) fn write_candidates(
     case_dir: &Path,
     scanned_unix: u64,
     candidates: &[RecoveryCandidate],
@@ -1330,6 +1330,34 @@ fn scan_deleted_native(
             target.image, target.offset
         )
     })?;
+    let (candidates, scan) = native_candidates(
+        &mut volume,
+        &target.image,
+        target.offset,
+        &mut summary,
+        progress,
+    )?;
+    publish_native(
+        case_dir,
+        scanned_unix,
+        &volume,
+        (&target.image, target.offset),
+        &candidates,
+        &scan,
+        &mut summary,
+    )?;
+    Ok(summary)
+}
+
+/// The deleted / lost video entries of an open volume as candidate rows;
+/// counts them into `summary`.
+pub(crate) fn native_candidates<R: Read + std::io::Seek>(
+    volume: &mut crate::fatfs::Volume<R>,
+    image: &str,
+    partition_offset: u64,
+    summary: &mut ScanSummary,
+    progress: Option<&ScanProgress<'_>>,
+) -> Result<(Vec<RecoveryCandidate>, crate::fatfs::Scan), String> {
     let kind = volume.kind();
     let unit = volume.cluster_bytes();
     let scan = volume
@@ -1338,7 +1366,7 @@ fn scan_deleted_native(
                 progress(done, total);
             }
         })
-        .map_err(|err| format!("{}: {err}", target.image))?;
+        .map_err(|err| format!("{}: {err}", image))?;
     summary.unallocated_bytes = scan.free_clusters * unit;
     for limit in &scan.limits {
         summary.warnings.push(format!("리더 한계: {limit}"));
@@ -1419,8 +1447,8 @@ fn scan_deleted_native(
             header_ok: header,
             preview_path,
             note,
-            image_path: target.image.clone(),
-            partition_offset: target.offset,
+            image_path: image.to_string(),
+            partition_offset,
             unit_bytes: unit,
             stream: default_stream(),
             video_frames: None,
@@ -1428,19 +1456,33 @@ fn scan_deleted_native(
             times: Some(entry.times.clone()),
         });
     }
+    Ok((candidates, scan))
+}
+
+/// Writes the rows of [`native_candidates`] and the scan's audit event.
+pub(crate) fn publish_native<R: Read + std::io::Seek>(
+    case_dir: &Path,
+    scanned_unix: u64,
+    volume: &crate::fatfs::Volume<R>,
+    (image, partition_offset): (&str, u64),
+    candidates: &[RecoveryCandidate],
+    scan: &crate::fatfs::Scan,
+    summary: &mut ScanSummary,
+) -> Result<(), String> {
+    let unit = volume.cluster_bytes();
     summary.warnings.push(format!(
         "Sleuth Kit 없이 내장 {} 리더로 디렉터리 엔트리만 찾았습니다 — 빈 영역 시그니처 스캔·프레임 구간 스캔·할당 파일 꼬리 스캔은 하지 않았습니다",
-        kind.label()
+        volume.kind().label()
     ));
-    let candidates_path = write_candidates(case_dir, scanned_unix, &candidates)?;
+    let candidates_path = write_candidates(case_dir, scanned_unix, candidates)?;
     summary.candidates_path = candidates_path.clone();
     crate::tsk::append_tsk_audit(
         case_dir,
         &format!(
             "{{\"schema_version\":1,\"event\":\"recovery-scan\",\"backend\":\"fat-native\",\"filesystem\":\"{}\",\"scanned_unix\":{scanned_unix},\"image_path\":\"{}\",\"partition_offset\":{},\"unit_bytes\":{unit},\"unallocated_bytes\":{},\"deleted_entries\":{},\"intact\":{},\"partial\":{},\"overwritten\":{},\"unknown\":{},\"directories\":{},\"orphan_directories\":{},\"live_files\":{},\"carved_candidates\":0,\"frame_runs\":0,\"tail_files\":0,\"tail_bytes\":0,\"tail_candidates\":0,\"candidates_path\":\"{}\",\"reader_limits\":{},\"warnings\":{}}}",
-            kind.label(),
-            json_escape(&target.image),
-            target.offset,
+            volume.kind().label(),
+            json_escape(image),
+            partition_offset,
             summary.unallocated_bytes,
             summary.deleted_entries,
             summary.intact,
@@ -1455,7 +1497,7 @@ fn scan_deleted_native(
             crate::audit::json_string_array(&summary.warnings),
         ),
     )?;
-    Ok(summary)
+    Ok(())
 }
 
 /// [`Backend::SleuthKit`]: see [`scan_deleted`].
@@ -1857,7 +1899,7 @@ pub fn latest_candidates_jsonl(case_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn latest_candidates(case_dir: &Path) -> Vec<RecoveryCandidate> {
+pub(crate) fn latest_candidates(case_dir: &Path) -> Vec<RecoveryCandidate> {
     latest_candidates_jsonl(case_dir)
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
@@ -1930,8 +1972,29 @@ fn read_fat_entry(
             candidate.grade, candidate.note
         ));
     }
+    if candidate
+        .image_path
+        .starts_with(crate::card_recovery::CARD_PREFIX)
+    {
+        return Err(
+            "카드를 분석할 때 꺼내지 못한 영상입니다 — 같은 카드를 꽂고 작업 메뉴의 '삭제 영상 찾기'를 다시 실행하십시오"
+                .to_string(),
+        );
+    }
     let mut image = fs::File::open(&candidate.image_path)
         .map_err(|err| format!("failed to open {}: {err}", candidate.image_path))?;
+    publish_fat_entry(case_dir, candidate, target, &mut |sink| {
+        crate::fatfs::copy_runs(&mut image, &candidate.byte_runs, sink)
+    })
+}
+
+/// Writes what `copy` reads for `candidate` to `target` and logs it.
+pub(crate) fn publish_fat_entry(
+    case_dir: &Path,
+    candidate: &RecoveryCandidate,
+    target: &Path,
+    copy: &mut dyn FnMut(&mut dyn Write) -> Result<u64, String>,
+) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
@@ -1944,12 +2007,11 @@ fn read_fat_entry(
         .open(&part)
         .map_err(|err| format!("failed to create {}: {err}", part.display()))?;
     let mut sink = std::io::BufWriter::with_capacity(1024 * 1024, file);
-    let copied =
-        crate::fatfs::copy_runs(&mut image, &candidate.byte_runs, &mut sink).and_then(|written| {
-            sink.flush()
-                .map(|()| written)
-                .map_err(|err| format!("write failed: {err}"))
-        });
+    let copied = copy(&mut sink).and_then(|written| {
+        sink.flush()
+            .map(|()| written)
+            .map_err(|err| format!("write failed: {err}"))
+    });
     drop(sink);
     let written = match copied {
         Ok(written) => written,

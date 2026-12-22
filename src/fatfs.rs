@@ -935,6 +935,10 @@ impl<R: Read + Seek> Volume<R> {
         Ok(volume)
     }
 
+    pub fn reader(&self) -> &R {
+        &self.reader
+    }
+
     pub fn kind(&self) -> FsKind {
         self.kind
     }

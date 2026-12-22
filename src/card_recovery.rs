@@ -1,0 +1,303 @@
+//! Deleted videos of the memory card a case was made from: found through the
+//! card's own directory entries ([`crate::fatfs`]) and read out into the case
+//! at once, because the card will be pulled. The card is only read.
+
+use std::fs;
+use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::recovery_scan::{ScanProgress, ScanSummary};
+use crate::volume::BlockReader;
+
+/// Starts the `image_path` of a candidate that came from a card: there is no
+/// image to read it from later.
+pub(crate) const CARD_PREFIX: &str = "메모리카드 ";
+/// Left free on the case's drive.
+const RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+/// So many failures in a row mean the card is gone.
+const MAX_FAILURES_IN_A_ROW: usize = 3;
+
+/// The card a case was made from. Another card in the same slot must never
+/// add its videos to this case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardSource {
+    pub letter: char,
+    pub label: String,
+    pub serial: u32,
+    pub total_bytes: u64,
+}
+
+impl CardSource {
+    #[cfg(windows)]
+    pub fn of(letter: char) -> std::io::Result<Self> {
+        let info = crate::volume::info(letter)?;
+        Ok(Self {
+            letter,
+            label: info.label,
+            serial: info.serial,
+            total_bytes: info.total_bytes,
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        let (high, low) = (self.serial >> 16, self.serial & 0xFFFF);
+        let label = if self.label.is_empty() {
+            String::new()
+        } else {
+            format!("{}, ", self.label)
+        };
+        format!(
+            "{CARD_PREFIX}{}: ({label}일련번호 {high:04X}-{low:04X})",
+            self.letter
+        )
+    }
+
+    fn is_same_card(&self, other: &Self) -> bool {
+        self.serial == other.serial && self.total_bytes == other.total_bytes
+    }
+}
+
+fn source_file(case_dir: &Path) -> PathBuf {
+    case_dir.join("db").join("card-source.json")
+}
+
+pub fn record_source(case_dir: &Path, card: &CardSource) -> Result<(), String> {
+    let text = serde_json::to_string(card).map_err(|err| err.to_string())?;
+    let path = source_file(case_dir);
+    crate::util::write_text(&path, &text)
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+/// `None` when the case was not made from a card.
+pub fn source_of(case_dir: &Path) -> Option<CardSource> {
+    serde_json::from_str(&fs::read_to_string(source_file(case_dir)).ok()?).ok()
+}
+
+/// What [`recover_from_card`] did.
+#[derive(Debug, Default)]
+pub struct CardRecovery {
+    pub scan: ScanSummary,
+    pub read_out: usize,
+    pub failed: usize,
+}
+
+/// Opens the case's card and recovers from it. `as_admin` asks Windows for
+/// administrator rights; without it a refusal is [`NEEDS_ADMIN`].
+#[cfg(windows)]
+pub fn recover_case_card(
+    case_dir: &Path,
+    as_admin: bool,
+    progress: Option<&ScanProgress<'_>>,
+) -> Result<CardRecovery, String> {
+    let card = source_of(case_dir).ok_or("메모리카드로 만든 케이스가 아닙니다")?;
+    let opened = if as_admin {
+        crate::volume::open_volume_as_admin(card.letter)
+    } else {
+        crate::volume::open_volume(card.letter)
+    };
+    let reader = opened.map_err(|err| match err.kind() {
+        std::io::ErrorKind::PermissionDenied => NEEDS_ADMIN.to_string(),
+        _ => format!("{}: {err}", card.describe()),
+    })?;
+    // Asked after opening: the opened volume stays this card.
+    let present =
+        CardSource::of(card.letter).map_err(|err| format!("{}: {err}", card.describe()))?;
+    if !card.is_same_card(&present) {
+        return Err(format!(
+            "지금 꽂힌 카드는 이 케이스의 카드가 아닙니다 — 케이스: {}, 지금: {}",
+            card.describe(),
+            present.describe()
+        ));
+    }
+    recover_from_card(case_dir, reader, &card, progress)
+}
+
+#[cfg(not(windows))]
+pub fn recover_case_card(
+    _case_dir: &Path,
+    _as_admin: bool,
+    _progress: Option<&ScanProgress<'_>>,
+) -> Result<CardRecovery, String> {
+    Err(
+        "카드 직접 읽기는 Windows에서만 지원합니다 — 카드의 raw 이미지를 만들어 분석하십시오"
+            .into(),
+    )
+}
+
+pub const NEEDS_ADMIN: &str = "카드에서 삭제된 영상을 찾으려면 Windows 관리자 승인이 필요합니다.";
+
+/// Lists the deleted videos of the card in `reader` as candidates and reads
+/// out every one that is not overwritten.
+pub fn recover_from_card<R: Read + Seek>(
+    case_dir: &Path,
+    reader: BlockReader<R>,
+    card: &CardSource,
+    progress: Option<&ScanProgress<'_>>,
+) -> Result<CardRecovery, String> {
+    let scanned_unix = crate::util::now_unix()?;
+    let name = card.describe();
+    let mut volume = crate::fatfs::Volume::open(reader, 0)
+        .map_err(|err| format!("{name}: {err} — FAT32·exFAT 카드만 직접 읽을 수 있습니다"))?;
+    let mut done = CardRecovery::default();
+    done.scan.backend = "fat-native".to_string();
+    let (mut candidates, scan) =
+        crate::recovery_scan::native_candidates(&mut volume, &name, 0, &mut done.scan, progress)?;
+
+    let bytes_of = |runs: &[(u64, u64)]| runs.iter().map(|run| run.1).sum::<u64>();
+    // Whole ones first, should the space or the card give out.
+    candidates.sort_by_key(|row| row.grade != "intact");
+    let total: u64 = candidates
+        .iter()
+        .filter(|row| row.grade != "overwritten")
+        .map(|row| bytes_of(&row.byte_runs))
+        .sum();
+    let mut read = 0u64;
+    let mut failures_in_a_row = 0;
+    let mut no_space = 0usize;
+    let mut unvalidated = None;
+    for row in &mut candidates {
+        let bytes = bytes_of(&row.byte_runs);
+        if row.grade == "overwritten" || bytes == 0 {
+            continue;
+        }
+        let target = case_dir.join(&row.preview_path);
+        if target.is_file() {
+            read += bytes;
+            continue; // read out by an earlier run on this card
+        }
+        if failures_in_a_row >= MAX_FAILURES_IN_A_ROW {
+            done.failed += 1;
+            continue;
+        }
+        if crate::diskspace::ensure_available(case_dir, bytes + RESERVE_BYTES, "card").is_err() {
+            no_space += 1;
+            continue;
+        }
+        let worn_before = volume.reader().unreadable_bytes();
+        let runs = row.byte_runs.clone();
+        let copied = crate::recovery_scan::publish_fat_entry(case_dir, row, &target, &mut |sink| {
+            volume.copy_runs(&runs, sink)
+        });
+        if let Err(err) = copied {
+            failures_in_a_row += 1;
+            done.failed += 1;
+            done.scan.warnings.push(format!("{}: {err}", row.name));
+            continue;
+        }
+        failures_in_a_row = 0;
+        done.read_out += 1;
+        read += bytes;
+        let worn = volume.reader().unreadable_bytes() - worn_before;
+        if worn > 0 {
+            row.note.push_str(&format!(
+                " · 카드에서 읽히지 않은 {worn}바이트는 0으로 채웠습니다"
+            ));
+        }
+        if let Err(err) = crate::validation::validate_artifact(
+            case_dir,
+            &target.to_string_lossy(),
+            &crate::validation::ValidationOptions::default(),
+        ) {
+            unvalidated.get_or_insert(err);
+        }
+        if let Some(progress) = progress {
+            progress(read, total);
+        }
+    }
+    if no_space > 0 {
+        done.scan.warnings.push(format!(
+            "저장 공간이 부족해 삭제 영상 {no_space}개를 꺼내지 못했습니다 — 공간을 비운 뒤 카드를 꽂은 채 '삭제 영상 찾기'를 다시 실행하십시오"
+        ));
+    }
+    if let Some(err) = unvalidated {
+        done.scan.warnings.push(format!(
+            "꺼낸 영상의 재생 확인(ffprobe)을 하지 못했습니다: {err}"
+        ));
+    }
+    crate::recovery_scan::publish_native(
+        case_dir,
+        scanned_unix,
+        &volume,
+        (&name, 0),
+        &candidates,
+        &scan,
+        &mut done.scan,
+    )?;
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fatfs::tests::{fat32_scenario, sha256_hex};
+    use std::io::Cursor;
+
+    fn card() -> CardSource {
+        CardSource {
+            letter: 'E',
+            label: "BLACKBOX".into(),
+            serial: 0x0ABC_1234,
+            total_bytes: 64_000_000_000,
+        }
+    }
+
+    fn new_case(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ft-card-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("db/filesystem")).unwrap();
+        fs::create_dir_all(dir.join("evidence/logs")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn deleted_videos_are_in_the_case_when_the_card_is_gone() {
+        let case = new_case("recover");
+        let scenario = fat32_scenario();
+        let len = scenario.image.len() as u64;
+        let reader = BlockReader::new(Cursor::new(scenario.image.clone()), len);
+        let done = recover_from_card(&case, reader, &card(), None).unwrap();
+        assert_eq!((done.scan.intact, done.scan.overwritten), (2, 1));
+        assert_eq!((done.read_out, done.failed), (2, 0));
+
+        // The card is pulled: only the case is left to read from.
+        let rows = crate::recovery_scan::latest_candidates(&case);
+        let row = |name: &str| rows.iter().find(|row| row.name == name).unwrap();
+        let whole = row("DELETED_CONTIG.MP4");
+        let bytes = fs::read(case.join(&whole.preview_path)).unwrap();
+        assert_eq!(sha256_hex(&bytes), sha256_hex(&scenario.contiguous));
+        assert_eq!(
+            whole.image_path,
+            "메모리카드 E: (BLACKBOX, 일련번호 0ABC-1234)"
+        );
+        let lost = row("REUSED_FIRST.MP4");
+        assert!(
+            !case.join(&lost.preview_path).exists(),
+            "nothing is made up"
+        );
+        let log = fs::read_to_string(case.join("evidence/logs/tsk-audit.jsonl")).unwrap();
+        assert_eq!(log.matches("recover-fat-entry").count(), 2);
+        assert!(log.contains(&sha256_hex(&scenario.contiguous)));
+        let _ = fs::remove_dir_all(case);
+    }
+
+    #[test]
+    fn the_card_of_a_case_is_remembered_and_told_from_another() {
+        let case = new_case("source");
+        assert_eq!(source_of(&case), None);
+        record_source(&case, &card()).unwrap();
+        assert_eq!(source_of(&case), Some(card()));
+        let moved = CardSource {
+            letter: 'F',
+            ..card()
+        };
+        assert!(card().is_same_card(&moved), "another slot, same card");
+        let other = CardSource {
+            serial: 7,
+            ..card()
+        };
+        assert!(!card().is_same_card(&other));
+        let _ = fs::remove_dir_all(case);
+    }
+}
