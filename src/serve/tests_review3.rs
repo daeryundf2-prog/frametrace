@@ -35,7 +35,9 @@ fn cli_bin() -> PathBuf {
 }
 
 fn run_cli(args: &[&str]) {
-    let output = Command::new(cli_bin()).args(args).output().unwrap();
+    let mut command = Command::new(cli_bin());
+    super::finalize_journal::isolate_local_state(&mut command);
+    let output = command.args(args).output().unwrap();
     assert!(
         output.status.success(),
         "frametrace {args:?} failed: {}{}",
@@ -293,7 +295,7 @@ fn signoff_refused_when_marks_cannot_be_read() {
         b"this is not a sqlite database at all, just garbage bytes.................",
     )
     .unwrap();
-    let err = super::jobs::write_signoff(&case, crate::report::SIGNOFF_REL_PATH, "홍길동")
+    let err = super::finalize::write_signoff(&case, crate::report::SIGNOFF_REL_PATH, "홍길동")
         .expect_err("sign-off over an unreadable DB must fail");
     assert!(err.contains("최종화 차단"), "{err}");
     assert!(!case.join(crate::report::SIGNOFF_REL_PATH).exists());

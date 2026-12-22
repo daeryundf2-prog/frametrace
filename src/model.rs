@@ -347,32 +347,7 @@ pub fn record_os_path_from(display: Option<&str>, raw_hex: Option<&str>) -> Opti
 /// units, so a non-Unicode name survives canonicalization byte for byte.
 pub fn canonicalize_lossless(path: &std::path::Path) -> std::io::Result<PathBuf> {
     let canonical = path.canonicalize()?;
-    if canonical.to_str().is_some() {
-        return Ok(crate::util::strip_windows_extended_prefix(&canonical));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
-        let units: Vec<u16> = canonical.as_os_str().encode_wide().collect();
-        let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
-        let unc = wide(r"\\?\UNC\");
-        let verbatim = wide(r"\\?\");
-        let stripped: Vec<u16> = if units.starts_with(&unc) {
-            wide(r"\\")
-                .into_iter()
-                .chain(units[unc.len()..].iter().copied())
-                .collect()
-        } else if units.starts_with(&verbatim) {
-            units[verbatim.len()..].to_vec()
-        } else {
-            units
-        };
-        Ok(PathBuf::from(std::ffi::OsString::from_wide(&stripped)))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(canonical)
-    }
+    Ok(crate::util::strip_windows_extended_prefix(&canonical))
 }
 
 /// R5-P3: lossless identity key of an indexed record's file — the display
@@ -547,14 +522,14 @@ impl ScanResult {
     }
 }
 
-fn optional_string_json(value: Option<&str>) -> String {
+pub(crate) fn optional_string_json(value: Option<&str>) -> String {
     match value {
         Some(value) => format!("\"{}\"", json_escape(value)),
         None => "null".to_string(),
     }
 }
 
-fn optional_u64_json(value: Option<u64>) -> String {
+pub(crate) fn optional_u64_json(value: Option<u64>) -> String {
     value
         .map(|value| value.to_string())
         .unwrap_or_else(|| "null".to_string())

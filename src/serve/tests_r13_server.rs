@@ -33,7 +33,9 @@ fn cli_bin() -> Option<PathBuf> {
 }
 
 fn run_cli(bin: &Path, args: &[&str]) {
-    let output = std::process::Command::new(bin).args(args).output().unwrap();
+    let mut command = std::process::Command::new(bin);
+    super::finalize_journal::isolate_local_state(&mut command);
+    let output = command.args(args).output().unwrap();
     assert!(
         output.status.success(),
         "frametrace {args:?} failed: {}",
@@ -223,12 +225,12 @@ fn r13_s1_forged_journal_changes_nothing_on_open_case_keyed() {
 fn interrupted_finalize(
     bin: &Path,
     case: &Path,
-    stop: super::jobs::FinalizeStop,
+    stop: super::finalize::FinalizeStop,
 ) -> super::finalize_journal::FinalizeJournal {
     let state = bound_state(case);
-    super::jobs::STOP_FINALIZE_AT.with(|cell| cell.set(Some(stop)));
+    super::finalize::STOP_FINALIZE_AT.with(|cell| cell.set(Some(stop)));
     let response = finalize_with_exe(bin, case, "김철수", &state);
-    super::jobs::STOP_FINALIZE_AT.with(|cell| cell.set(None));
+    super::finalize::STOP_FINALIZE_AT.with(|cell| cell.set(None));
     assert!(response.contains("test: stopped"), "{response}");
     super::finalize_journal::read_journal(case)
         .unwrap()
@@ -265,7 +267,7 @@ fn r13_s2_only_the_reserved_package_is_marked() {
     };
     let bin = cli_bin().unwrap();
     finalize_ok(&bin, &case, "홍길동");
-    let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Package);
+    let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Package);
     let reserved = case.join("reports").join(&journal.package_name);
     assert!(reserved.join("manifest.sha256").is_file(), "published");
     // R14 (P19): an incomplete package (a listed file missing), so the
@@ -433,7 +435,7 @@ fn r13_s5_other_host_journal_is_left_alone() {
     };
     let bin = cli_bin().unwrap();
     finalize_ok(&bin, &case, "홍길동");
-    let mut journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Promotion);
+    let mut journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Promotion);
     let promoted = signoff_sha(&case);
     assert_eq!(promoted, journal.signoff_sha256);
     journal.host_id = "f".repeat(32);
@@ -491,7 +493,9 @@ fn r13_s6_dismiss_moves_the_journal_aside() {
     let older = finalize_ok(&bin, &case, "이전검토자");
     let good = finalize_ok(&bin, &case, "홍길동");
     plant_forged_journal(&case, &good, &older);
-    let shown = std::process::Command::new(&bin)
+    let mut show = std::process::Command::new(&bin);
+    super::finalize_journal::isolate_local_state(&mut show);
+    let shown = show
         .args(["finalize-journal", case.to_str().unwrap()])
         .output()
         .unwrap();
@@ -532,7 +536,7 @@ fn r13_s7_startup_recovery_runs_in_the_background() {
     };
     let bin = cli_bin().unwrap();
     let signed = finalize_ok(&bin, &case, "홍길동");
-    interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Promotion);
+    interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Promotion);
     let state = bound_state(&case);
     let worker = {
         let _gate = super::finalize_journal::STARTUP_RECOVERY_GATE
@@ -571,7 +575,7 @@ fn r13_s10_refused_open_case_changes_nothing() {
     };
     let bin = cli_bin().unwrap();
     finalize_ok(&bin, &case, "홍길동");
-    let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Promotion);
+    let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Promotion);
     let state: SharedState = Arc::new(Mutex::new(JobState::new()));
     state_lock(&state).write_ops = 1;
     let refused = parse(&api_open_case(&open_case_request(&case), &state));

@@ -104,10 +104,10 @@ function jobsSheetHtml() {
   </section>
 </div>
 <div class="h-sheet-foot h-job-foot" id="jobsFoot">
-  <button type="button" id="btnJobReload" class="primary" hidden>뷰어 새로 고침</button>
+  <button type="button" id="btnJobReload" class="primary" hidden>새 데이터 반영</button>
   <button type="button" id="btnJobClose" class="quiet" hidden>알림 지우기</button>
   <span class="h-job-spacer"></span>
-  <button type="button" id="btnNew" hidden>새 케이스 시작</button>
+  <button type="button" id="btnNew" hidden>새 증거 넣기</button>
   <button type="button" id="btnCancel" class="destructive" hidden>분석 중단</button>
   <button type="button" id="btnJobCancel" class="destructive" hidden>작업 중단</button>
 </div>`;
@@ -340,7 +340,7 @@ async function refreshHostedViewer(reason) {
     return "deferred";
   }
 }
-const DEFERRED_MSG = "저장되지 않은 판독 내용이 있어 뷰어를 새로 고치지 않았습니다 — 저장이 끝난 뒤 '뷰어 새로 고침'을 누르십시오.";
+const DEFERRED_MSG = "저장되지 않은 판독 내용이 있어 뷰어를 새로 고치지 않았습니다 — 저장이 끝난 뒤 '새 데이터 반영'을 누르십시오.";
 
 async function finishCaseJob(job, outcome, error) {
   if (job.outcome) return;
@@ -663,6 +663,7 @@ function jobsNoteText(S, pv) {
   if (pv.state === "running") return "분석 중 — 색인된 영상은 바로 검토할 수 있습니다.";
   if (pv.state === "enriching") return "해시·검증 보강 중 — 검토는 계속할 수 있습니다.";
   if (cj && !cj.outcome) return cj.cancel ? `${cj.title} 중단 요청 중…` : `${cj.title} 실행 중…`;
+  if (pv.state === "failed" && pv.enrichment) return "해시·검증 보강이 실패했습니다 — 검토는 계속할 수 있고, 같은 소스로 다시 분석하면 남은 파일부터 이어서 진행합니다.";
   if (pv.state === "stopped") return "보강이 중단되었습니다 — 같은 소스로 다시 분석하면 이미 계산한 해시는 재사용하고 이어서 진행합니다.";
   if (pv.state === "cancelled") return "분석이 중단되었습니다 — 같은 소스로 다시 분석하면 이어서 진행합니다.";
   if (cj && cj.outcome === "failed") return `${cj.title} 실패 — 원인을 확인한 뒤 다시 시도할 수 있습니다.`;
@@ -746,8 +747,7 @@ function renderJobsSheet() {
   if (reloadBtn) {
     const offer = liveReloadOffer(S);
     reloadBtn.hidden = !((cj && cj.outcome === "deferred") || ((pipelineReloadPending() || offer) && mounted));
-    reloadBtn.textContent = cj && cj.outcome === "deferred" ? "뷰어 새로 고침"
-      : offer && offer.total ? `새 데이터 반영 (${fmtCount(offer.total)}건)` : "새 데이터 반영";
+    reloadBtn.textContent = !(cj && cj.outcome === "deferred") && offer && offer.total ? `새 데이터 반영 (${fmtCount(offer.total)}건)` : "새 데이터 반영";
     reloadBtn.title = offer && !offer.canReload ? "저장되지 않은 판독 내용이 있습니다 — 저장된 뒤 반영됩니다" : "";
   }
   const closeBtn = $("btnJobClose");

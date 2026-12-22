@@ -141,7 +141,7 @@ fn import_marks_batch_runs_make_report_once_on_last_chunk() {
         Ok(String::new())
     };
     let send = |req: Request| {
-        parse(&super::jobs::api_import_marks_with_runner(
+        parse(&super::marks::api_import_marks_with_runner(
             &req, &state, &runner,
         ))
     };
@@ -201,7 +201,7 @@ fn import_marks_conflict_response_shape() {
     let state = bound_state(&case_dir, "review-ready");
     let runner = |_: &[String]| Ok(String::new());
     let send = |req: Request| {
-        parse(&super::jobs::api_import_marks_with_runner(
+        parse(&super::marks::api_import_marks_with_runner(
             &req, &state, &runner,
         ))
     };
@@ -374,7 +374,7 @@ fn deferred_drain_records_conflicts_file_and_status_count() {
         Some("server"),
         "stale queued save not applied"
     );
-    let journal_path = case_dir.join(super::jobs::PENDING_MARK_CONFLICTS_FILE);
+    let journal_path = case_dir.join(super::marks::PENDING_MARK_CONFLICTS_FILE);
     let journal = std::fs::read_to_string(&journal_path).unwrap();
     let lines: Vec<serde_json::Value> = journal.lines().map(parse).collect();
     assert_eq!(lines.len(), 1, "{journal}");
@@ -406,7 +406,7 @@ fn deferred_drain_records_conflicts_file_and_status_count() {
     assert_eq!(parse(&api_status(&restarted))["mark_conflicts"]["count"], 1);
     // The examiner decides ("내 값") and saves with the current base.
     let runner = |_: &[String]| Ok(String::new());
-    let resolved = parse(&super::jobs::api_import_marks_with_runner(
+    let resolved = parse(&super::marks::api_import_marks_with_runner(
         &v2_request("vid_1", "mine again", 1, "w-a", None),
         &state,
         &runner,
@@ -431,9 +431,199 @@ fn deferred_drain_records_conflicts_file_and_status_count() {
     let _ = std::fs::remove_dir_all(case_dir);
 }
 
+/// A queued body whose file could not be deleted after it was applied (an
+/// antivirus holds it) must not be applied again over a newer save of the
+/// same window.
+#[test]
+fn undeletable_queue_file_never_overwrites_a_newer_save() {
+    let case_dir = temp_case("undeletable-queue");
+    let state = bound_state(&case_dir, "review-partial");
+    {
+        let mut guard = state_lock(&state);
+        guard.busy = true;
+        guard.enrichment = Some(Enrichment {
+            step: "hash",
+            label: "test",
+            stage: 1,
+            stages: 4,
+        });
+    }
+    let queued = parse(&api_import_marks(
+        &v2_request("vid_1", "old", 0, "w-a", None),
+        &state,
+    ));
+    assert_eq!(queued["deferred"], true, "{queued}");
+    {
+        let mut guard = state_lock(&state);
+        guard.busy = false;
+        guard.enrichment = None;
+        guard.phase = "review-ready";
+    }
+    let runner = |_: &[String]| Ok(String::new());
+    let save = |id: &str, note: &str, base: u64| {
+        parse(&super::marks::api_import_marks_with_runner(
+            &v2_request(id, note, base, "w-a", None),
+            &state,
+            &runner,
+        ))
+    };
+    let note_of = |id: &str| {
+        crate::case_db::load_review_marks(&case_dir)
+            .unwrap()
+            .into_iter()
+            .find(|mark| mark.record_id == id)
+            .and_then(|mark| mark.note)
+    };
+
+    // Every save applies the queue first.
+    super::marks::FAIL_QUEUE_REMOVAL.with(|fail| fail.set(true));
+    save("vid_2", "other", 0);
+    assert_eq!(note_of("vid_1").as_deref(), Some("old"));
+    let newer = save("vid_1", "new", 1);
+    save("vid_3", "other", 0);
+    if newer["ok"] == true {
+        assert_eq!(
+            note_of("vid_1").as_deref(),
+            Some("new"),
+            "a save reported as stored was overwritten by the old queue body"
+        );
+    } else {
+        assert!(!newer["error"].as_str().unwrap().is_empty(), "{newer}");
+    }
+
+    super::marks::FAIL_QUEUE_REMOVAL.with(|fail| fail.set(false));
+    assert_eq!(save("vid_1", "new", 1)["ok"], true);
+    assert_eq!(save("vid_3", "other", 0)["ok"], true);
+    assert_eq!(note_of("vid_1").as_deref(), Some("new"));
+    assert_eq!(pending_marks_count(&case_dir), 0);
+    let _ = std::fs::remove_dir_all(case_dir);
+}
+
+/// A queue folder that cannot be listed is not an empty queue: a save during
+/// a short step must not be applied ahead of what may be waiting in it (the
+/// older queued body would then land on top of it).
+#[test]
+fn unlistable_queue_refuses_a_direct_save() {
+    let case_dir = temp_case("unlistable-queue");
+    let state = bound_state(&case_dir, "review-partial");
+    {
+        let mut guard = state_lock(&state);
+        guard.busy = true;
+        guard.enrichment = Some(Enrichment {
+            step: "validate",
+            label: "test",
+            stage: 2,
+            stages: 4,
+        });
+    }
+    std::fs::write(case_dir.join("marks-pending"), b"not a folder").unwrap();
+    let saved = parse(&api_import_marks(
+        &v2_request("vid_1", "new", 0, "w-a", None),
+        &state,
+    ));
+    assert_eq!(saved["ok"], false, "{saved}");
+    assert!(!saved["error"].as_str().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(case_dir);
+}
+
+/// Marks queued when the workstation was killed are applied when the case is
+/// opened again, not only after the next edit.
+#[test]
+fn opening_a_case_applies_the_marks_left_in_its_queue() {
+    let case_dir = temp_case("leftover-queue");
+    let state = bound_state(&case_dir, "review-partial");
+    {
+        let mut guard = state_lock(&state);
+        guard.busy = true;
+        guard.enrichment = Some(Enrichment {
+            step: "hash",
+            label: "test",
+            stage: 1,
+            stages: 4,
+        });
+    }
+    let queued = parse(&api_import_marks(
+        &v2_request("vid_1", "left", 0, "w-a", None),
+        &state,
+    ));
+    assert_eq!(queued["deferred"], true, "{queued}");
+
+    let restarted: SharedState = Arc::new(Mutex::new(JobState::new()));
+    let body = serde_json::json!({"case_dir": case_dir.to_string_lossy()}).to_string();
+    let opened = parse(&api_open_case(
+        &request("POST", "/api/open-case", "", &body),
+        &restarted,
+    ));
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(pending_marks_count(&case_dir), 0);
+    let stored = crate::case_db::load_review_marks(&case_dir).unwrap();
+    assert_eq!(stored[0].note.as_deref(), Some("left"));
+    assert!(!state_lock(&restarted).busy);
+    let _ = std::fs::remove_dir_all(case_dir);
+}
+
+/// A crash in the middle of a journal append leaves a cut multi-byte
+/// character: the conflicts recorded before it still count, and the next
+/// conflict is not glued to the cut line.
+#[test]
+fn torn_conflict_journal_keeps_its_open_conflicts() {
+    use std::io::Write as _;
+    let (case_dir, state) = open_queue_conflict("torn-journal");
+    let journal = case_dir.join(super::marks::PENDING_MARK_CONFLICTS_FILE);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(b"{\"id\":\"vid_9\",\"mine\":\"\xEA\xB0")
+        .unwrap();
+    assert_eq!(status(&state)["mark_conflicts"]["count"], 1);
+    let sealed = parse(&super::finalize::finalize_with_exe(
+        Path::new("never-started"),
+        &case_dir,
+        "kim",
+        &state,
+    ));
+    assert!(
+        sealed["error"].as_str().unwrap().contains("저장 충돌 1건"),
+        "{sealed}"
+    );
+    // The examiner decides: the "resolved" line must be a line of its own.
+    let runner = |_: &[String]| Ok(String::new());
+    let decided = parse(&super::marks::api_import_marks_with_runner(
+        &v2_request("vid_1", "mine again", 1, "w-a", None),
+        &state,
+        &runner,
+    ));
+    assert_eq!(decided["ok"], true, "{decided}");
+    assert_eq!(status(&state)["mark_conflicts"]["count"], 0);
+    let _ = std::fs::remove_dir_all(case_dir);
+}
+
+/// A journal that cannot be read is not "no conflicts": finalize refuses
+/// and the status says so.
+#[test]
+fn unreadable_conflict_journal_blocks_finalize() {
+    let (case_dir, state) = open_queue_conflict("unreadable-journal");
+    let journal = case_dir.join(super::marks::PENDING_MARK_CONFLICTS_FILE);
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    assert!(status(&state)["mark_conflicts"]["error"].is_string());
+    let sealed = parse(&super::finalize::finalize_with_exe(
+        Path::new("never-started"),
+        &case_dir,
+        "kim",
+        &state,
+    ));
+    assert!(
+        sealed["error"].as_str().unwrap().contains("충돌 기록"),
+        "{sealed}"
+    );
+    let _ = std::fs::remove_dir_all(case_dir);
+}
+
 fn import_body(state: &SharedState, body: serde_json::Value) -> serde_json::Value {
     let runner = |_: &[String]| Ok(String::new());
-    parse(&super::jobs::api_import_marks_with_runner(
+    parse(&super::marks::api_import_marks_with_runner(
         &request(
             "POST",
             "/api/import-marks",
@@ -540,7 +730,7 @@ fn mark_conflicts_endpoint_resolution_rule_and_finalize_block() {
     );
     assert!(
         !case_dir
-            .join(super::jobs::SIGNOFF_PENDING_REL_PATH)
+            .join(super::finalize::SIGNOFF_PENDING_REL_PATH)
             .exists()
     );
     assert!(!case_dir.join(crate::report::SIGNOFF_REL_PATH).exists());
@@ -570,7 +760,7 @@ fn mark_conflicts_endpoint_resolution_rule_and_finalize_block() {
     assert_eq!(v1["applied"], serde_json::json!({"vid_1": 2}), "{v1}");
     assert_eq!(parse(&api_status(&state))["mark_conflicts"]["count"], 1);
     // The window decides with the current base (2 >= journaled 1).
-    let decided = parse(&super::jobs::api_import_marks_with_runner(
+    let decided = parse(&super::marks::api_import_marks_with_runner(
         &v2_request("vid_1", "decided", 2, "w-a", None),
         &state,
         &|_: &[String]| Ok(String::new()),
@@ -603,7 +793,7 @@ fn records_meta_annotations_include_revisions() {
     assert_eq!(empty["annotations"]["marks"], serde_json::json!([]));
     assert_eq!(empty["annotations"]["revisions"], serde_json::json!({}));
     let runner = |_: &[String]| Ok(String::new());
-    let saved = parse(&super::jobs::api_import_marks_with_runner(
+    let saved = parse(&super::marks::api_import_marks_with_runner(
         &v2_request("vid_1", "n", 0, "w-a", None),
         &state,
         &runner,
@@ -788,7 +978,12 @@ fn a_failed_recover_step_is_reported_not_swallowed() {
             .unwrap()
             .contains("image unreadable")
     );
-    assert!(after["job"]["error"].as_str().unwrap().contains("exit"));
+    assert!(
+        after["job"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("(종료 코드 3)")
+    );
 }
 
 /// Marks saved while a recover job runs are queued durably and applied
@@ -1004,6 +1199,60 @@ printf clip > "$out""#,
     assert_eq!(job.state, "cancelled");
     assert!(!job.output.exists(), "a cancelled clip must not linger");
     std::fs::write(&gate, b"go").unwrap();
+}
+
+/// A cancel that arrives after export-video finished must not delete the
+/// clip: its audit entry is already written.
+#[test]
+fn cancel_after_the_export_finished_keeps_the_clip() {
+    let case_dir = temp_case("clip-late-cancel");
+    let exe = fake_cli(&case_dir, FAKE_EXPORT, &fake_export_cmd());
+    let state = bound_state(&case_dir, "review-ready");
+    let output = case_dir.join("late.mp4");
+    state_lock(&state).clip_jobs.push(ClipJob {
+        id: "clip-1".into(),
+        kind: "export-clip",
+        key: "k".into(),
+        record_id: "vid_000001".into(),
+        output: output.clone(),
+        rel_path: "late.mp4".into(),
+        started_unix: 1,
+        finished_unix: None,
+        state: "running",
+        sha256: None,
+        size_bytes: None,
+        error: None,
+        cancel_requested: false,
+        progress_path: None,
+        expected_bytes: None,
+        join: None,
+    });
+    super::jobs::CANCEL_AFTER_EXIT.with(|hook| hook.set(Some("export-video")));
+    super::media::run_clip_job(
+        &state,
+        &exe,
+        "clip-1",
+        &[
+            "export-video".to_string(),
+            "--output".to_string(),
+            output.to_string_lossy().to_string(),
+        ],
+    );
+    let job = state_lock(&state).clip_jobs[0].clone();
+    assert!(job.cancel_requested, "the hook must have fired");
+    assert!(output.is_file(), "a finished, logged clip was deleted");
+    assert_eq!(job.state, "done", "{:?}", job.error);
+    assert_eq!(
+        job.sha256.as_deref(),
+        Some(crate::audit::digest_file(&output).unwrap().as_str())
+    );
+    // The same job, had its worker died instead of finishing.
+    state_lock(&state).clip_jobs[0].state = "running";
+    super::media::run_job_worker(&state, "clip-1", || panic!("worker died (test)"));
+    let job = state_lock(&state).clip_jobs[0].clone();
+    assert_eq!(job.state, "failed");
+    assert!(job.error.is_some() && job.finished_unix.is_some());
+    let _ = std::fs::remove_dir_all(case_dir);
 }
 
 #[test]
@@ -1283,7 +1532,7 @@ fn marks_imported_json_is_rewritten_atomically_without_temp_leftovers() {
     let marks_path = case_dir.join("marks-imported.json");
     std::fs::write(&marks_path, b"stale half-written import").unwrap();
     let state = bound_state(&case_dir, "review-ready");
-    let saved = parse(&super::jobs::api_import_marks_with_runner(
+    let saved = parse(&super::marks::api_import_marks_with_runner(
         &marks_request("vid_0007"),
         &state,
         &|_| Ok(String::new()),

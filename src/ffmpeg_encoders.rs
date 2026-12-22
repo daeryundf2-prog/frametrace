@@ -1479,12 +1479,14 @@ pub(crate) mod tests {
     fn a_timed_out_trial_is_retried_once_and_not_cached_for_good() {
         let dir = std::env::temp_dir().join(format!("ft-enc-hung-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let fake = fake_ffmpeg_slow(&dir, BTBN_LGPL, &[], &[("h264_mf", 35)]);
+        let fake = fake_ffmpeg_slow(&dir, BTBN_LGPL, &[], &[("h264_mf", 60)]);
         let started = Instant::now();
         let enc = for_binary(&fake);
         let took = started.elapsed();
+        // 30 s of bounds plus process starts on a loaded machine (39.6 s
+        // seen); a retry cut only by PROBE_BUDGET takes 44 s or more.
         assert!(
-            took < Duration::from_secs(3 * TRIAL_TIMEOUT_SECS + 8),
+            took < Duration::from_secs(3 * TRIAL_TIMEOUT_SECS + 13),
             "the hung trial must stop at the bound + one retry at twice it: {took:?}"
         );
         assert!(

@@ -186,7 +186,7 @@ function fakeRepo({ notices = null, manifest = fakeManifest(), exeManifest } = {
   copyFileSync(join(repo, 'scripts/make-portable.ps1'), join(root, 'scripts/make-portable.ps1'));
   const embedded = exeManifest === undefined ? manifest : exeManifest;
   for (const f of ['frametrace.exe', 'frametrace-app.exe']) writeFileSync(join(root, 'target/release', f), fakeExe('MZ stale-target-release\n', embedded));
-  for (const f of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) writeFileSync(join(root, f), `fake ${f}\n`);
+  writeFileSync(join(root, 'THIRD_PARTY_NOTICES.md'), 'fake THIRD_PARTY_NOTICES.md\n');
   if (notices !== null) writeFileSync(join(root, 'THIRD_PARTY_NOTICES.md'), notices);
   // Our real docs: they mention ffmpeg in prose ("FFmpeg version text") and
   // must pass the signature scan.
@@ -263,7 +263,7 @@ try {
       const names = zipNames(bytes);
       check(names.length > 0 && names.every((n) => !n.includes('\\')), 'clean: every entry name uses forward slashes', names.join('\n'));
       const files = names.filter((n) => !n.endsWith('/')).map((n) => n.slice(PREFIX.length)).sort();
-      const want = ['LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md', 'docs/WINDOWS_USAGE.md', 'frametrace-app.exe', 'frametrace.exe', 'install.ps1', 'tools/bin/README-tools.txt'].sort();
+      const want = ['README.md', 'THIRD_PARTY_NOTICES.md', 'docs/WINDOWS_USAGE.md', 'frametrace-app.exe', 'frametrace.exe', 'install.ps1', 'tools/bin/README-tools.txt'].sort();
       check(JSON.stringify(files) === JSON.stringify(want), 'clean: the zip holds exactly FrameTrace\'s own files (no tool binaries, no UNCONFIRMED.txt)', files.join('\n'));
       const readme = readFileSync(join(root, 'dist/FrameTrace-0.0.0-test-win64/tools/bin/README-tools.txt'), 'utf8');
       check(readme.includes('ffmpeg.exe / ffprobe.exe — 패키지에 포함되지 않음') && readme.includes('외부 도구 실행 파일이 들어 있지 않습니다')
@@ -330,7 +330,7 @@ try {
     for (const [where, content, sig] of [
       ['target/release/frametrace-app.exe', null, 'the FFmpeg developers'],
       ['docs/WINDOWS_VALIDATION.md', straddle, 'Lavf61.7'],
-      ['LICENSE', Buffer.from('\0\0\0FFMPEG VERSION 7.1-full_build-www.gyan.dev\0'), 'FFMPEG VERSION 7'],
+      ['README.md', Buffer.from('\0\0\0FFMPEG VERSION 7.1-full_build-www.gyan.dev\0'), 'FFMPEG VERSION 7'],
       ['scripts/install.ps1', Buffer.from('\0ident\0libavcodec\0Lavc61.19.1\0'), 'libavcodec'],
       ['README.md', Buffer.from('\0\0LIBAVUTIL_59\0'), 'LIBAVUTIL'],
       ['THIRD_PARTY_NOTICES.md', Buffer.from('\0libswscale license: LGPL\0'), 'libswscale'],
@@ -377,7 +377,7 @@ try {
     const upxLate = Buffer.alloc(8192, 0); Buffer.from('MZ').copy(upxLate, 0); Buffer.from('UPX!').copy(upxLate, 5000);
     for (const [label, where, content, reason, refused] of [
       ['zip (PK 03 04)', 'docs/WINDOWS_VALIDATION.md', makeZip({ 'ffmpeg.exe': 'MZ' }), 'zip signature', true],
-      ['empty zip (PK 05 06)', 'LICENSE', pad('PK\x05\x06'), 'zip signature', true],
+      ['empty zip (PK 05 06)', 'README.md', pad('PK\x05\x06'), 'zip signature', true],
       ['gzip (1F 8B)', 'docs/WINDOWS_VALIDATION.md', pad(Buffer.from([0x1f, 0x8b, 8, 0])), 'gzip signature', true],
       ['7z', 'docs/WINDOWS_VALIDATION.md', pad(Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0, 4])), '7z signature', true],
       ['cab (MSCF)', 'scripts/install.ps1', pad('MSCF\0\0\0\0'), 'cabinet signature', true],

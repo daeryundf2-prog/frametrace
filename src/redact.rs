@@ -69,7 +69,7 @@ pub fn mark_bundle_redacted(js: &str) -> String {
 /// Redact every absolute path embedded in `input`. Whole-input JSON first;
 /// if that does not parse, each non-empty line is treated as one JSONL
 /// record. Unparseable input is returned unchanged (same failure-soft policy
-/// as the report's `jsonl_to_array`, which skips torn lines downstream).
+/// as `util::jsonl_to_array`, which skips torn lines downstream).
 pub fn redact_json_text(input: &str, case_dir: &Path) -> String {
     Redactor::new(case_dir).json_text(input)
 }

@@ -196,7 +196,15 @@ fn phase_hint_and_counts_come_from_cheap_case_reads() {
     std::fs::write(case.join("review/index.html"), "<html>").unwrap();
     assert_eq!(hint(true)["phase_hint"], "review");
     std::fs::create_dir_all(case.join("reports")).unwrap();
+    // Every saved mark re-renders the report: it is no sign of a finalize.
     std::fs::write(case.join("reports/case-report.html"), "<html>").unwrap();
+    assert_eq!(hint(true)["phase_hint"], "review");
+    std::fs::create_dir_all(case.join("reports/package_1_INCOMPLETE")).unwrap();
+    assert_eq!(hint(true)["phase_hint"], "review");
+    // The name reserved by a finalize that died before it had a package.
+    std::fs::create_dir_all(case.join("reports/package_2")).unwrap();
+    assert_eq!(hint(true)["phase_hint"], "review");
+    std::fs::write(case.join("reports/package_2/manifest.sha256"), "x").unwrap();
     assert_eq!(hint(true)["phase_hint"], "finalized");
 
     // Counts: read-only DB open; marks / videos rows.

@@ -223,7 +223,9 @@ fn cli_bin() -> Option<PathBuf> {
 }
 
 fn run_cli(bin: &Path, args: &[&str]) {
-    let output = std::process::Command::new(bin).args(args).output().unwrap();
+    let mut command = std::process::Command::new(bin);
+    super::finalize_journal::isolate_local_state(&mut command);
+    let output = command.args(args).output().unwrap();
     assert!(
         output.status.success(),
         "frametrace {args:?} failed: {}",
@@ -304,12 +306,12 @@ fn logged_calls(log: &Path) -> Vec<String> {
 /// released would): every promotion rename fails, and the rename budget
 /// is shortened to the bare backoff on this thread (finalize runs on it).
 fn block_promotion() {
-    super::jobs::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(usize::MAX));
+    super::finalize::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(usize::MAX));
     crate::package::RENAME_BUDGET_OVERRIDE.with(|cell| cell.set(Some(Duration::ZERO)));
 }
 
 fn unblock_promotion() {
-    super::jobs::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(0));
+    super::finalize::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(0));
     crate::package::RENAME_BUDGET_OVERRIDE.with(|cell| cell.set(None));
 }
 
@@ -427,9 +429,9 @@ fn r10_s1_promotion_is_retried_past_a_transient_failure() {
     let fake = packaging_fake(&root, &root.join("calls.log"), "package_1", None);
     let state: SharedState = Arc::new(Mutex::new(JobState::new()));
     state_lock(&state).case_dir = Some(case.clone());
-    super::jobs::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(6));
+    super::finalize::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.set(6));
     let response = finalize_with_exe(&fake, &case, "홍길동", &state);
-    let left = super::jobs::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.replace(0));
+    let left = super::finalize::FAIL_SIGNOFF_PROMOTIONS.with(|left| left.replace(0));
     let value: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(value["ok"], true, "{response}");
     assert_eq!(left, 0, "every injected failure was retried");
@@ -768,6 +770,7 @@ fn r10_s5_real_step_binary_keeps_the_token_from_its_grandchildren() {
     let token = "5e5e0123456789abcdef0123456789ab";
     let probe = "r10-s5-probe-visible";
     let mut command = std::process::Command::new(&bin);
+    super::finalize_journal::isolate_local_state(&mut command);
     command
         .arg("deepfake-screen")
         .arg(&media)

@@ -555,7 +555,7 @@ fn s10_save_queued_as_the_job_ends_is_applied_at_once() {
         });
     }
     let hook_state = Arc::clone(&state);
-    super::jobs::AFTER_QUEUE_WRITE.with(|hook| {
+    super::marks::AFTER_QUEUE_WRITE.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
             // The job ends right here: busy released, its own drain runs
             // (and skips — this request holds the gate).
@@ -564,7 +564,7 @@ fn s10_save_queued_as_the_job_ends_is_applied_at_once() {
                 guard.busy = false;
                 guard.enrichment = None;
             }
-            super::jobs::drain_after_busy_release(&hook_state);
+            super::marks::drain_after_busy_release(&hook_state);
         }));
     });
     let marks = serde_json::json!({
@@ -580,7 +580,7 @@ fn s10_save_queued_as_the_job_ends_is_applied_at_once() {
         ),
         &state,
     ));
-    super::jobs::AFTER_QUEUE_WRITE.with(|hook| *hook.borrow_mut() = None);
+    super::marks::AFTER_QUEUE_WRITE.with(|hook| *hook.borrow_mut() = None);
     assert_eq!(saved["ok"], true, "{saved}");
     assert_eq!(
         pending_marks_count(&case),
@@ -611,7 +611,7 @@ fn conflict_line(id: &str, revision: u64) -> String {
 #[test]
 fn s11_conflict_pages_by_cursor_never_skip_after_resolutions() {
     let case = temp_case("s11");
-    let path = case.join(super::jobs::PENDING_MARK_CONFLICTS_FILE);
+    let path = case.join(super::marks::PENDING_MARK_CONFLICTS_FILE);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let lines: Vec<String> = (0..10)
         .map(|i| conflict_line(&format!("vid_{i:06}"), 1))
@@ -619,7 +619,7 @@ fn s11_conflict_pages_by_cursor_never_skip_after_resolutions() {
     std::fs::write(&path, lines.join("\n") + "\n").unwrap();
     let state = bound(&case, "review-ready");
     let page = |query: &str| {
-        parse(&super::jobs::api_mark_conflicts_page(
+        parse(&super::marks::api_mark_conflicts_page(
             &request("GET", "/api/mark-conflicts", query, ""),
             &state,
         ))
@@ -672,7 +672,7 @@ fn s11_conflict_pages_by_cursor_never_skip_after_resolutions() {
         .iter()
         .map(|c| c["seq"].as_u64().unwrap())
         .collect();
-    super::jobs::compact_conflict_journal(&case).unwrap();
+    super::marks::compact_conflict_journal(&case).unwrap();
     let after: Vec<u64> = page("limit=100")["conflicts"]
         .as_array()
         .unwrap()
@@ -699,7 +699,7 @@ fn s11_marks_pending_pages_by_queue_sequence() {
     }
     let state = bound(&case, "review-ready");
     let page = |query: &str| {
-        parse(&super::jobs::api_marks_pending(
+        parse(&super::marks::api_marks_pending(
             &request("GET", "/api/marks-pending", query, ""),
             &state,
         ))

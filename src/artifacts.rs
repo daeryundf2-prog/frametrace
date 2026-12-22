@@ -1,6 +1,6 @@
 use crate::audit;
 use crate::tool_policy::{command_version, require_case_output_path, resolve_tool_binary};
-use crate::util::{json_escape, now_unix, unique_path};
+use crate::util::{json_escape, now_unix, unique_available_path, unique_path};
 use crate::video_export::{resolve_video_source, sanitize_filename};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,9 +76,10 @@ pub fn generate_proxy(
         output_path.clone()
     } else {
         // D5: path-free name — `proxy_<record id>_<hash8>.mp4`, never the
-        // (often absolute) selector itself.
+        // (often absolute) selector itself. Not reserved: an empty
+        // placeholder left by a failure would be taken for the proxy.
         let record_id = artifact_record_id(case_dir, selector, &source_path);
-        unique_path(&case_dir.join("artifacts/proxies").join(artifact_file_name(
+        unique_available_path(&case_dir.join("artifacts/proxies").join(artifact_file_name(
             "proxy",
             &record_id,
             &source_path,
@@ -111,36 +112,24 @@ pub fn generate_proxy(
     // path — asked afterwards by bare name, a guided install finishing
     // meanwhile would record the new build for a proxy made by the old one.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
-    let mut command = Command::new(&ffmpeg);
-    command.args(&args);
-    let output = crate::util::run_with_timeout(
-        &mut command,
-        Some(options.timeout_secs.unwrap_or(TRANSCODE_HARD_TIMEOUT_SECS)),
-    )
-    .map_err(|err| {
-        if err.contains("os error 2") {
-            format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)")
-        } else {
-            format!("failed to run ffmpeg for proxy: {err}")
+    if let Some(parent) = output_path.parent() {
+        // Leftovers of a run that was killed long ago.
+        for (path, result) in crate::join::sweep_stale_parts(parent) {
+            if let Err(err) = result {
+                eprintln!("warning: {err} ({})", path.display());
+            }
         }
-    })?;
-
-    if !output.status.success() {
-        let _ = std::fs::remove_file(output_path);
-        return Err(format!(
-            "proxy generation failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
     }
-    // A 0-byte proxy must never be logged as a generated artifact.
-    if std::fs::metadata(&output_path)
-        .map(|meta| meta.len())
-        .unwrap_or(0)
-        == 0
-    {
-        let _ = std::fs::remove_file(&output_path);
+    // As for clips (C4): ffmpeg writes a pid-tagged `.part`; only a complete,
+    // non-empty proxy gets the final name.
+    let part = crate::join::pid_part_path(&output_path, std::process::id());
+    let published = encode_proxy(&ffmpeg, &args, &part, options)
+        .and_then(|()| crate::join::publish_part_as(&part, &output_path));
+    if !matches!(published, Ok(true)) {
+        let _ = crate::join::remove_file_retry(&part);
+        published?;
         return Err(format!(
-            "ffmpeg reported success but wrote no output bytes: {}",
+            "output already exists: {} (choose a new --output path)",
             output_path.display()
         ));
     }
@@ -162,6 +151,44 @@ pub fn generate_proxy(
     Ok(artifact)
 }
 
+/// Runs the logged proxy command with `part` as its output.
+fn encode_proxy(
+    ffmpeg: &str,
+    args: &[String],
+    part: &Path,
+    options: &ProxyOptions,
+) -> Result<(), String> {
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(&args[..args.len() - 1])
+        .arg(audit::path_string(part));
+    let output = crate::util::run_with_timeout(
+        &mut command,
+        Some(options.timeout_secs.unwrap_or(TRANSCODE_HARD_TIMEOUT_SECS)),
+    )
+    .map_err(|err| {
+        if err.contains("os error 2") {
+            format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)")
+        } else {
+            format!("failed to run ffmpeg for proxy: {err}")
+        }
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "proxy generation failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    // A 0-byte proxy must never be logged as a generated artifact.
+    if std::fs::metadata(part).map_or(0, |meta| meta.len()) == 0 {
+        return Err(format!(
+            "ffmpeg reported success but wrote no output bytes: {}",
+            part.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn generate_thumbnail(
     case_dir: &Path,
     selector: &str,
@@ -172,6 +199,8 @@ pub fn generate_thumbnail(
     }
     let source_path = resolve_video_source(case_dir, selector)?;
     let created_unix = now_unix()?;
+    let ffmpeg = resolve_tool_binary("ffmpeg", &["ffmpeg"])
+        .map_err(|err| format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)"))?;
     let output_path = if let Some(output_path) = &options.output_path {
         require_case_output_path(case_dir, output_path, "thumbnail")?;
         if output_path.exists() {
@@ -193,8 +222,6 @@ pub fn generate_thumbnail(
     ensure_parent(&output_path)?;
 
     let args = thumbnail_ffmpeg_args(&source_path, &output_path, options);
-    let ffmpeg = resolve_tool_binary("ffmpeg", &["ffmpeg"])
-        .map_err(|err| format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)"))?;
     // Fix round 12 L2: asked before running, from the resolved path.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let mut command = Command::new(&ffmpeg);
@@ -204,6 +231,7 @@ pub fn generate_thumbnail(
         Some(options.timeout_secs.unwrap_or(TRANSCODE_HARD_TIMEOUT_SECS)),
     )
     .map_err(|err| {
+        let _ = std::fs::remove_file(&output_path);
         if err.contains("os error 2") {
             format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)")
         } else {
@@ -311,19 +339,7 @@ pub fn artifact_record_id(case_dir: &Path, selector: &str, source_path: &Path) -
         if let Some(output) = text(entry, "output_path")
             && same_file(&output)
         {
-            let offset = entry
-                .get("partition_offset")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let inode = entry
-                .get("inode")
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| v.to_string())
-                })
-                .unwrap_or_default();
-            return format!("inode:{offset}:{inode}");
+            return crate::tsk::recovered_record_id(entry);
         }
     }
     for entry in log_entries("artifacts/joined/join-log.jsonl").iter().rev() {
@@ -337,20 +353,32 @@ pub fn artifact_record_id(case_dir: &Path, selector: &str, source_path: &Path) -
     "file".to_string()
 }
 
-/// D5: the cached proxy of `selector`, if one exists: a path-free
-/// `proxy_<record id>_<hash8>[_NNN].mp4`, or — backward compatible — a
-/// proxy written before D5 under `<sanitize(selector)>_proxy_*.mp4`. The
-/// first match in name order wins, so the lookup is deterministic.
-pub fn find_existing_proxy(case_dir: &Path, selector: &str) -> Option<PathBuf> {
-    let dir = case_dir.join("artifacts/proxies");
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .ok()?
+/// The non-empty `.mp4` files in the proxy folder, in name order.
+pub(crate) fn proxy_file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .flatten()
+        .filter(|entry| {
+            entry
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        })
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.ends_with(".mp4"))
         .collect();
     names.sort();
+    names
+}
+
+/// D5: the cached proxy of `selector`, if one exists: a path-free
+/// `proxy_<record id>_<hash8>[_NNN].mp4`, or — backward compatible — a
+/// proxy written before D5 under `<sanitize(selector)>_proxy_*.mp4`. The
+/// first match in name order wins, so the lookup is deterministic. An empty
+/// file (a failed run of an older build) is no proxy.
+pub fn find_existing_proxy(case_dir: &Path, selector: &str) -> Option<PathBuf> {
+    let dir = case_dir.join("artifacts/proxies");
+    let names = proxy_file_names(&dir);
     if let Ok(source_path) = resolve_video_source(case_dir, selector) {
         let record_id = artifact_record_id(case_dir, selector, &source_path);
         let stem = format!(
@@ -386,8 +414,6 @@ fn proxy_ffmpeg_args(
 ) -> Vec<String> {
     let scale = format!("scale='min({},{})':-2", options.max_width, "iw");
     let mut args = vec![
-        // Output path was exclusively claimed by unique_path's O_EXCL
-        // reservation; -y overwrites our own placeholder by design.
         "-y".to_string(),
         "-hide_banner".to_string(),
         "-i".to_string(),
@@ -405,6 +431,9 @@ fn proxy_ffmpeg_args(
         codecs.audio.to_string(),
         "-movflags".to_string(),
         "+faststart".to_string(),
+        // Named: the in-progress `.part` has no usable extension.
+        "-f".to_string(),
+        "mp4".to_string(),
         audit::path_string(output_path),
     ]);
     args
@@ -511,6 +540,57 @@ mod tests {
             "{line}"
         );
         let _ = std::fs::remove_dir_all(&case);
+    }
+
+    /// A proxy that was never written (no ffmpeg, a timeout) must leave no
+    /// file behind: the next click would play it as the finished proxy.
+    #[test]
+    fn failed_proxy_leaves_nothing_to_find() {
+        let case_dir =
+            std::env::temp_dir().join(format!("ft-artifact-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&case_dir);
+        std::fs::create_dir_all(&case_dir).unwrap();
+        let source = case_dir.join("src.avi");
+        std::fs::write(&source, b"not a video").unwrap();
+        let selector = crate::util::canonicalize_display(&source)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let options = ProxyOptions {
+            timeout_secs: Some(0),
+            ..ProxyOptions::default()
+        };
+        super::generate_proxy(&case_dir, &selector, &options).unwrap_err();
+        let left: Vec<_> = std::fs::read_dir(case_dir.join("artifacts/proxies"))
+            .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(super::find_existing_proxy(&case_dir, &selector), None);
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// Cases written by older builds can hold such an empty proxy.
+    #[test]
+    fn empty_proxy_file_is_not_an_existing_proxy() {
+        let case_dir =
+            std::env::temp_dir().join(format!("ft-artifact-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&case_dir);
+        let proxies = case_dir.join("artifacts/proxies");
+        std::fs::create_dir_all(&proxies).unwrap();
+        let source = case_dir.join("src.avi");
+        std::fs::write(&source, b"x").unwrap();
+        let source = crate::util::canonicalize_display(&source).unwrap();
+        let selector = source.to_string_lossy().to_string();
+        let name = super::artifact_file_name("proxy", "file", &source, "mp4");
+        std::fs::write(proxies.join(&name), b"").unwrap();
+        assert_eq!(super::find_existing_proxy(&case_dir, &selector), None);
+        let numbered = proxies.join(name.replace(".mp4", "_001.mp4"));
+        std::fs::write(&numbered, b"p").unwrap();
+        assert_eq!(
+            super::find_existing_proxy(&case_dir, &selector),
+            Some(numbered)
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
     }
 
     #[test]

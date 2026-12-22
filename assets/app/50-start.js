@@ -107,7 +107,7 @@ function resetCaseUi() {
   auditVerified = false;
   setCaseToolsVisible(false);
   resetLogView();
-  shownStatusError = null;
+  shownStatusSrc = "";
   const audit = $("auditBadge");
   if (audit) { audit.className = "badge"; audit.textContent = "감사 로그 대기"; audit.removeAttribute("title"); }
   syncToolsBtn();
@@ -125,7 +125,7 @@ async function openCase(dir) {
   try {
     res = await jpost("/api/open-case", { case_dir: dir });
   } catch (err) {
-    res = { ok: false, error: "서버에 연결할 수 없습니다: " + err.message };
+    res = { ok: false, error: "서버에 연결할 수 없습니다 — frametrace-app이 실행 중인지 확인하십시오." };
   }
   resetCaseUi();
   if (!res.ok) {
@@ -134,6 +134,7 @@ async function openCase(dir) {
     return false;
   }
   if (!res.has_review && !res.has_index) {
+    $("caseDir").value = dir;
     $("startErr").classList.add("show");
     $("startErr").textContent = "케이스를 열었으나 검토 결과가 아직 없습니다 — 이전 분석이 중단되었을 수 있습니다. 같은 증거 소스를 지정하고 '분석 시작'을 누르면 체크포인트에서 이어서 진행합니다.";
     renderRecentCases();

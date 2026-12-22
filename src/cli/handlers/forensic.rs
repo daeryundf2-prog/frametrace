@@ -5,8 +5,8 @@ use crate::case_db;
 use crate::checkpoint::ResumeMode;
 use crate::e01::{self, E01Options};
 use crate::lazy_extract::{
-    allocated_video_selectors, legacy_extracted_file, legacy_extracted_relative_path, path_key,
-    plan_extract_targets,
+    allocated_video_selectors, deleted_video_selectors, latest_entries_jsonl,
+    legacy_extracted_file, legacy_extracted_relative_path, path_key, plan_extract_targets,
 };
 use crate::tsk::{self, TskInspectOptions, TskRecoverOptions};
 use crate::util::json_escape;
@@ -1349,6 +1349,7 @@ pub fn recover_batch(
 mod extract_tests {
     use super::*;
     use crate::selection::SelectionItem;
+    use std::path::PathBuf;
 
     fn item(inode: &str, path: &str) -> SelectionItem {
         SelectionItem {

@@ -504,7 +504,7 @@ fn drop_busy(state: &SharedState, epoch: u64) {
 /// held it are applied (outside the state lock; skipped while unwinding).
 fn after_busy_release(state: &SharedState) {
     if !std::thread::panicking() {
-        super::jobs::drain_after_busy_release(state);
+        super::marks::drain_after_busy_release(state);
     }
 }
 

@@ -142,7 +142,7 @@ fn r17_s4_unrecordable_resolved_never_leaves_an_open_record_alone() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Chain);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Chain);
         super::finalize_journal::FAIL_LOCAL_STATE
             .with(|cell| cell.set(Some(super::finalize_journal::LOCAL_RESOLVED)));
         super::finalize_journal::FAIL_LOCAL_RECORD_REMOVAL.with(|cell| cell.set(true));
@@ -180,7 +180,7 @@ fn r17_s5_torn_scan_lane_refuses_before_any_recovery() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Chain);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Chain);
         let journal_bytes = std::fs::read(super::finalize_journal::journal_path(&case)).unwrap();
         let anomaly = case.join(crate::report::ANOMALY_LOG_REL_PATH);
         std::fs::create_dir_all(anomaly.parent().unwrap()).unwrap();
@@ -610,7 +610,7 @@ fn r17_s9_status_withholds_large_manifests() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Package);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Package);
         let manifest = case
             .join("reports")
             .join(&journal.package_name)

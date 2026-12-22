@@ -656,7 +656,7 @@ pub(crate) fn api_status(state: &SharedState) -> String {
     // them by saving the id again with a current base.
     body["mark_conflicts"] = case_dir
         .as_deref()
-        .map(super::jobs::pending_mark_conflicts)
+        .map(super::marks::pending_mark_conflicts)
         .unwrap_or_else(|| serde_json::json!({"count": 0, "ids": []}));
     // R10-S2: package folders an incomplete finalize left in reports/
     // (`…_INCOMPLETE` or marked beside) — "최종화 미완료", never final.
@@ -1151,7 +1151,7 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
         guard.finalize_recovered = None;
     }
     if let Some(recovery) = recovery {
-        super::jobs::apply_recovery_locked(&mut guard, recovery);
+        super::finalize::apply_recovery_locked(&mut guard, recovery);
     }
     guard.case_dir = Some(case_dir.clone());
     let extra_root = prior_roots.iter().find(|root| **root != case_dir).cloned();
@@ -1211,6 +1211,7 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
     drop(guard);
     save_session(&case_dir, extra_root.as_deref());
     record_recent_case(&case_dir, None);
+    super::marks::drain_leftover_queue(state);
     serde_json::json!({"ok": true, "has_review": has_review, "has_index": has_index}).to_string()
 }
 

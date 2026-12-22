@@ -61,8 +61,9 @@ function fmtBytes(value) {
 }
 
 function fmtEta(secs) {
-  if (secs >= 3600) return `약 ${Math.round(secs / 3600)}시간 ${Math.round((secs % 3600) / 60)}분`;
-  if (secs >= 60) return `약 ${Math.round(secs / 60)}분`;
+  const mins = Math.round(secs / 60);
+  if (mins >= 60) return `약 ${Math.floor(mins / 60)}시간${mins % 60 ? ` ${mins % 60}분` : ""}`;
+  if (secs >= 60) return `약 ${mins}분`;
   return `약 ${secs}초`;
 }
 
@@ -340,8 +341,7 @@ function pollFailed(err) {
   pollFailures += 1;
   if (pollFailures >= 3) {
     setServerLost(true,
-      "frametrace-app이 실행 중인지 확인하십시오. 화면과 판독 내용은 그대로 유지되고, 연결되면 자동으로 이어집니다." +
-      (err && err.message ? ` (${err.message})` : ""));
+      "frametrace-app이 실행 중인지 확인하십시오. 화면과 판독 내용은 그대로 유지되고, 연결되면 자동으로 이어집니다.");
   }
 }
 
@@ -564,22 +564,22 @@ function applyStatus(st) {
   const errEl = $("startErr");
   if (errEl) {
     if (st.error && st.phase !== "review-partial" && st.phase !== "review-ready" && st.phase !== "done" && st.phase !== "finalized") {
-      // Re-render only when the markup would change or something else
-      // replaced the box, so an expanded details block (and any selection
-      // in it) survives polls. R6 U3: the markup includes the reimport
+      // Re-render only when the markup would change or the box was cleared:
+      // an expanded details block (and any selection in it) survives polls,
+      // and so does a newer message a start/open attempt put there. R6 U3: the markup includes the reimport
       // button's state (shown / busy / disabled), so a change re-renders.
       const html = errorHtml(st.error);
-      if (shownStatusSrc !== html || errEl.innerHTML !== shownStatusHtml || !/\bshow\b/.test(errEl.className)) {
+      if (shownStatusSrc !== html || !/\bshow\b/.test(errEl.className)) {
         errEl.classList.add("show");
         errEl.innerHTML = html;
-        shownStatusError = st.error;
         shownStatusSrc = html;
-        shownStatusHtml = errEl.innerHTML;
       }
-    } else {
-      shownStatusError = null;
+    } else if (shownStatusSrc) {
+      // Only what a status put there: a refused start or open is not in the
+      // status, and its message must stay readable.
+      shownStatusSrc = "";
       errEl.classList.remove("show");
     }
   }
 }
-let shownStatusError = null, shownStatusHtml = "", shownStatusSrc = "";
+let shownStatusSrc = "";

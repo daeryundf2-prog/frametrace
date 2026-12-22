@@ -9,6 +9,7 @@
 //! `evidence/logs/dfxml-export-log.jsonl`.
 
 use crate::audit;
+use crate::rectime::civil_from_days;
 use crate::scan::{IndexRow, IndexRows, read_index_rows};
 use crate::util::{html_escape, json_escape, now_unix};
 use std::path::{Path, PathBuf};
@@ -167,8 +168,7 @@ fn render_dfxml(index: &IndexRows, generated_unix: u64) -> String {
     out
 }
 
-/// Unix seconds → `YYYY-MM-DDTHH:MM:SSZ` (UTC). Inverse of
-/// `timeline::days_from_civil`; valid for all post-epoch timestamps.
+/// Unix seconds → `YYYY-MM-DDTHH:MM:SSZ` (UTC).
 fn unix_to_iso8601(unix: u64) -> String {
     let days = (unix / 86_400) as i64;
     let secs_of_day = unix % 86_400;
@@ -179,26 +179,6 @@ fn unix_to_iso8601(unix: u64) -> String {
         (secs_of_day % 3600) / 60,
         secs_of_day % 60,
     )
-}
-
-/// Civil date for a count of days since the unix epoch (Howard Hinnant's
-/// algorithm, inverse direction of `timeline::days_from_civil`).
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let day_of_era = (z - era * 146_097) as u64;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146_096) / 365;
-    let year = year_of_era as i64 + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
-    let month = if month_prime < 10 {
-        month_prime + 3
-    } else {
-        month_prime - 9
-    } as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 #[cfg(test)]
