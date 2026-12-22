@@ -306,6 +306,7 @@ fn overlap_duplicates_do_not_consume_candidate_budget() {
         .append_line(&scan_progress_line(
             super::CHUNK_SIZE as u64,
             &[streamed[0].clone(), streamed[0].clone()],
+            &[],
             &super::ScanSuppress::default(),
         ))
         .unwrap();
@@ -347,6 +348,7 @@ fn stale_completed_artifact_is_rejected_without_overwrite() {
         .append_line(&scan_progress_line(
             content.len() as u64,
             &hits,
+            &[],
             &super::ScanSuppress::default(),
         ))
         .unwrap();
@@ -456,6 +458,7 @@ fn resume_replays_scan_and_completed_artifacts() {
             .append_line(&scan_progress_line(
                 content.len() as u64,
                 &hits,
+                &[],
                 &super::ScanSuppress::default(),
             ))
             .unwrap();
@@ -499,6 +502,7 @@ fn resume_rejects_stale_fingerprint() {
         checkpoint
             .append_line(&scan_progress_line(
                 content.len() as u64,
+                &[],
                 &[],
                 &super::ScanSuppress::default(),
             ))
@@ -1122,6 +1126,7 @@ fn resume_twice_does_not_duplicate_artifact_log_lines() {
             .append_line(&scan_progress_line(
                 content.len() as u64,
                 &hits,
+                &[],
                 &super::ScanSuppress::default(),
             ))
             .unwrap();
@@ -1536,7 +1541,7 @@ fn chain_state_round_trips_through_the_checkpoint_line() {
         image_hits: 7,
         image_limit_reached: true,
     };
-    let line = scan_progress_line(400, &[], &suppress);
+    let line = scan_progress_line(400, &[], &[], &suppress);
     let (case_dir, _, _) = resume_fixture("chain-state");
     let path = case_dir.join("db/carve-progress.jsonl");
     {
@@ -1750,6 +1755,175 @@ fn jpeg_extent_follows_markers_and_rejects_bare_soi() {
     assert!(result.scan_complete);
     let _ = fs::remove_dir_all(case_dir.parent().unwrap());
     let _ = fs::remove_dir_all(&root);
+}
+
+// --- incremental checkpoints -------------------------------------------
+
+fn hit(offset: u64, signature: &str) -> CarveHit {
+    CarveHit {
+        offset,
+        signature: signature.to_string(),
+        extension: "bin".to_string(),
+        nested_in: None,
+    }
+}
+
+fn load_lines(name: &str, lines: &[String]) -> super::CarveCheckpointState {
+    let (case_dir, _, _) = resume_fixture(name);
+    let path = case_dir.join("db/carve-progress.jsonl");
+    {
+        let mut checkpoint =
+            RunCheckpoint::begin(&path, "carve-file", "fp", ResumeMode::Auto).unwrap();
+        for line in lines {
+            checkpoint.append_line(line).unwrap();
+        }
+    }
+    let checkpoint = RunCheckpoint::begin(&path, "carve-file", "fp", ResumeMode::Auto).unwrap();
+    let state = super::load_carve_checkpoint(&checkpoint).unwrap();
+    checkpoint.finish().unwrap();
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+    state
+}
+
+/// Checkpoint lines carry only what was found since the previous one and
+/// the loader unions them; a checkpoint written by an older build (every
+/// line the whole list) still resumes, as does one an older build
+/// started and this build continued.
+#[test]
+fn checkpoint_loader_unions_increments_and_reads_cumulative_lines() {
+    let suppress = super::ScanSuppress::default();
+    let incremental = vec![
+        scan_progress_line(1_000, &[hit(10, "mp4-ftyp")], &[(10, 500)], &suppress),
+        scan_progress_line(
+            2_000,
+            &[hit(1_200, "riff-avi")],
+            &[(1_200, 1_900)],
+            &suppress,
+        ),
+        scan_progress_line(3_000, &[], &[], &suppress),
+    ];
+    let state = load_lines("incremental", &incremental);
+    assert_eq!(state.scan_offset, 3_000);
+    assert_eq!(
+        state.hits.iter().map(|h| h.offset).collect::<Vec<_>>(),
+        vec![10, 1_200]
+    );
+    assert_eq!(state.suppressed_spans, vec![(10, 500), (1_200, 1_900)]);
+
+    let old = |offset: u64, hits: &str, spans: &str| {
+        format!(
+            "{{\"scan\":{{\"offset\":{offset},\"embedded_until\":0,\"annexb_next_emit\":0,\"suppressed_spans\":[{spans}],\"hits\":[{hits}]}}}}"
+        )
+    };
+    let a = "{\"offset\":10,\"signature\":\"mp4-ftyp\",\"extension\":\"mp4\"}";
+    let b = "{\"offset\":1200,\"signature\":\"riff-avi\",\"extension\":\"avi\"}";
+    let cumulative = vec![
+        old(1_000, a, "[10,500]"),
+        old(2_000, &format!("{a},{b}"), "[10,500],[1200,1900]"),
+    ];
+    let state = load_lines("cumulative", &cumulative);
+    assert_eq!(
+        state.hits.iter().map(|h| h.offset).collect::<Vec<_>>(),
+        vec![10, 1_200]
+    );
+    assert_eq!(state.suppressed_spans, vec![(10, 500), (1_200, 1_900)]);
+
+    let mixed = vec![
+        old(1_000, a, "[10,500]"),
+        scan_progress_line(
+            2_000,
+            &[hit(1_200, "riff-avi")],
+            &[(1_200, 1_900)],
+            &suppress,
+        ),
+    ];
+    let state = load_lines("mixed", &mixed);
+    assert_eq!(
+        state.hits.iter().map(|h| h.offset).collect::<Vec<_>>(),
+        vec![10, 1_200]
+    );
+    assert_eq!(state.suppressed_spans, vec![(10, 500), (1_200, 1_900)]);
+}
+
+/// Over a source longer than the checkpoint interval, the second line
+/// holds only the hits found after the first: the checkpoint grows with
+/// the hits, not with hits times chunks.
+#[test]
+fn scan_checkpoint_lines_hold_only_new_hits() {
+    let (case_dir, source, _) = resume_fixture("incremental-scan");
+    // Checkpoint every 2 chunks over 3: one mid-scan line, one final.
+    let rules = super::ScanRules {
+        checkpoint_chunks: 2,
+        ..Default::default()
+    };
+    let chunks = rules.checkpoint_chunks + 1;
+    let mut content = vec![0u8; chunks * super::CHUNK_SIZE];
+    let ftyp = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
+    let mut planted = Vec::new();
+    for n in 0..10usize {
+        let early = 4_096 + n * 65_536;
+        let late = (chunks - 1) * super::CHUNK_SIZE + 4_096 + n * 65_536;
+        content[early..early + ftyp.len()].copy_from_slice(ftyp);
+        content[late..late + ftyp.len()].copy_from_slice(ftyp);
+        planted.push(early as u64);
+        planted.push(late as u64);
+    }
+    fs::write(&source, &content).unwrap();
+    let path = case_dir.join("db/carve-progress.jsonl");
+    let mut checkpoint = RunCheckpoint::begin(&path, "carve-file", "fp", ResumeMode::Auto).unwrap();
+    let (hits, scanned_to, _) = super::scan_signatures(
+        &source,
+        super::ScanWindow {
+            start: 0,
+            resume: 0,
+            end: content.len() as u64,
+        },
+        Vec::new(),
+        super::ScanSuppress::default(),
+        &rules,
+        &mut checkpoint,
+        None,
+    )
+    .unwrap();
+    assert_eq!(scanned_to, content.len() as u64);
+    planted.sort_unstable();
+    assert_eq!(hits.iter().map(|h| h.offset).collect::<Vec<_>>(), planted);
+    let text = fs::read_to_string(&path).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    let new_hits = |line: &serde_json::Value| line["scan"]["new_hits"].as_array().unwrap().len();
+    assert_eq!(new_hits(&lines[0]), 10);
+    assert_eq!(new_hits(&lines[1]), 10);
+    // Resuming from the checkpoint restores every hit.
+    drop(checkpoint);
+    let resumed = RunCheckpoint::begin(&path, "carve-file", "fp", ResumeMode::Auto).unwrap();
+    let state = super::load_carve_checkpoint(&resumed).unwrap();
+    assert_eq!(state.hits.len(), 20);
+    assert_eq!(state.scan_offset, content.len() as u64);
+    resumed.finish().unwrap();
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+/// A candidate's extent runs to the next container hit, skipping
+/// fragment anchors and hits nested inside its own RIFF span.
+#[test]
+fn next_bounds_skip_fragments_and_own_nested_hits() {
+    let mut hits = vec![
+        hit(0, "riff-avi"),
+        hit(50, "h264-annexb"),
+        hit(100, "mp4-ftyp"),
+        hit(200, "mp4-ftyp"),
+        hit(250, "jpeg"),
+    ];
+    hits[2].nested_in = Some(0);
+    assert_eq!(
+        super::next_bounds(&hits, 1_000),
+        vec![200, 100, 200, 1_000, 1_000]
+    );
 }
 
 #[test]

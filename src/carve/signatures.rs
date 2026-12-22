@@ -1,14 +1,18 @@
 use super::*;
 
-/// Serializes cumulative signature-scan progress for the checkpoint,
-/// including suppression state so a resumed scan inside a container span
-/// does not forget the boundary it crossed.
+/// Serializes one increment of signature-scan progress for the
+/// checkpoint: the offset reached, the scan state (so a resumed scan
+/// inside a container span or a frame chain does not forget where it
+/// is), and only the hits and RIFF spans found since the previous line.
+/// Lines written before this format carried the whole list each time
+/// (`hits`/`suppressed_spans`); the loader accepts both.
 pub(super) fn scan_progress_line(
     offset: u64,
-    hits: &[CarveHit],
+    new_hits: &[CarveHit],
+    new_spans: &[(u64, u64)],
     suppress: &ScanSuppress,
 ) -> String {
-    let hits_json = hits
+    let hits_json = new_hits
         .iter()
         .map(|hit| {
             let nested = hit
@@ -24,14 +28,13 @@ pub(super) fn scan_progress_line(
         })
         .collect::<Vec<_>>()
         .join(",");
-    let spans_json = suppress
-        .spans
+    let spans_json = new_spans
         .iter()
         .map(|(start, end)| format!("[{start},{end}]"))
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"scan\":{{\"offset\":{offset},\"embedded_until\":{},\"annexb_next_emit\":{},\"chain_until\":{},\"ps_expect\":{},\"ps_seen_until\":{},\"segment_start\":{},\"image_hits\":{},\"image_limit_reached\":{},\"suppressed_spans\":[{spans_json}],\"hits\":[{hits_json}]}}}}",
+        "{{\"scan\":{{\"offset\":{offset},\"embedded_until\":{},\"annexb_next_emit\":{},\"chain_until\":{},\"ps_expect\":{},\"ps_seen_until\":{},\"segment_start\":{},\"image_hits\":{},\"image_limit_reached\":{},\"new_spans\":[{spans_json}],\"new_hits\":[{hits_json}]}}}}",
         suppress.embedded_until,
         suppress.annexb_next_emit,
         suppress.chain_until,
@@ -43,15 +46,41 @@ pub(super) fn scan_progress_line(
     )
 }
 
-/// Signature scan over the source file that can resume mid-file: it
-/// re-reads the OVERLAP_SIZE window before `resume_offset` (so signatures
-/// straddling the boundary are still found — duplicates dedup at the end)
-/// and checkpoints cumulative progress every CHECKPOINT_CHUNK_INTERVAL
-/// chunks plus once at the end.
-/// Called with `(bytes_scanned, total_bytes)` during the signature walk;
-/// `None` disables mid-run progress reporting (tests, headless callers).
-/// Progress callback receiving (completed_bytes, total_bytes). Borrowed so
-/// callers can pass closures over the case DB path without 'static.
+/// Checkpoint bookkeeping: hits below `hits_written_below` and spans
+/// before `spans_written` are in the checkpoint already.
+struct Checkpointed {
+    hits_written_below: u64,
+    spans_written: usize,
+}
+
+impl Checkpointed {
+    fn append(
+        &mut self,
+        checkpoint: &mut RunCheckpoint,
+        offset: u64,
+        final_until: u64,
+        hits: &[CarveHit],
+        suppress: &ScanSuppress,
+    ) -> Result<(), String> {
+        let from = hits.partition_point(|hit| hit.offset < self.hits_written_below);
+        let to = hits.partition_point(|hit| hit.offset < final_until);
+        let line = scan_progress_line(
+            offset,
+            &hits[from..to.max(from)],
+            &suppress.spans[self.spans_written.min(suppress.spans.len())..],
+            suppress,
+        );
+        checkpoint.append_line(&line)?;
+        self.hits_written_below = self.hits_written_below.max(final_until);
+        self.spans_written = suppress.spans.len();
+        Ok(())
+    }
+}
+
+/// Progress callback receiving (completed_bytes, total_bytes) during the
+/// signature walk; `None` disables mid-run progress reporting (tests,
+/// headless callers). Borrowed so callers can pass closures over the case
+/// DB path without 'static.
 pub type CarveProgress<'a> = dyn Fn(u64, u64) + Send + Sync + 'a;
 
 /// Absolute scan window: [start, end) is the declared coverage, `resume`
@@ -62,6 +91,15 @@ pub(super) struct ScanWindow {
     pub(super) end: u64,
 }
 
+/// Signature scan over the source file that can resume mid-file: it
+/// re-reads the OVERLAP_SIZE window before `resume_offset` (so signatures
+/// straddling the boundary are still found — duplicates dedup as they
+/// are pushed) and checkpoints progress every CHECKPOINT_CHUNK_INTERVAL
+/// chunks plus once at the end. Each checkpoint line carries only what
+/// was found since the previous one, so the checkpoint grows with the
+/// hits, not with hits times chunks. Hits inside the overlap window are
+/// not final yet (a late find may slot in before them) and go into the
+/// next line.
 pub(super) fn scan_signatures(
     source_path: &Path,
     window: ScanWindow,
@@ -96,6 +134,11 @@ pub(super) fn scan_signatures(
     // Restored from the checkpoint: a resume offset inside a RIFF-declared
     // span stays suppressed instead of flooding hits with embedded anchors.
     let mut suppress = prior_suppress;
+    // Everything restored from the checkpoint is already in it.
+    let mut written = Checkpointed {
+        hits_written_below: resume_offset,
+        spans_written: suppress.spans.len(),
+    };
 
     while offset < scan_end {
         let want = CHUNK_SIZE.min((scan_end - offset) as usize);
@@ -123,15 +166,21 @@ pub(super) fn scan_signatures(
         overlap.extend_from_slice(&scan[scan.len() - keep..]);
         offset = offset.saturating_add(read as u64);
         since_checkpoint += 1;
-        if since_checkpoint >= CHECKPOINT_CHUNK_INTERVAL {
-            checkpoint.append_line(&scan_progress_line(offset, &hits, &suppress))?;
+        if since_checkpoint >= rules.checkpoint_chunks {
+            written.append(
+                checkpoint,
+                offset,
+                offset.saturating_sub(OVERLAP_SIZE as u64),
+                &hits,
+                &suppress,
+            )?;
             if let Some(report) = progress {
                 report(offset, scan_end);
             }
             since_checkpoint = 0;
         }
     }
-    checkpoint.append_line(&scan_progress_line(offset, &hits, &suppress))?;
+    written.append(checkpoint, offset, u64::MAX, &hits, &suppress)?;
     if let Some(report) = progress {
         report(offset, scan_end);
     }
