@@ -1175,7 +1175,7 @@ const MANIFEST_MAX_LINES: usize = 100_000;
 
 /// R15 (P21 / S2 / S9): SHA-256 of `package`'s `manifest.sha256`, read up
 /// to [`MANIFEST_MAX_BYTES`] (the same value as
-/// [`super::jobs::package_manifest_sha256`] for any manifest within it).
+/// [`super::finalize::package_manifest_sha256`] for any manifest within it).
 pub(crate) fn manifest_sha256_capped(package: &Path) -> Option<String> {
     read_capped(&package.join("manifest.sha256"), MANIFEST_MAX_BYTES)
         .ok()
@@ -1191,7 +1191,7 @@ const MANIFEST_STREAM_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// `packaged` / `completed` record is compared with. R15 read it whole up
 /// to 16 MiB, so every package with a larger manifest read
 /// `package-changed`. The same value as
-/// [`super::jobs::package_manifest_sha256`].
+/// [`super::finalize::package_manifest_sha256`].
 pub(crate) fn manifest_sha256_streaming(package: &Path) -> Option<String> {
     let path = package.join("manifest.sha256");
     let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -2882,7 +2882,7 @@ pub(crate) fn recover_bound_case(state: &SharedState) {
         && journal_path(&case_dir).exists()
         && let Some(recovery) = recover(&case_dir, state, STARTUP_RETRY_BUDGET)
     {
-        super::jobs::apply_recovery(state, recovery);
+        super::finalize::apply_recovery(state, recovery);
     }
 }
 
@@ -2963,7 +2963,7 @@ pub(crate) fn spawn_bound_case_recovery(state: &SharedState) -> Option<thread::J
             if let Some(recovery) = recovery
                 && guard.case_dir.as_deref() == Some(bound.as_path())
             {
-                super::jobs::apply_recovery_locked(guard, recovery);
+                super::finalize::apply_recovery_locked(guard, recovery);
             }
         });
     }))
@@ -3022,7 +3022,7 @@ fn resolve(
     }
     // 3. The pending record goes; the promoted one is taken back — with
     // bytes that hash to what the begin entry recorded, or not at all.
-    let pending = case_dir.join(super::jobs::SIGNOFF_PENDING_REL_PATH);
+    let pending = case_dir.join(super::finalize::SIGNOFF_PENDING_REL_PATH);
     if std::fs::read(&pending).is_ok_and(|bytes| crate::sha256::digest_bytes(&bytes) == sha) {
         let _ = crate::util::remove_file_durable(&pending);
     }
@@ -3193,7 +3193,7 @@ pub(crate) fn restore_previous(
     budget: Duration,
 ) -> Result<Option<String>, String> {
     let remove = |state: &SharedState| {
-        super::jobs::retry_logged_within(
+        super::finalize::retry_logged_within(
             state,
             "검토자 기록 되돌리기",
             budget,
@@ -3212,7 +3212,7 @@ pub(crate) fn restore_previous(
         Some(bytes) => {
             let temp = crate::util::unique_temp_sibling(target);
             write_synced(&temp, bytes).map_err(|err| format!("{}: {err}", temp.display()))?;
-            super::jobs::retry_logged_within(
+            super::finalize::retry_logged_within(
                 state,
                 "검토자 기록 되돌리기",
                 budget,

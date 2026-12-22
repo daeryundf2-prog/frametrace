@@ -106,7 +106,7 @@ fn s2_marks_pending_cursor_never_skips_inside_one_file() {
     std::fs::write(dir.join(format!("{:032}.json", 8)), later.to_string()).unwrap();
     let state = bound(&case);
     let page = |query: &str| {
-        parse(&super::jobs::api_marks_pending(
+        parse(&super::marks::api_marks_pending(
             &request("GET", "/api/marks-pending", query, ""),
             &state,
         ))

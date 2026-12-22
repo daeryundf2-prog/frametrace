@@ -229,12 +229,12 @@ fn keyless<R>(f: impl FnOnce() -> R) -> R {
 fn interrupted_finalize(
     bin: &Path,
     case: &Path,
-    stop: super::jobs::FinalizeStop,
+    stop: super::finalize::FinalizeStop,
 ) -> super::finalize_journal::FinalizeJournal {
     let state = bound_state(case);
-    super::jobs::STOP_FINALIZE_AT.with(|cell| cell.set(Some(stop)));
+    super::finalize::STOP_FINALIZE_AT.with(|cell| cell.set(Some(stop)));
     let response = finalize_with_exe(bin, case, "김철수", &state);
-    super::jobs::STOP_FINALIZE_AT.with(|cell| cell.set(None));
+    super::finalize::STOP_FINALIZE_AT.with(|cell| cell.set(None));
     assert!(response.contains("test: stopped"), "{response}");
     super::finalize_journal::read_journal(case)
         .unwrap()
@@ -275,7 +275,7 @@ fn r14_p18_local_record_follows_the_finalize() {
         let signed = finalize_ok(&bin, &case, "홍길동");
         let done = last_begin(&case);
         assert!(local_record(done["finalize_id"].as_str().unwrap()).is_none());
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Promotion);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Promotion);
         // A trusted `hash-verify-head` (track I, written by make-report
         // --rehash) follows the begin entry: it does not unpair it.
         let after_begin = lane_text(&case)
@@ -329,7 +329,7 @@ fn r14_p19_crash_after_publish_is_a_finished_finalize() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Packaged);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Packaged);
         let promoted = signoff_bytes(&case);
         assert_eq!(
             crate::sha256::digest_bytes(&promoted),
@@ -378,7 +378,7 @@ fn r14_p19_untrusted_line_after_the_begin_is_unpaired() {
     let bin = cli_bin().unwrap();
     keyed(|| {
         finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Promotion);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Promotion);
         crate::audit_key::with_test_keys(&[], || {
             crate::audit::append_chained_jsonl(
                 &lane_path(&case),
@@ -419,10 +419,10 @@ fn r14_s2_unrecorded_completion_is_recorded_next_time() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         finalize_ok(&bin, &case, "이전검토자");
-        super::jobs::FAIL_FINALIZE_COMPLETE.with(|cell| cell.set(true));
+        super::finalize::FAIL_FINALIZE_COMPLETE.with(|cell| cell.set(true));
         let state = bound_state(&case);
         let response = parse(&finalize_with_exe(&bin, &case, "홍길동", &state));
-        super::jobs::FAIL_FINALIZE_COMPLETE.with(|cell| cell.set(false));
+        super::finalize::FAIL_FINALIZE_COMPLETE.with(|cell| cell.set(false));
         assert_eq!(response["ok"], true, "{response}");
         let journal = super::finalize_journal::read_journal(&case)
             .unwrap()
@@ -642,7 +642,7 @@ fn r14_s5_dismiss_of_an_open_journal_cleans_up_first() {
     };
     let bin = cli_bin().unwrap();
     let signed = finalize_ok(&bin, &case, "홍길동");
-    let mut journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Package);
+    let mut journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Package);
     // Its writer (this test process) is gone, as after a crash.
     journal.writer = crate::util::WriterIdentity::default();
     journal.write(&case).unwrap();
@@ -701,7 +701,7 @@ fn r14_s8_other_hosts_unfinished_package_is_marked_when_set_aside() {
     };
     let bin = cli_bin().unwrap();
     let signed = finalize_ok(&bin, &case, "홍길동");
-    let mut journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Package);
+    let mut journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Package);
     // The other PC had rolled its sign-off back: not finished.
     std::fs::write(case.join(crate::report::SIGNOFF_REL_PATH), &signed).unwrap();
     journal.host_id = "e".repeat(32);
@@ -797,7 +797,7 @@ fn r14_s12_status_cache_follows_the_key_set() {
     let state = bound_state(&case);
     keyless(|| {
         finalize_ok(&bin, &case, "홍길동");
-        interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Promotion);
+        interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Promotion);
         assert_eq!(
             parse(&api_status(&state))["finalize_journal"]["state"],
             "interrupted"
@@ -981,7 +981,7 @@ fn r15_s2_forged_manifest_is_not_a_finished_finalize() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         let signed = finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Promotion);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Promotion);
         let promoted = signoff_bytes(&case);
         let forged = case.join("reports").join(&journal.package_name);
         std::fs::create_dir_all(forged.join("review")).unwrap();
@@ -1177,10 +1177,10 @@ fn r15_s5_keyed_children_keep_the_pairing() {
             assert_eq!(response["ok"], true, "{response}");
             let signed = signoff_bytes(&case);
             let state = keyed_file_state(&case, &spec);
-            super::jobs::STOP_FINALIZE_AT
-                .with(|cell| cell.set(Some(super::jobs::FinalizeStop::Promotion)));
+            super::finalize::STOP_FINALIZE_AT
+                .with(|cell| cell.set(Some(super::finalize::FinalizeStop::Promotion)));
             let response = finalize_with_exe(&bin, &case, "김철수", &state);
-            super::jobs::STOP_FINALIZE_AT.with(|cell| cell.set(None));
+            super::finalize::STOP_FINALIZE_AT.with(|cell| cell.set(None));
             assert!(response.contains("test: stopped"), "{response}");
             let journal = super::finalize_journal::read_journal(&case)
                 .unwrap()
@@ -1243,7 +1243,7 @@ fn r15_s6_unwritable_completion_blocks_and_says_so() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Packaged);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Packaged);
         let state = bound_state(&case);
         let shown = parse(&api_status(&state))["finalize_journal"].clone();
         assert_eq!(shown["state"], "completed-unrecorded", "{shown}");
@@ -1282,7 +1282,7 @@ fn r15_s7_status_cache_follows_the_package_manifest() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Packaged);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Packaged);
         let state = bound_state(&case);
         assert_eq!(
             parse(&api_status(&state))["finalize_journal"]["state"],
@@ -1316,7 +1316,7 @@ fn r15_s8_same_name_package_of_another_signoff_is_left_alone() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         let signed = finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Promotion);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Promotion);
         let other = case.join("reports").join(&journal.package_name);
         std::fs::create_dir_all(other.join("review")).unwrap();
         std::fs::write(other.join(crate::report::SIGNOFF_REL_PATH), &signed).unwrap();

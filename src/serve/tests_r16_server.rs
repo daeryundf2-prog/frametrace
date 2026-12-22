@@ -294,12 +294,12 @@ fn r16_s1_locked_local_record_still_advances() {
 pub(super) fn interrupted_finalize(
     bin: &Path,
     case: &Path,
-    stop: super::jobs::FinalizeStop,
+    stop: super::finalize::FinalizeStop,
 ) -> super::finalize_journal::FinalizeJournal {
     let state = bound_state(case);
-    super::jobs::STOP_FINALIZE_AT.with(|cell| cell.set(Some(stop)));
+    super::finalize::STOP_FINALIZE_AT.with(|cell| cell.set(Some(stop)));
     let response = finalize_with_exe(bin, case, "김철수", &state);
-    super::jobs::STOP_FINALIZE_AT.with(|cell| cell.set(None));
+    super::finalize::STOP_FINALIZE_AT.with(|cell| cell.set(None));
     assert!(response.contains("test: stopped"), "{response}");
     super::finalize_journal::read_journal(case)
         .unwrap()
@@ -368,7 +368,7 @@ pub(super) fn journal_of_live_writer(
     child: &std::process::Child,
     image_sha256: Option<String>,
 ) -> super::finalize_journal::FinalizeJournal {
-    let mut journal = interrupted_finalize(bin, case, super::jobs::FinalizeStop::Package);
+    let mut journal = interrupted_finalize(bin, case, super::finalize::FinalizeStop::Package);
     journal.writer = live_writer_of(child.id());
     journal.writer_image_sha256 = image_sha256;
     journal.write(case).unwrap();
@@ -495,9 +495,9 @@ fn r16_s3_rewritten_complete_uses_the_recorded_manifest() {
     };
     let bin = cli_bin().unwrap();
     keyless(|| {
-        super::jobs::FAIL_FINALIZE_COMPLETE.with(|cell| cell.set(true));
+        super::finalize::FAIL_FINALIZE_COMPLETE.with(|cell| cell.set(true));
         finalize_ok(&bin, &case, "홍길동");
-        super::jobs::FAIL_FINALIZE_COMPLETE.with(|cell| cell.set(false));
+        super::finalize::FAIL_FINALIZE_COMPLETE.with(|cell| cell.set(false));
         let journal = super::finalize_journal::read_journal(&case)
             .unwrap()
             .expect("kept as completed-unrecorded");
@@ -535,7 +535,7 @@ fn r16_s5_status_rehashes_the_manifest() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Packaged);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Packaged);
         let state = bound_state(&case);
         let shown = parse(&api_status(&state))["finalize_journal"].clone();
         assert_eq!(shown["state"], "completed-unrecorded", "{shown}");
@@ -615,7 +615,7 @@ fn r16_s7_large_manifest_is_hashed_streaming() {
     let bin = cli_bin().unwrap();
     keyless(|| {
         finalize_ok(&bin, &case, "홍길동");
-        let journal = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Package);
+        let journal = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Package);
         let manifest = case
             .join("reports")
             .join(&journal.package_name)
@@ -866,7 +866,11 @@ fn r16_torn_scan_lane_refuses_the_finalize_up_front() {
             std::fs::read(case.join(crate::report::SIGNOFF_REL_PATH)).unwrap(),
             signed
         );
-        assert!(!case.join(super::jobs::SIGNOFF_PENDING_REL_PATH).exists());
+        assert!(
+            !case
+                .join(super::finalize::SIGNOFF_PENDING_REL_PATH)
+                .exists()
+        );
     });
     let _ = std::fs::remove_dir_all(root);
 }

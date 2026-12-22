@@ -307,7 +307,7 @@ fn b2_relaunch_gets_a_code_over_the_token_header_and_urls_never_carry_it() {
 // ---- B3: indexed journal, cached count, compaction, pagination ----
 
 fn write_journal(case: &Path, lines: &[String]) {
-    let path = case.join(super::jobs::PENDING_MARK_CONFLICTS_FILE);
+    let path = case.join(super::marks::PENDING_MARK_CONFLICTS_FILE);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, lines.join("\n") + "\n").unwrap();
 }
@@ -325,9 +325,9 @@ fn b3_status_count_of_a_50k_journal_is_cached_and_fast() {
         .map(|i| conflict_line(&format!("vid_{i:06}"), 1))
         .collect();
     write_journal(&case, &lines);
-    let parses = || super::jobs::CONFLICT_JOURNAL_PARSES.with(std::cell::Cell::get);
+    let parses = || super::marks::CONFLICT_JOURNAL_PARSES.with(std::cell::Cell::get);
     let before = parses();
-    let first = super::jobs::pending_mark_conflicts(&case);
+    let first = super::marks::pending_mark_conflicts(&case);
     assert_eq!(first["count"], 50_000);
     assert_eq!(parses(), before + 1);
     let state = bound(&case, "review-ready");
@@ -360,7 +360,7 @@ fn b3_mark_conflicts_is_paginated() {
     write_journal(&case, &lines);
     let state = bound(&case, "review-ready");
     let page = |query: &str| {
-        parse(&super::jobs::api_mark_conflicts_page(
+        parse(&super::marks::api_mark_conflicts_page(
             &request("GET", "/api/mark-conflicts", query, ""),
             &state,
         ))
@@ -399,15 +399,15 @@ fn b3_compaction_archives_history_and_keeps_the_open_set() {
     lines.push(conflict_line("vid_0001", 5));
     lines.push("not json".to_string());
     write_journal(&case, &lines);
-    let before = super::jobs::pending_mark_conflicts(&case);
-    let (archived, kept) = super::jobs::compact_conflict_journal(&case).unwrap();
-    let after = super::jobs::pending_mark_conflicts(&case);
+    let before = super::marks::pending_mark_conflicts(&case);
+    let (archived, kept) = super::marks::compact_conflict_journal(&case).unwrap();
+    let after = super::marks::pending_mark_conflicts(&case);
     assert_eq!(before, after, "compaction must not change the open set");
     assert_eq!(after["count"], 201);
     assert_eq!(kept, 201);
     assert_eq!(archived + kept, lines.len());
     let archive =
-        std::fs::read_to_string(case.join(super::jobs::MARK_CONFLICTS_ARCHIVE_FILE)).unwrap();
+        std::fs::read_to_string(case.join(super::marks::MARK_CONFLICTS_ARCHIVE_FILE)).unwrap();
     assert_eq!(archive.lines().count(), archived);
     assert!(archive.contains("not json"), "nothing is dropped");
     let _ = std::fs::remove_dir_all(case);
@@ -461,14 +461,14 @@ fn b4_queue_is_only_used_while_a_draining_job_runs() {
     let mut guard = JobState::new();
     guard.busy = true;
     guard.phase = "review-partial";
-    assert!(!super::jobs::marks_must_queue(&guard), "index-only + busy");
+    assert!(!super::marks::marks_must_queue(&guard), "index-only + busy");
     guard.enrichment = Some(Enrichment {
         step: "hash",
         label: "t",
         stage: 1,
         stages: 3,
     });
-    assert!(super::jobs::marks_must_queue(&guard));
+    assert!(super::marks::marks_must_queue(&guard));
     guard.enrichment = None;
     guard.case_job = Some(CaseJob {
         kind: "carve",
@@ -480,7 +480,7 @@ fn b4_queue_is_only_used_while_a_draining_job_runs() {
         state: "running",
         error: None,
     });
-    assert!(super::jobs::marks_must_queue(&guard));
+    assert!(super::marks::marks_must_queue(&guard));
 }
 
 // ---- B5: generated pages are trusted by verified content, not location ----
@@ -617,7 +617,7 @@ fn b6_marks_pending_folds_the_queue_to_the_latest_value_per_id() {
     assert_eq!(body["entries"][1]["deleted"], true);
     assert!(body["entries"][1]["mark"].is_null());
     assert!(body["next_offset"].is_null());
-    let paged = super::jobs::marks_pending_json(&case, 1, 1);
+    let paged = super::marks::marks_pending_json(&case, 1, 1);
     assert_eq!(paged["entries"][0]["id"], "vid_2");
     let _ = std::fs::remove_dir_all(case);
 }
@@ -628,7 +628,7 @@ fn b6_marks_pending_folds_the_queue_to_the_latest_value_per_id() {
 fn b7_import_reports_success_and_the_report_error_separately() {
     let case = temp_case("b7-report");
     let state = bound(&case, "review-ready");
-    let reply = parse(&super::jobs::api_import_marks_with_runner(
+    let reply = parse(&super::marks::api_import_marks_with_runner(
         &marks_request("vid_7", "kept"),
         &state,
         &|args| {
@@ -703,8 +703,8 @@ fn b10_queue_names_are_monotonic_even_after_a_clock_step_back() {
     // A file named by a wall clock far "ahead" (clock later stepped back).
     let ahead = dir.join(format!("{:032}.json", 9_000_000_000_000_000_000u128));
     std::fs::write(&ahead, "{}").unwrap();
-    let first = super::jobs::claim_queue_file(&dir).unwrap();
-    let second = super::jobs::claim_queue_file(&dir).unwrap();
+    let first = super::marks::claim_queue_file(&dir).unwrap();
+    let second = super::marks::claim_queue_file(&dir).unwrap();
     assert!(first > ahead, "{first:?} must sort after {ahead:?}");
     assert!(second > first, "{second:?} after {first:?}");
     // Claims are empty until written; the queue ignores empty files.
@@ -722,22 +722,22 @@ fn b11_finalize_and_import_refuse_when_the_case_switched_before_busy() {
     let other = temp_case("b11-b");
     let state = bound(&case, "review-ready");
     let switch = || state_lock(&state).case_dir = Some(other.clone());
-    let finalize = parse(&super::jobs::finalize_with_hooks(
+    let finalize = parse(&super::finalize::finalize_with_hooks(
         &request("POST", "/api/finalize", "", r#"{"examiner":"Kim"}"#),
         &state,
         &switch,
     ));
     assert_eq!(finalize["ok"], false, "{finalize}");
-    assert_eq!(finalize["error"], super::jobs::CASE_SWITCHED_ERROR);
+    assert_eq!(finalize["error"], super::marks::CASE_SWITCHED_ERROR);
     state_lock(&state).case_dir = Some(case.clone());
-    let import = parse(&super::jobs::import_marks_with_hooks(
+    let import = parse(&super::marks::import_marks_with_hooks(
         &marks_request("vid_1", "n"),
         &state,
         &|_| Ok(String::new()),
         &switch,
     ));
     assert_eq!(import["ok"], false, "{import}");
-    assert_eq!(import["error"], super::jobs::CASE_SWITCHED_ERROR);
+    assert_eq!(import["error"], super::marks::CASE_SWITCHED_ERROR);
     assert!(
         stored_ids(&other).is_empty(),
         "nothing landed in the other case"
@@ -955,7 +955,7 @@ fn b17_case_job_refuses_while_a_write_op_runs_or_the_case_switched() {
     ));
     assert_eq!(
         switched["error"],
-        super::jobs::CASE_SWITCHED_ERROR,
+        super::marks::CASE_SWITCHED_ERROR,
         "{switched}"
     );
     assert!(!state_lock(&state).busy, "the lease was released");
@@ -970,13 +970,13 @@ fn b18_finalize_records_the_signoff_audit_and_fails_closed() {
     let case = temp_case("b18-final");
     let exe = fake_cli(&case, &[]);
     let state = bound(&case, "review-ready");
-    super::jobs::SIGNOFF_AUDIT_CALLS.with(|calls| calls.borrow_mut().clear());
+    super::finalize::SIGNOFF_AUDIT_CALLS.with(|calls| calls.borrow_mut().clear());
     let reply = parse(&{
         let _busy = try_acquire_busy(&state).unwrap();
         finalize_with_exe(&exe, &case, "Kim", &state)
     });
     assert_eq!(reply["ok"], true, "{reply}");
-    let calls = super::jobs::SIGNOFF_AUDIT_CALLS.with(|calls| calls.borrow().clone());
+    let calls = super::finalize::SIGNOFF_AUDIT_CALLS.with(|calls| calls.borrow().clone());
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].0, case);
     assert!(
@@ -987,19 +987,23 @@ fn b18_finalize_records_the_signoff_audit_and_fails_closed() {
     assert!(case.join(crate::report::SIGNOFF_REL_PATH).is_file());
     // A failed audit append fails the finalize; no sign-off is promoted.
     std::fs::remove_file(case.join(crate::report::SIGNOFF_REL_PATH)).unwrap();
-    super::jobs::SIGNOFF_AUDIT_FAIL.with(|fail| *fail.borrow_mut() = Some("disk full".into()));
+    super::finalize::SIGNOFF_AUDIT_FAIL.with(|fail| *fail.borrow_mut() = Some("disk full".into()));
     let failed = parse(&{
         let _busy = try_acquire_busy(&state).unwrap();
         finalize_with_exe(&exe, &case, "Kim", &state)
     });
-    super::jobs::SIGNOFF_AUDIT_FAIL.with(|fail| *fail.borrow_mut() = None);
+    super::finalize::SIGNOFF_AUDIT_FAIL.with(|fail| *fail.borrow_mut() = None);
     assert_eq!(failed["ok"], false, "{failed}");
     assert!(
         failed["error"].as_str().unwrap().contains("감사 로그"),
         "{failed}"
     );
     assert!(!case.join(crate::report::SIGNOFF_REL_PATH).exists());
-    assert!(!case.join(super::jobs::SIGNOFF_PENDING_REL_PATH).exists());
+    assert!(
+        !case
+            .join(super::finalize::SIGNOFF_PENDING_REL_PATH)
+            .exists()
+    );
     let _ = std::fs::remove_dir_all(case);
 }
 
