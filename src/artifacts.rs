@@ -76,7 +76,8 @@ pub fn generate_proxy(
         output_path.clone()
     } else {
         // D5: path-free name — `proxy_<record id>_<hash8>.mp4`, never the
-        // (often absolute) selector itself.
+        // (often absolute) selector itself. Not reserved: an empty
+        // placeholder left by a failure would be taken for the proxy.
         let record_id = artifact_record_id(case_dir, selector, &source_path);
         unique_available_path(&case_dir.join("artifacts/proxies").join(artifact_file_name(
             "proxy",
@@ -206,6 +207,8 @@ pub fn generate_thumbnail(
     }
     let source_path = resolve_video_source(case_dir, selector)?;
     let created_unix = now_unix()?;
+    let ffmpeg = resolve_tool_binary("ffmpeg", &["ffmpeg"])
+        .map_err(|err| format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)"))?;
     let output_path = if let Some(output_path) = &options.output_path {
         require_case_output_path(case_dir, output_path, "thumbnail")?;
         if output_path.exists() {
@@ -227,8 +230,6 @@ pub fn generate_thumbnail(
     ensure_parent(&output_path)?;
 
     let args = thumbnail_ffmpeg_args(&source_path, &output_path, options);
-    let ffmpeg = resolve_tool_binary("ffmpeg", &["ffmpeg"])
-        .map_err(|err| format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)"))?;
     // Fix round 12 L2: asked before running, from the resolved path.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let mut command = Command::new(&ffmpeg);
@@ -238,6 +239,7 @@ pub fn generate_thumbnail(
         Some(options.timeout_secs.unwrap_or(TRANSCODE_HARD_TIMEOUT_SECS)),
     )
     .map_err(|err| {
+        let _ = std::fs::remove_file(&output_path);
         if err.contains("os error 2") {
             format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)")
         } else {
@@ -572,6 +574,57 @@ mod tests {
             "{line}"
         );
         let _ = std::fs::remove_dir_all(&case);
+    }
+
+    /// A proxy that was never written (no ffmpeg, a timeout) must leave no
+    /// file behind: the next click would play it as the finished proxy.
+    #[test]
+    fn failed_proxy_leaves_nothing_to_find() {
+        let case_dir =
+            std::env::temp_dir().join(format!("ft-artifact-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&case_dir);
+        std::fs::create_dir_all(&case_dir).unwrap();
+        let source = case_dir.join("src.avi");
+        std::fs::write(&source, b"not a video").unwrap();
+        let selector = crate::util::canonicalize_display(&source)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let options = ProxyOptions {
+            timeout_secs: Some(0),
+            ..ProxyOptions::default()
+        };
+        super::generate_proxy(&case_dir, &selector, &options).unwrap_err();
+        let left: Vec<_> = std::fs::read_dir(case_dir.join("artifacts/proxies"))
+            .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(super::find_existing_proxy(&case_dir, &selector), None);
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// Cases written by older builds can hold such an empty proxy.
+    #[test]
+    fn empty_proxy_file_is_not_an_existing_proxy() {
+        let case_dir =
+            std::env::temp_dir().join(format!("ft-artifact-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&case_dir);
+        let proxies = case_dir.join("artifacts/proxies");
+        std::fs::create_dir_all(&proxies).unwrap();
+        let source = case_dir.join("src.avi");
+        std::fs::write(&source, b"x").unwrap();
+        let source = crate::util::canonicalize_display(&source).unwrap();
+        let selector = source.to_string_lossy().to_string();
+        let name = super::artifact_file_name("proxy", "file", &source, "mp4");
+        std::fs::write(proxies.join(&name), b"").unwrap();
+        assert_eq!(super::find_existing_proxy(&case_dir, &selector), None);
+        let numbered = proxies.join(name.replace(".mp4", "_001.mp4"));
+        std::fs::write(&numbered, b"p").unwrap();
+        assert_eq!(
+            super::find_existing_proxy(&case_dir, &selector),
+            Some(numbered)
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
     }
 
     #[test]
