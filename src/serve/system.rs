@@ -1537,6 +1537,16 @@ const PREFLIGHT_VIDEO_EXTENSIONS: &[&str] = &[
     "h265", "hevc",
 ];
 
+pub(crate) fn is_video_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            PREFLIGHT_VIDEO_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
 /// `POST /api/preflight {source_path, case_dir}` (UX-11): a bounded look at
 /// the source before an analysis starts. Read-only: nothing is created.
 pub(crate) fn api_preflight(request: &Request) -> String {
@@ -1561,7 +1571,7 @@ pub(crate) fn api_preflight(request: &Request) -> String {
     }
     let (case_dir, case_dir_warning) = match case_text {
         Some(text) => (PathBuf::from(text), None),
-        None => default_case_dir_checked(),
+        None => default_case_dir_checked(Path::new(&source)),
     };
     let mut body = preflight_json(
         Path::new(&source),
@@ -1646,7 +1656,10 @@ pub(crate) fn preflight_json(
     {
         warnings.push("증거 소스가 케이스 폴더 안에 있습니다.".to_string());
     }
-    if source_meta.is_dir() && source_canonical.parent().is_none() {
+    if source_meta.is_dir()
+        && source_canonical.parent().is_none()
+        && !super::cards::is_removable_root(&source_canonical)
+    {
         warnings.push(format!(
             "소스가 볼륨 루트입니다 ({}) — 볼륨 전체가 검토 범위로 열립니다. 증거 폴더만 지정하는 것을 권장합니다.",
             source_canonical.display()
@@ -1771,17 +1784,6 @@ fn sample_image_family(source: &Path, own_len: u64) -> PreflightSample {
 
 /// Breadth-first walk bounded by an entry count and a deadline. The case
 /// folder (when inside the source) is skipped, as scan-folder does.
-/// `(video files, everything was counted)` under `root`, within the bounds.
-pub(crate) fn count_videos(root: &Path, max_entries: usize, max_time: Duration) -> (u64, bool) {
-    let sample = sample_source_tree(
-        root,
-        None,
-        max_entries,
-        std::time::Instant::now() + max_time,
-    );
-    (sample.video_files, sample.complete)
-}
-
 fn sample_source_tree(
     root: &Path,
     skip: Option<&Path>,
@@ -1818,15 +1820,7 @@ fn sample_source_tree(
                 pending.push_back(path);
             } else if kind.is_file() {
                 sample.files += 1;
-                let video = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| {
-                        PREFLIGHT_VIDEO_EXTENSIONS
-                            .iter()
-                            .any(|known| ext.eq_ignore_ascii_case(known))
-                    });
-                if video {
+                if is_video_name(&path) {
                     sample.video_files += 1;
                 }
                 sample.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
