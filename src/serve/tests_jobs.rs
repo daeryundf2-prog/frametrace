@@ -431,6 +431,124 @@ fn deferred_drain_records_conflicts_file_and_status_count() {
     let _ = std::fs::remove_dir_all(case_dir);
 }
 
+/// A queued body whose file could not be deleted after it was applied (an
+/// antivirus holds it) must not be applied again over a newer save of the
+/// same window.
+#[test]
+fn undeletable_queue_file_never_overwrites_a_newer_save() {
+    let case_dir = temp_case("undeletable-queue");
+    let state = bound_state(&case_dir, "review-partial");
+    {
+        let mut guard = state_lock(&state);
+        guard.busy = true;
+        guard.enrichment = Some(Enrichment {
+            step: "hash",
+            label: "test",
+            stage: 1,
+            stages: 4,
+        });
+    }
+    let queued = parse(&api_import_marks(
+        &v2_request("vid_1", "old", 0, "w-a", None),
+        &state,
+    ));
+    assert_eq!(queued["deferred"], true, "{queued}");
+    {
+        let mut guard = state_lock(&state);
+        guard.busy = false;
+        guard.enrichment = None;
+        guard.phase = "review-ready";
+    }
+    let runner = |_: &[String]| Ok(String::new());
+    let save = |id: &str, note: &str, base: u64| {
+        parse(&super::marks::api_import_marks_with_runner(
+            &v2_request(id, note, base, "w-a", None),
+            &state,
+            &runner,
+        ))
+    };
+    let note_of = |id: &str| {
+        crate::case_db::load_review_marks(&case_dir)
+            .unwrap()
+            .into_iter()
+            .find(|mark| mark.record_id == id)
+            .and_then(|mark| mark.note)
+    };
+
+    // Every save applies the queue first.
+    super::marks::FAIL_QUEUE_REMOVAL.with(|fail| fail.set(true));
+    save("vid_2", "other", 0);
+    assert_eq!(note_of("vid_1").as_deref(), Some("old"));
+    let newer = save("vid_1", "new", 1);
+    save("vid_3", "other", 0);
+    if newer["ok"] == true {
+        assert_eq!(
+            note_of("vid_1").as_deref(),
+            Some("new"),
+            "a save reported as stored was overwritten by the old queue body"
+        );
+    } else {
+        assert!(!newer["error"].as_str().unwrap().is_empty(), "{newer}");
+    }
+
+    super::marks::FAIL_QUEUE_REMOVAL.with(|fail| fail.set(false));
+    assert_eq!(save("vid_1", "new", 1)["ok"], true);
+    assert_eq!(save("vid_3", "other", 0)["ok"], true);
+    assert_eq!(note_of("vid_1").as_deref(), Some("new"));
+    assert_eq!(pending_marks_count(&case_dir), 0);
+    let _ = std::fs::remove_dir_all(case_dir);
+}
+
+/// A crash in the middle of a journal append leaves a cut multi-byte
+/// character: the conflicts recorded before it still count, and the next
+/// conflict is not glued to the cut line.
+#[test]
+fn torn_conflict_journal_keeps_its_open_conflicts() {
+    use std::io::Write as _;
+    let (case_dir, state) = open_queue_conflict("torn-journal");
+    let journal = case_dir.join(super::marks::PENDING_MARK_CONFLICTS_FILE);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(b"{\"id\":\"vid_9\",\"mine\":\"\xEA\xB0")
+        .unwrap();
+    assert_eq!(status(&state)["mark_conflicts"]["count"], 1);
+    let sealed = parse(&super::finalize::finalize_with_exe(
+        Path::new("never-started"),
+        &case_dir,
+        "kim",
+        &state,
+    ));
+    assert!(
+        sealed["error"].as_str().unwrap().contains("저장 충돌 1건"),
+        "{sealed}"
+    );
+    let _ = std::fs::remove_dir_all(case_dir);
+}
+
+/// A journal that cannot be read is not "no conflicts": finalize refuses
+/// and the status says so.
+#[test]
+fn unreadable_conflict_journal_blocks_finalize() {
+    let (case_dir, state) = open_queue_conflict("unreadable-journal");
+    let journal = case_dir.join(super::marks::PENDING_MARK_CONFLICTS_FILE);
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    assert!(status(&state)["mark_conflicts"]["error"].is_string());
+    let sealed = parse(&super::finalize::finalize_with_exe(
+        Path::new("never-started"),
+        &case_dir,
+        "kim",
+        &state,
+    ));
+    assert!(
+        sealed["error"].as_str().unwrap().contains("충돌 기록"),
+        "{sealed}"
+    );
+    let _ = std::fs::remove_dir_all(case_dir);
+}
+
 fn import_body(state: &SharedState, body: serde_json::Value) -> serde_json::Value {
     let runner = |_: &[String]| Ok(String::new());
     parse(&super::marks::api_import_marks_with_runner(
