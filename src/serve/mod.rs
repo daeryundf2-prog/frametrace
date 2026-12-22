@@ -17,6 +17,7 @@ pub(crate) use std::sync::{Arc, Mutex, MutexGuard};
 pub(crate) use std::thread;
 pub(crate) use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod cards;
 mod discovery;
 mod finalize;
 mod finalize_journal;
@@ -1579,6 +1580,7 @@ pub(crate) fn route(request: &Request, state: &SharedState) -> Vec<u8> {
         ("GET", "/") => page(examiner_page(legacy_ui()).as_bytes().to_vec()),
         ("GET", "/api/env") => json(api_env(request)),
         ("GET", "/api/browse") => json(api_browse(request)),
+        ("GET", "/api/cards") => json(cards::api_cards()),
         ("GET", "/api/records") => json(api_records(request, state)),
         ("GET", "/api/records-meta") => json(api_records_meta(state)),
         ("GET", "/api/status") => json(api_status(state)),

@@ -1,0 +1,109 @@
+// Memory cards on the start screen, in a real browser against the REAL server
+// (isolated config). No card reader is needed: only the reply of
+// GET /api/cards is scripted (its server side has unit tests); the "card" is
+// a folder of demo clips and everything after it is the real analysis.
+//
+//   a. a card without videos, or no card: nothing is shown
+//   b. the examiner typed a path: the card is offered, nothing starts
+//   c. a card with videos counts down; [취소] stops it for good
+//   d. another card starts by itself and ends on its review grid
+//   e. back home the same card offers its results: no second analysis, and
+//      [결과 열기] reopens that case
+//
+//   node scripts/verify-cards.mjs [--shots DIR]
+import { mkdtempSync, mkdirSync, rmSync, readdirSync, existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { startIsolatedServer } from './lib/isolated-server.mjs';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const at = process.argv.indexOf('--shots');
+const shots = at > 0 ? process.argv[at + 1] : '';
+const { chromium } = createRequire(import.meta.url)('playwright');
+let failed = 0;
+const check = (name, ok, detail = '') => { if (!ok) failed++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`); };
+const until = async (fn, ms) => { const end = Date.now() + ms; for (;;) { const v = await fn().catch(() => null); if (v) return v; if (Date.now() > end) return null; await new Promise((r) => setTimeout(r, 100)); } };
+
+const work = mkdtempSync(join(tmpdir(), 'ft-cards-'));
+const cardDir = join(work, 'CARD');
+let server, browser;
+try {
+  const demo = spawnSync(process.execPath, [join(root, 'scripts/make-demo-case.mjs'), cardDir], { stdio: 'inherit' });
+  if (demo.status !== 0) throw new Error('demo source generation failed');
+  server = await startIsolatedServer({ root, work });
+  browser = await chromium.launch();
+  const context = await browser.newContext({ viewport: { width: 1366, height: 768 } });
+  const errors = [];
+  let cards = [];
+  let starts = 0;
+  const card = (id, videos = 12) => ({ id, root: cardDir, label: 'BLACKBOX', total_bytes: 64e9, video_files: videos, complete: true });
+  const open = async () => {
+    const page = await context.newPage();
+    page.on('pageerror', (e) => errors.push(String(e)));
+    await page.route('**/api/cards', (route) => route.fulfill({ json: { ok: true, cards } }));
+    page.on('request', (r) => { if (r.url().endsWith('/api/start')) starts++; });
+    await page.goto(`${server.base}/?token=${server.token}`);
+    await page.waitForSelector('#sourcePath');
+    return page;
+  };
+  const polled = async (page, n = 1) => { for (let i = 0; i < n; i++) await page.waitForResponse((r) => r.url().endsWith('/api/cards')); };
+  const box = (page) => page.locator('#cardBox');
+  const shot = async (page, name) => { if (shots) { mkdirSync(shots, { recursive: true }); await page.screenshot({ path: join(shots, name + '.png') }); } };
+
+  let page = await open();
+  await polled(page);
+  check('a. no card: nothing shown', await box(page).isHidden());
+  cards = [card('usb', 0)];
+  await polled(page, 2);
+  check('a. a drive without videos: nothing shown', await box(page).isHidden());
+
+  await page.locator('#sourcePath').pressSequentially('D');
+  cards = [card('one')];
+  await box(page).waitFor({ state: 'visible', timeout: 10000 });
+  await polled(page);
+  check('b. while the examiner types the card is only offered', /이 카드 분석/.test(await box(page).innerText()) && !/초 뒤/.test(await box(page).innerText()));
+  await page.close();
+
+  page = await open();
+  await box(page).getByRole('button', { name: '취소' }).waitFor({ timeout: 10000 });
+  const text = await box(page).innerText();
+  check('c. the card is named with its videos and a countdown', /BLACKBOX/.test(text) && /영상 12개/.test(text) && /초 뒤 분석을 시작합니다/.test(text), text.replace(/\s+/g, ' '));
+  const fit = await page.evaluate(() => ({ h: document.documentElement.scrollWidth <= innerWidth, small: [...document.querySelectorAll('#cardBox button')].filter((b) => b.getBoundingClientRect().height < 36).length, primary: document.querySelectorAll('#blkEvidence button.primary').length }));
+  check('c. fits, buttons >= 36px, one primary in the block', fit.h && !fit.small && fit.primary === 1, JSON.stringify(fit));
+  await shot(page, 'card-countdown');
+  await box(page).getByRole('button', { name: '취소' }).click();
+  await polled(page, 4);
+  check('c. cancelled: nothing starts and it is not offered again by itself', starts === 0 && /이 카드 분석/.test(await box(page).innerText()));
+
+  cards = [card('two')];
+  const grid = await until(async () => (await page.locator('#hViewerHost #recordGrid .card').count()) || null, 90000);
+  check('d. a new card alone leads to its review grid', !!grid && starts === 1, `${grid || 0} cards, ${starts} start(s)`);
+  const ready = await until(async () => { const s = await server.getJson('/api/status'); return s.phase === 'review-ready' && !s.busy && s; }, 90000);
+  check('d. its analysis finishes', !!ready);
+  check('d. nothing was written to the card', !existsSync(join(cardDir, 'case.json')) && !readdirSync(cardDir).some((n) => /case|FrameTrace/i.test(n)));
+  await shot(page, 'card-results');
+
+  await page.click('#hProjectBtn');
+  await page.click('#hProjectNew');
+  await page.waitForSelector('#inputCard:not([hidden])');
+  await box(page).getByRole('button', { name: '결과 열기' }).waitFor({ timeout: 10000 });
+  await polled(page, 4);
+  check('e. the same card offers its results and is not analysed twice', starts === 1);
+  await shot(page, 'card-known');
+  await box(page).getByRole('button', { name: '결과 열기' }).click();
+  const again = await until(async () => (await page.locator('#hViewerHost #recordGrid .card').count()) || null, 30000);
+  check('e. [결과 열기] shows that case', !!again && (await server.getJson('/api/status')).case_dir === (ready && ready.case_dir) && starts === 1);
+  check('no page errors', errors.length === 0, errors.join(' | ').slice(0, 300));
+} catch (err) {
+  failed++;
+  console.log('FAIL  ' + (err.stack || err));
+} finally {
+  if (browser) await browser.close();
+  if (server) await server.stop();
+  rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+}
+console.log(failed ? `verify-cards: ${failed} failed` : 'verify-cards: all checks passed');
+process.exit(failed ? 1 : 0);

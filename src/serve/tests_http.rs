@@ -50,6 +50,7 @@ const EXPECTED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/"),
     ("GET", "/api/env"),
     ("GET", "/api/browse"),
+    ("GET", "/api/cards"),
     ("GET", "/api/records"),
     ("GET", "/api/records-meta"),
     ("GET", "/api/status"),
