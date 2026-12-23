@@ -49,6 +49,8 @@ impl Recordings {
                 continue;
             }
             let Ok(read) = fs::read_dir(&dir) else {
+                // Unread is not empty: this count tells no card apart.
+                found.complete = false;
                 continue;
             };
             for entry in read.flatten() {
@@ -291,7 +293,12 @@ pub fn recover_from_card<R: Read + Seek>(
     for mut old in earlier {
         let read_out = case_dir.join(&old.preview_path).is_file();
         match candidates.iter_mut().find(|row| row.id == old.id) {
-            Some(row) if read_out => *row = old,
+            Some(row) if read_out => {
+                if let Some(note) = old.note.strip_suffix(NOT_SEEN) {
+                    old.note.truncate(note.len());
+                }
+                *row = old;
+            }
             Some(_) => {}
             None => {
                 if !read_out {
@@ -544,6 +551,11 @@ mod tests {
             );
             assert_eq!(row.note.ends_with(NOT_SEEN), seed == 1);
         }
+        // Back on the card: the row no longer says it is gone.
+        run_on(&case, &card_with(1)).unwrap();
+        let rows = crate::recovery_scan::latest_candidates(&case);
+        let again = rows.iter().find(|row| row.id == first.id).unwrap();
+        assert!(!again.note.contains(NOT_SEEN), "{}", again.note);
         let _ = fs::remove_dir_all(case);
     }
 

@@ -349,14 +349,14 @@ function applyLayout() {
 }
 
 // Column split between the browse pane and the media pane. The default lives
-// in CSS (grid fills, media 40% / min 420px); a dragged or keyed value is
-// stored as the browse pane percentage of .main (28–72).
-const COL_MIN = 28, COL_MAX = 72;
+// in CSS (a 360px list, the video takes the rest); a dragged or keyed value is
+// stored as the browse pane percentage of .main (COL_MIN–COL_MAX).
+const COL_MIN = 14, COL_MAX = 72;
 function applyColumnSplit() {
   const main = ftRoot.querySelector(".main");
   const pct = Number(state.layout.colSplit) || 0;
   if (pct >= COL_MIN && pct <= COL_MAX) {
-    main.style.gridTemplateColumns = `minmax(0, 1fr) 6px minmax(min(420px, 55%), ${(100 - pct).toFixed(2)}%)`;
+    main.style.gridTemplateColumns = `minmax(240px, 1fr) 6px minmax(min(420px, 55%), ${(100 - pct).toFixed(2)}%)`;
   } else {
     main.style.gridTemplateColumns = "";
   }
@@ -1166,7 +1166,9 @@ let detailsPref = prefGet(DETAILS_KEY, null);
 const detailsOpen = () => detailsPref ?? window.innerWidth >= DETAILS_BESIDE_FROM;
 function applyDetails() {
   els.root.classList.toggle("details-open", detailsOpen());
-  document.getElementById("btnDetails")?.setAttribute("aria-expanded", String(detailsOpen()));
+  const button = document.getElementById("btnDetails");
+  button?.setAttribute("aria-expanded", String(detailsOpen()));
+  if (button) button.hidden = !!state.layout.theater; // the video alone there
 }
 function showDetails(open) {
   if (open === detailsOpen()) return;
