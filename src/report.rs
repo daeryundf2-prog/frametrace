@@ -912,6 +912,20 @@ function techniqueRows() {{
       }});
       return;
     }}
+    if (item.event === "recover-unallocated") {{
+      const zeroed = Number(item.unreadable_bytes) || 0;
+      rows.push({{
+        id: item.id || item.output_path,
+        kind: "빈 영역 복구",
+        how: `${{item.signature || "?"}} 구조로 찾음 — ${{item.image_path || "-"}} @ 오프셋 ${{item.image_offset ?? "-"}}`,
+        parser: item.blkcat_version ? "tsk/blkcat" : "fat-native",
+        where: item.output_path || "-",
+        when: null,
+        meta: [fmtBytes(item.size_bytes), zeroed ? `읽은 구간 중 ${{zeroed}}바이트는 매체에서 읽히지 않아 0으로 채움` : ""].filter(Boolean).join(" · "),
+        hash: item.sha256 || "-"
+      }});
+      return;
+    }}
     if (item.event !== "recover-inode") return;
     rows.push({{
       id: `inode:${{item.partition_offset ?? 0}}:${{item.inode || item.output_path || ""}}`,

@@ -837,6 +837,19 @@ impl AvccProbe {
         self.hevc
     }
 
+    /// First offset in `data` where a unit may start: a length up to 16 MiB
+    /// that is not 0, and a clear forbidden bit.
+    pub(crate) fn find_start(&self, data: &[u8]) -> Option<usize> {
+        if self.n != 4 {
+            return (!data.is_empty()).then_some(0);
+        }
+        data.windows(5).position(|head| {
+            head[0] <= 1
+                && head[4] & 0x80 == 0
+                && (head[0] == 1 || head[1] | head[2] | head[3] != 0)
+        })
+    }
+
     /// `frame_num` of the slice unit at `head` (H.264 only).
     pub(crate) fn order(&self, head: &[u8]) -> Option<u32> {
         let nal = head.get(self.n..)?;
