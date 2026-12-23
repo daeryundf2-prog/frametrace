@@ -536,7 +536,7 @@ pub fn recover_card(case_dir: &Path, admin: bool) -> Result<(), String> {
         "recover-card completed",
     )?;
     println!(
-        "카드에서 삭제된 영상 {}개를 찾아 {}개를 케이스로 꺼냈습니다 (온전 {}, 일부 덮어씀 {}, 전부 덮어씀 {}, 실패 {})",
+        "카드에서 삭제된 영상 {}개를 찾아 {}개를 케이스로 꺼냈습니다 (덮어쓰기 없음 {}, 일부 덮어씀 {}, 전부 덮어씀 {}, 실패 {})",
         recovery.scan.deleted_entries,
         recovery.read_out,
         recovery.scan.intact,
@@ -552,12 +552,12 @@ pub fn recover_card(case_dir: &Path, admin: bool) -> Result<(), String> {
 
 /// Ends this process with the answer of [`crate::volume::hand_over`].
 #[cfg(windows)]
-pub fn open_volume_for(letter: char, pid: u32) -> Result<(), String> {
-    std::process::exit(crate::volume::hand_over(letter, pid) as i32)
+pub fn open_volume_for(letter: char, pid: u32, started: u64) -> Result<(), String> {
+    std::process::exit(crate::volume::hand_over(letter, pid, started) as i32)
 }
 
 #[cfg(not(windows))]
-pub fn open_volume_for(_letter: char, _pid: u32) -> Result<(), String> {
+pub fn open_volume_for(_letter: char, _pid: u32, _started: u64) -> Result<(), String> {
     Err("Windows only".into())
 }
 

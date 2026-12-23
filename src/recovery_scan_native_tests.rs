@@ -133,7 +133,9 @@ fn baseline_without_sleuth_kit_finds_no_deleted_entry_and_the_native_reader_find
         Some(FIXTURE_TIME)
     );
     assert!(
-        contiguous.note.contains("덮어쓰기 흔적 없음")
+        contiguous
+            .note
+            .contains("가정한 데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다")
             && contiguous.note.contains("시간대 정보 없음")
             && contiguous.note.contains("연속 저장을 가정"),
         "{}",

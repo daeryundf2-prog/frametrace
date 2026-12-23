@@ -1793,7 +1793,11 @@ fn recover_card(
     card: &crate::card_recovery::CardSource,
     admin: bool,
 ) -> String {
-    if !admin && card_needs_admin(card) {
+    let present = match card.find() {
+        Ok(present) => present,
+        Err(err) => return api_err(&err),
+    };
+    if !admin && card_needs_admin(&present) {
         state_lock(state).card_needs_admin = true;
         return serde_json::json!({
             "ok": false,
@@ -1819,7 +1823,7 @@ fn recover_card(
             main_args: args,
             start_log: format!(
                 "삭제 영상 찾는 중… {} — 찾은 영상은 케이스로 꺼냅니다. 끝날 때까지 카드를 빼지 마십시오. 그동안 뷰어를 계속 쓸 수 있습니다",
-                card.describe()
+                present.describe()
             ),
             done_log: "삭제 영상 찾기 완료 — 꺼낸 영상은 카드를 뺀 뒤에도 볼 수 있습니다. 뷰어를 새로 고치면 삭제 영상 후보가 보입니다.",
             then: None,
@@ -1839,13 +1843,15 @@ fn start_card_recovery_after_review(
     case_dir: &Path,
     card: &crate::card_recovery::CardSource,
 ) {
+    // Also after an incomplete analysis: the jobs menu can go on from there.
+    let recorded = crate::card_recovery::record_source(case_dir, card);
     {
         let guard = state_lock(state);
         if guard.phase != "review-ready" || guard.case_dir.as_deref() != Some(case_dir) {
             return;
         }
     }
-    let started = crate::card_recovery::record_source(case_dir, card)
+    let started = recorded
         .and_then(|()| std::env::current_exe().map_err(|err| err.to_string()))
         .map(|exe| recover_card(state, &exe, case_dir.to_path_buf(), card, false));
     let failure = match started {

@@ -151,9 +151,10 @@ pub struct Layout {
     /// The extents are known (exFAT NoFatChain), not assumed contiguous.
     pub exact: bool,
     pub first_cluster: u32,
-    /// FAT32 alias test of a zeroed high word: `(aliases tried, one matched
-    /// the container header)`.
-    pub alias: Option<(usize, bool)>,
+    /// FAT32 alias test of a zeroed high word: `(aliases tried, how many of
+    /// them are free and hold the container header)`. Only a single match
+    /// decides the location.
+    pub alias: Option<(usize, usize)>,
     /// The run stopped at a cluster allocated now (assumed layout).
     pub stopped_at_allocated: bool,
     /// The run reached the end of the volume or image.
@@ -1357,14 +1358,20 @@ impl<R: Read + Seek> Volume<R> {
     }
 
     /// Parses the directory held in `clusters`.
-    fn parse_directory(&mut self, clusters: &[u32]) -> Res<(Vec<RawEntry>, usize)> {
+    /// It stops after about `budget` entries: a corrupt chain can name
+    /// gigabytes of "directory".
+    fn parse_directory(&mut self, clusters: &[u32], budget: usize) -> Res<(Vec<RawEntry>, usize)> {
         let mut parser = EntryParser::new(self.kind);
         for cluster in clusters {
             let data = self.read_cluster(*cluster)?;
             let base = self.cluster_offset(*cluster).expect("data cluster");
             parser.feed(&data, base);
+            if parser.parsed.max(parser.out.len()) >= budget {
+                break;
+            }
         }
-        Ok((parser.out, parser.parsed))
+        let parsed = parser.parsed.max(parser.out.len());
+        Ok((parser.out, parsed))
     }
 
     /// Parses every directory on `state.stack` (and the folders they
@@ -1383,7 +1390,8 @@ impl<R: Read + Seek> Volume<R> {
             }
             state.visited.extend(clusters.iter().copied());
             scan.directories += 1;
-            let (entries, parsed) = self.parse_directory(&clusters)?;
+            let (entries, parsed) =
+                self.parse_directory(&clusters, MAX_ENTRIES.saturating_sub(state.parsed_entries))?;
             state.parsed_entries += parsed;
             for entry in entries {
                 if entry.dot {
@@ -1586,16 +1594,19 @@ impl<R: Read + Seek> Volume<R> {
                 .filter(|c| self.cluster_offset(*c).is_some())
                 .collect();
             if aliases.len() > 1 {
-                let mut matched = None;
+                let mut matched = Vec::new();
                 for alias in &aliases {
-                    let head = self.read_head(*alias)?;
-                    if header_ok(&head) == Some(true) {
-                        matched = Some(*alias);
-                        break;
+                    // A cluster in use now starts another, live file.
+                    if self.is_allocated(*alias) == Some(false)
+                        && header_ok(&self.read_head(*alias)?) == Some(true)
+                    {
+                        matched.push(*alias);
                     }
                 }
-                layout.alias = Some((aliases.len(), matched.is_some()));
-                first = matched.unwrap_or(entry.first_cluster);
+                layout.alias = Some((aliases.len(), matched.len()));
+                if let [only] = matched[..] {
+                    first = only;
+                }
             }
         }
         layout.first_cluster = first;

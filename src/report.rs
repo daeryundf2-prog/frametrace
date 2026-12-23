@@ -898,6 +898,20 @@ function techniqueRows() {{
     hash: item.sha256 || "-"
   }}));
   filesystemLog.forEach(item => {{
+    if (item.event === "recover-fat-entry") {{
+      const units = Number(item.total_units) || 0, lost = Number(item.overwritten_units) || 0, zeroed = Number(item.unreadable_bytes) || 0;
+      rows.push({{
+        id: item.id || item.output_path,
+        kind: "파일시스템 복구",
+        how: `내장 FAT32/exFAT 리더 — 삭제 엔트리 ${{item.card_path || "-"}} @ ${{item.image_path || "-"}}`,
+        parser: "fat-native",
+        where: item.output_path || "-",
+        when: null,
+        meta: [fmtBytes(item.size_bytes), lost ? `덮어쓰여 빠진 클러스터 ${{lost}}/${{units}}` : "", zeroed ? `매체에서 읽히지 않아 0으로 채운 ${{zeroed}}바이트 포함` : ""].filter(Boolean).join(" · "),
+        hash: item.sha256 || "-"
+      }});
+      return;
+    }}
     if (item.event !== "recover-inode") return;
     rows.push({{
       id: `inode:${{item.partition_offset ?? 0}}:${{item.inode || item.output_path || ""}}`,

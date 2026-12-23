@@ -1251,7 +1251,8 @@ fn native_note(
     });
     let (overwritten, total) = (layout.overwritten_units, layout.total_units);
     notes.push(match grade {
-        "intact" => "데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다 (덮어쓰기 흔적 없음)".to_string(),
+        "intact" if layout.exact => "데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다".to_string(),
+        "intact" => "가정한 데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다 — 나뉘어 저장된 파일이었다면 뒷부분이 다른 내용일 수 있습니다".to_string(),
         "partial" if layout.exact => format!(
             "데이터 영역 {overwritten}/{total} 클러스터를 현재 다른 파일이 쓰고 있어 건너뛰었습니다 — 그 부분은 빠져 있습니다"
         ),
@@ -1265,10 +1266,13 @@ fn native_note(
         notes.push("이미지가 볼륨보다 짧아 그 뒤는 읽을 수 없습니다".to_string());
     }
     match layout.alias {
-        Some((tried, true)) => notes.push(format!(
+        Some((tried, 1)) => notes.push(format!(
             "첫 클러스터 상위 워드가 0으로 지워져 있어 후보 {tried}개 중 컨테이너 헤더가 맞는 클러스터를 골랐습니다"
         )),
-        Some((tried, false)) => notes.push(format!(
+        Some((tried, found @ 2..)) => notes.push(format!(
+            "첫 클러스터 상위 워드가 0으로 지워져 있고 후보 {tried}개 중 {found}개에 컨테이너 헤더가 있어 위치를 정하지 못했습니다 — 다른 파일의 내용일 수 있습니다"
+        )),
+        Some((tried, 0)) => notes.push(format!(
             "첫 클러스터 상위 워드가 0으로 지워져 있고 후보 {tried}개 중 헤더가 맞는 것이 없어 기록된 값을 그대로 썼습니다 — 위치가 틀릴 수 있습니다"
         )),
         None => {}
@@ -1415,7 +1419,21 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         } else {
             format!("{folder}/{}", entry.name)
         };
-        let key = format!("fat{}", entry.offset);
+        // The slot of a directory entry is used again by later recordings,
+        // often with the same name and size: another recording, another id.
+        let identity = crate::sha256::digest_bytes(
+            format!(
+                "{}|{}|{}|{:?}|{:?}",
+                card_path,
+                layout.first_cluster,
+                entry.size,
+                entry.times.created,
+                entry.times.modified
+            )
+            .as_bytes(),
+        );
+        let slot = format!("{}-{}", entry.offset, &identity[..8]);
+        let key = format!("fat{slot}");
         let (extension, preview_path) = match sniffed {
             Some(ext) => (
                 ext.to_string(),
@@ -1430,7 +1448,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         let note = native_note(entry, &layout, grade, header, sniffed, kind);
         candidates.push(RecoveryCandidate {
             kind: ROW_KIND.to_string(),
-            id: format!("fat:{}", entry.offset),
+            id: format!("fat:{slot}"),
             source: SOURCE_FAT_ENTRY.to_string(),
             inode: None,
             card_path: Some(card_path),
@@ -1984,16 +2002,20 @@ fn read_fat_entry(
     let mut image = fs::File::open(&candidate.image_path)
         .map_err(|err| format!("failed to open {}: {err}", candidate.image_path))?;
     publish_fat_entry(case_dir, candidate, target, &mut |sink| {
-        crate::fatfs::copy_runs(&mut image, &candidate.byte_runs, sink)
+        crate::fatfs::copy_runs(&mut image, &candidate.byte_runs, sink).map(|written| (written, 0))
     })
 }
+
+/// Copies an entry's bytes to the sink; answers `(bytes written, of them
+/// unreadable and zeroed)`.
+pub(crate) type CopyEntry<'a> = dyn FnMut(&mut dyn Write) -> Result<(u64, u64), String> + 'a;
 
 /// Writes what `copy` reads for `candidate` to `target` and logs it.
 pub(crate) fn publish_fat_entry(
     case_dir: &Path,
     candidate: &RecoveryCandidate,
     target: &Path,
-    copy: &mut dyn FnMut(&mut dyn Write) -> Result<u64, String>,
+    copy: &mut CopyEntry<'_>,
 ) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
@@ -2013,8 +2035,8 @@ pub(crate) fn publish_fat_entry(
             .map_err(|err| format!("write failed: {err}"))
     });
     drop(sink);
-    let written = match copied {
-        Ok(written) => written,
+    let (written, unreadable) = match copied {
+        Ok(counts) => counts,
         Err(err) => {
             let _ = fs::remove_file(&part);
             return Err(err);
@@ -2040,7 +2062,7 @@ pub(crate) fn publish_fat_entry(
     crate::tsk::append_tsk_audit(
         case_dir,
         &format!(
-            "{{\"schema_version\":1,\"event\":\"recover-fat-entry\",\"backend\":\"fat-native\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",\"partition_offset\":{},\"card_path\":\"{}\",\"byte_runs\":[{}],\"declared_size\":{},\"size_bytes\":{written},\"total_units\":{},\"overwritten_units\":{},\"grade\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\"}}",
+            "{{\"schema_version\":1,\"event\":\"recover-fat-entry\",\"backend\":\"fat-native\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",\"partition_offset\":{},\"card_path\":\"{}\",\"byte_runs\":[{}],\"declared_size\":{},\"size_bytes\":{written},\"unreadable_bytes\":{unreadable},\"total_units\":{},\"overwritten_units\":{},\"grade\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\"}}",
             now_unix()?,
             json_escape(&candidate.id),
             json_escape(&candidate.image_path),

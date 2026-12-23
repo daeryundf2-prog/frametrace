@@ -411,7 +411,11 @@ pub enum Commands {
     },
     /// Internal helper of recover-card --admin
     #[command(name = "open-volume", hide = true)]
-    OpenVolume { letter: char, pid: u32 },
+    OpenVolume {
+        letter: char,
+        pid: u32,
+        started: u64,
+    },
     /// Build a playable derived copy of a broken/recovered video (AVI
     /// re-index, moov-less MP4 rebuild); the source is never modified
     RepairVideo { case_dir: PathBuf, video: PathBuf },
@@ -1088,7 +1092,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         Commands::IndexImageFiles { case_dir } => index_image_files(&case_dir),
         Commands::ScanDeleted { case_dir } => scan_deleted(&case_dir),
         Commands::RecoverCard { case_dir, admin } => recover_card(&case_dir, admin),
-        Commands::OpenVolume { letter, pid } => open_volume_for(letter, pid),
+        Commands::OpenVolume {
+            letter,
+            pid,
+            started,
+        } => open_volume_for(letter, pid, started),
         Commands::RepairVideo { case_dir, video } => repair_video(&case_dir, &video),
         Commands::ValidateArtifact {
             case_dir,

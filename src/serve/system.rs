@@ -1535,22 +1535,6 @@ const PREFLIGHT_MAX_ENTRIES: usize = 20_000;
 const PREFLIGHT_MAX_MILLIS: u64 = 1_500;
 /// Below this much free space on the case volume the preflight warns.
 const PREFLIGHT_MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
-const PREFLIGHT_VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "mov", "m4v", "avi", "mkv", "wmv", "asf", "mpg", "mpeg", "mts", "m2ts", "ts", "3gp",
-    "webm", "flv", "dav", "dav_", "nov", "ave", "g64", "g64x", "glv", "blk", "264", "265", "h264",
-    "h265", "hevc",
-];
-
-pub(crate) fn is_video_name(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            PREFLIGHT_VIDEO_EXTENSIONS
-                .iter()
-                .any(|known| ext.eq_ignore_ascii_case(known))
-        })
-}
-
 /// `POST /api/preflight {source_path, case_dir}` (UX-11): a bounded look at
 /// the source before an analysis starts. Read-only: nothing is created.
 pub(crate) fn api_preflight(request: &Request) -> String {
@@ -1824,7 +1808,7 @@ fn sample_source_tree(
                 pending.push_back(path);
             } else if kind.is_file() {
                 sample.files += 1;
-                if is_video_name(&path) {
+                if crate::tsk::path_has_video_extension(&path.to_string_lossy()) {
                     sample.video_files += 1;
                 }
                 sample.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);

@@ -2518,6 +2518,8 @@ pub(crate) fn step_part_dirs(args: &[String]) -> Vec<std::path::PathBuf> {
             "evidence/images",
             "artifacts/recovered/filesystem",
             "artifacts/extracted",
+            "artifacts/Recovery/Filesystem",
+            "artifacts/Recovery/Repaired",
             "artifacts/clips",
             "artifacts/proxies",
             "reports",
