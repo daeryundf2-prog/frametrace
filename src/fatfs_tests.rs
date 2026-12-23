@@ -1212,3 +1212,22 @@ fn times_are_decoded_as_stated() {
         Some("2024-05-01 10:20:30 -05:00")
     );
 }
+
+/// A deleted folder whose cluster a recording took over: its bytes are not
+/// read as entries (they named folders into more footage, and so on).
+#[test]
+fn a_deleted_folder_overwritten_by_footage_names_nothing() {
+    let mut fat = Fat32Builder::new(8, 70_000);
+    let (folder, gone) = fat.mkdir(2, "OLD");
+    let inside = fat.add_file(folder, "REC001.MP4", &mp4_bytes(1, 9_000));
+    fat.delete(&inside, false);
+    fat.delete(&gone, false);
+    let scan = |image: Vec<u8>| {
+        let mut volume = Volume::open(Cursor::new(image), 0).unwrap();
+        volume.scan(&mut |_, _| {}, &mut |_, _| {}).unwrap()
+    };
+    assert_eq!(scan(fat.build()).entries.len(), 1);
+    fat.overwrite(folder, 0x41);
+    let scan = scan(fat.build());
+    assert!(scan.entries.is_empty(), "{:?}", scan.entries);
+}

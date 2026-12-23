@@ -1314,7 +1314,21 @@ impl<R: Read + Seek> Volume<R> {
     /// Consecutive clusters from `first` while they are free and look like
     /// directory clusters: a deleted directory's chain is gone, so this
     /// is how far it can be followed.
+    /// Empty when `first` holds something else by now: footage read as
+    /// entries names thousands of made-up folders.
     fn free_directory_run(&mut self, first: u32, max: u64) -> Res<Vec<u32>> {
+        if self.is_allocated(first) != Some(false) {
+            return Ok(Vec::new());
+        }
+        let data = self.read_cluster(first)?;
+        let a_verified_set = || {
+            let mut parser = EntryParser::new(self.kind);
+            parser.feed(&data, 0);
+            self.kind == FsKind::Exfat && parser.out.iter().any(|entry| entry.checksum_ok)
+        };
+        if !looks_like_directory(self.kind, &data) && !a_verified_set() {
+            return Ok(Vec::new());
+        }
         let mut out = vec![first];
         let mut cluster = first;
         while (out.len() as u64) < max {
@@ -1349,7 +1363,9 @@ impl<R: Read + Seek> Volume<R> {
                 .take_while(|c| self.cluster_offset(*c).is_some())
                 .collect());
         }
-        if entry.deleted || self.is_allocated(entry.first_cluster) == Some(false) {
+        // An entry behind the end mark is a leftover like a deleted one: a
+        // chain at its cluster now is another file's.
+        if entry.deleted || entry.stale || self.is_allocated(entry.first_cluster) == Some(false) {
             let max = match self.kind {
                 FsKind::Exfat if entry.size > 0 => entry
                     .size
