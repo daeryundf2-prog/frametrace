@@ -544,7 +544,11 @@ pub(super) fn scan_buffer_state(
                     match size {
                         Some(size) => {
                             suppress.mp4_expect = absolute + size;
-                            suppress.chain_until = suppress.chain_until.max(absolute + size);
+                            // A lone mdat header is no proof of a file: what lies
+                            // behind it may be another stream.
+                            if signature != "mp4-mdat" {
+                                suppress.chain_until = suppress.chain_until.max(absolute + size);
+                            }
                         }
                         None => suppress.mp4_expect = 0,
                     }

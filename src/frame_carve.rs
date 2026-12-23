@@ -21,6 +21,8 @@ use crate::video_repair::{AvccProbe, INBAND_PEEK, VideoConfig, inband_config};
 
 /// Video frames a run needs before it is reported (~1 s at 30 fps).
 pub const MIN_VIDEO_FRAMES: u64 = 30;
+/// Bytes a chain may take to reach them; they are held in memory until then.
+const MAX_UNPROVEN_BYTES: u64 = 128 * 1024 * 1024;
 /// Largest AVI chunk accepted (a 4K I-frame stays well below).
 const MAX_AVI_CHUNK: u64 = 8 * 1024 * 1024;
 
@@ -400,6 +402,13 @@ impl FrameScanner {
                 let check = &self.trackers[index].check;
                 let peek = check.peek();
                 match &self.trackers[index].mode {
+                    // No footage in that much data: a chain of look-alikes.
+                    Mode::Follow { next, run }
+                        if run.video_frames < MIN_VIDEO_FRAMES
+                            && *next - run.start > MAX_UNPROVEN_BYTES =>
+                    {
+                        self.trackers[index].mode = Mode::Search(*next);
+                    }
                     Mode::Follow { next, run } => {
                         let next = *next;
                         if next + peek as u64 > end {
