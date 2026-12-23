@@ -827,13 +827,13 @@ fn fat32_zeroed_high_word_is_resolved_against_the_container_header() {
     assert!(entry.hi_word_zero);
     assert_eq!(entry.first_cluster, 10);
     let layout = volume.layout(entry, &mp4_header).unwrap();
-    assert_eq!(layout.alias, Some((2, true)));
+    assert_eq!(layout.alias, Some((2, 1)));
     assert_eq!(layout.first_cluster, 0x1_0000 + 10);
     assert_eq!(read_out(&mut volume, &layout), video);
     // No header rule for the extension: the literal cluster is kept and
     // the unresolved alias is reported.
     let layout = volume.layout(entry, &|_| None).unwrap();
-    assert_eq!(layout.alias, Some((2, false)));
+    assert_eq!(layout.alias, Some((2, 0)));
     assert_eq!(layout.first_cluster, 10);
 }
 

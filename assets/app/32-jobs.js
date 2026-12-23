@@ -259,6 +259,7 @@ async function runCaseJob(kind) {
   if (caseJob !== job || job.outcome) return job;
   job.posting = false;
   if (!res.ok) {
+    if (res.needs_admin) hcAdminLater = ""; // the offer comes back (83-cards.js)
     await finishCaseJob(job, job.cancel ? "cancelled" : "failed", res.error || "알 수 없는 오류");
     return job;
   }

@@ -5,10 +5,11 @@
 use std::fs;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::recovery_scan::{ScanProgress, ScanSummary};
+use crate::recovery_scan::{RecoveryCandidate, ScanProgress, ScanSummary};
 use crate::volume::BlockReader;
 
 /// Starts the `image_path` of a candidate that came from a card: there is no
@@ -19,14 +20,82 @@ const RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// So many failures in a row mean the card is gone.
 const MAX_FAILURES_IN_A_ROW: usize = 3;
 
-/// The card a case was made from. Another card in the same slot must never
-/// add its videos to this case.
+/// The recordings a walk over a card found.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recordings {
+    pub videos: u64,
+    pub newest_unix: u64,
+    /// The whole card was walked.
+    pub complete: bool,
+}
+
+/// Bounds of a walk over a card.
+pub const WALK_MAX_ENTRIES: usize = 200_000;
+pub const WALK_MAX_TIME: Duration = Duration::from_secs(20);
+
+impl Recordings {
+    /// Counts the videos under `root`. A FrameTrace case folder is not
+    /// entered: its clips and proxies are results, not recordings.
+    pub fn on(root: &Path, max_entries: usize, max_time: Duration) -> Self {
+        let deadline = Instant::now() + max_time;
+        let mut found = Self {
+            complete: true,
+            ..Self::default()
+        };
+        let mut entries = 0usize;
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            if crate::case_db::case_db_path(&dir).is_file() {
+                continue;
+            }
+            let Ok(read) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                entries += 1;
+                if entries > max_entries || Instant::now() > deadline {
+                    found.complete = false;
+                    return found;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                } else if kind.is_file()
+                    && crate::tsk::path_has_video_extension(&entry.file_name().to_string_lossy())
+                {
+                    found.videos += 1;
+                    let modified = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|meta| meta.modified().ok())
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |age| age.as_secs());
+                    found.newest_unix = found.newest_unix.max(modified);
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether both walks saw everything and saw different recordings.
+    fn differ_from(self, other: Self) -> bool {
+        self.complete && other.complete && self != other
+    }
+}
+
+/// The card a case was made from. Another card, or the same one after it
+/// recorded again, must never add its videos to this case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardSource {
     pub letter: char,
     pub label: String,
     pub serial: u32,
     pub total_bytes: u64,
+    /// Dashcams may write one constant serial, so the serial and size alone
+    /// do not tell two cards apart.
+    pub recordings: Recordings,
 }
 
 impl CardSource {
@@ -38,7 +107,46 @@ impl CardSource {
             label: info.label,
             serial: info.serial,
             total_bytes: info.total_bytes,
+            recordings: Recordings::on(
+                Path::new(&format!("{letter}:\\")),
+                WALK_MAX_ENTRIES,
+                WALK_MAX_TIME,
+            ),
         })
+    }
+
+    /// This card where it is plugged in now, in whichever slot.
+    #[cfg(windows)]
+    pub fn find(&self) -> Result<Self, String> {
+        let mut other = None;
+        for letter in std::iter::once(self.letter).chain('A'..='Z') {
+            if !crate::volume::is_removable(letter) {
+                continue;
+            }
+            let Ok(present) = Self::of(letter) else {
+                continue;
+            };
+            if self.is_same_card(&present) {
+                return Ok(present);
+            }
+            other.get_or_insert(present);
+        }
+        Err(match other {
+            Some(present) => format!(
+                "지금 꽂힌 카드는 이 케이스를 만들 때의 카드와 다릅니다 (케이스: {}, 지금: {}) — 다른 카드이거나 그 뒤에 녹화한 카드입니다. 새 케이스로 분석하십시오",
+                self.describe(),
+                present.describe()
+            ),
+            None => format!(
+                "이 케이스의 카드가 꽂혀 있지 않습니다 — {}",
+                self.describe()
+            ),
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub fn find(&self) -> Result<Self, String> {
+        Err(WINDOWS_ONLY.to_string())
     }
 
     pub fn describe(&self) -> String {
@@ -55,7 +163,9 @@ impl CardSource {
     }
 
     fn is_same_card(&self, other: &Self) -> bool {
-        self.serial == other.serial && self.total_bytes == other.total_bytes
+        self.serial == other.serial
+            && self.total_bytes == other.total_bytes
+            && !self.recordings.differ_from(other.recordings)
     }
 }
 
@@ -91,7 +201,9 @@ pub fn recover_case_card(
     as_admin: bool,
     progress: Option<&ScanProgress<'_>>,
 ) -> Result<CardRecovery, String> {
-    let card = source_of(case_dir).ok_or("메모리카드로 만든 케이스가 아닙니다")?;
+    let card = source_of(case_dir)
+        .ok_or("메모리카드로 만든 케이스가 아닙니다")?
+        .find()?;
     let opened = if as_admin {
         crate::volume::open_volume_as_admin(card.letter)
     } else {
@@ -101,16 +213,8 @@ pub fn recover_case_card(
         std::io::ErrorKind::PermissionDenied => NEEDS_ADMIN.to_string(),
         _ => format!("{}: {err}", card.describe()),
     })?;
-    // Asked after opening: the opened volume stays this card.
-    let present =
-        CardSource::of(card.letter).map_err(|err| format!("{}: {err}", card.describe()))?;
-    if !card.is_same_card(&present) {
-        return Err(format!(
-            "지금 꽂힌 카드는 이 케이스의 카드가 아닙니다 — 케이스: {}, 지금: {}",
-            card.describe(),
-            present.describe()
-        ));
-    }
+    // Asked again after opening: the opened volume stays this card.
+    let card = card.find()?;
     recover_from_card(case_dir, reader, &card, progress)
 }
 
@@ -120,13 +224,14 @@ pub fn recover_case_card(
     _as_admin: bool,
     _progress: Option<&ScanProgress<'_>>,
 ) -> Result<CardRecovery, String> {
-    Err(
-        "카드 직접 읽기는 Windows에서만 지원합니다 — 카드의 raw 이미지를 만들어 분석하십시오"
-            .into(),
-    )
+    Err(WINDOWS_ONLY.to_string())
 }
 
-pub const NEEDS_ADMIN: &str = "카드에서 삭제된 영상을 찾으려면 Windows 관리자 승인이 필요합니다.";
+#[cfg(not(windows))]
+const WINDOWS_ONLY: &str =
+    "카드 직접 읽기는 Windows에서만 지원합니다 — 카드의 raw 이미지를 만들어 분석하십시오";
+
+pub const NEEDS_ADMIN: &str = "카드에서 삭제된 영상을 찾으려면 Windows 관리자 승인이 필요합니다 — 화면 위의 [승인하고 찾기]를 누르십시오.";
 
 /// Lists the deleted videos of the card in `reader` as candidates and reads
 /// out every one that is not overwritten.
@@ -146,8 +251,24 @@ pub fn recover_from_card<R: Read + Seek>(
         crate::recovery_scan::native_candidates(&mut volume, &name, 0, &mut done.scan, progress)?;
 
     let bytes_of = |runs: &[(u64, u64)]| runs.iter().map(|run| run.1).sum::<u64>();
+    // What an earlier run read out stays as it was then, with its marks,
+    // also when the card no longer shows it.
+    let read_out_before = |row: &RecoveryCandidate| {
+        row.image_path.starts_with(CARD_PREFIX) && case_dir.join(&row.preview_path).is_file()
+    };
+    for earlier in crate::recovery_scan::latest_candidates(case_dir) {
+        if !read_out_before(&earlier) {
+            continue;
+        }
+        match candidates.iter_mut().find(|row| row.id == earlier.id) {
+            Some(row) => *row = earlier,
+            None => candidates.push(earlier),
+        }
+    }
     // Whole ones first, should the space or the card give out.
     candidates.sort_by_key(|row| row.grade != "intact");
+    // Listed before the first copy: a cancelled run leaves no file unexplained.
+    crate::recovery_scan::write_candidates(case_dir, scanned_unix, &candidates)?;
     let total: u64 = candidates
         .iter()
         .filter(|row| row.grade != "overwritten")
@@ -178,7 +299,8 @@ pub fn recover_from_card<R: Read + Seek>(
         let worn_before = volume.reader().unreadable_bytes();
         let runs = row.byte_runs.clone();
         let copied = crate::recovery_scan::publish_fat_entry(case_dir, row, &target, &mut |sink| {
-            volume.copy_runs(&runs, sink)
+            let written = volume.copy_runs(&runs, sink)?;
+            Ok((written, volume.reader().unreadable_bytes() - worn_before))
         });
         if let Err(err) = copied {
             failures_in_a_row += 1;
@@ -240,6 +362,11 @@ mod tests {
             label: "BLACKBOX".into(),
             serial: 0x0ABC_1234,
             total_bytes: 64_000_000_000,
+            recordings: Recordings {
+                videos: 12,
+                newest_unix: 1_797_000_000,
+                complete: true,
+            },
         }
     }
 
@@ -288,16 +415,64 @@ mod tests {
         assert_eq!(source_of(&case), None);
         record_source(&case, &card()).unwrap();
         assert_eq!(source_of(&case), Some(card()));
-        let moved = CardSource {
-            letter: 'F',
-            ..card()
+        let is_same = |change: &dyn Fn(&mut CardSource)| {
+            let mut present = card();
+            change(&mut present);
+            card().is_same_card(&present)
         };
-        assert!(card().is_same_card(&moved), "another slot, same card");
-        let other = CardSource {
-            serial: 7,
-            ..card()
+        assert!(is_same(&|now| now.letter = 'F'), "another slot, same card");
+        assert!(!is_same(&|now| now.serial = 7));
+        // One model of card, formatted by one dashcam: only the recordings
+        // tell them apart.
+        assert!(!is_same(&|now| now.recordings.videos = 13));
+        assert!(!is_same(&|now| now.recordings.newest_unix += 60));
+        // A card too large to walk is not refused for that.
+        assert!(is_same(&|now| now.recordings = Recordings::default()));
+        let _ = fs::remove_dir_all(case);
+    }
+
+    /// The dashcam used the card again: the first folder slot now holds
+    /// another recording of the same name.
+    #[test]
+    fn a_later_recording_never_takes_the_place_of_one_read_out_before() {
+        use crate::fatfs::tests::{Fat32Builder, mp4_bytes};
+        let card_with = |seed: u32| {
+            let mut fat = Fat32Builder::new(8, 70_000);
+            let root = 2;
+            let file = fat.add_file(root, "REC001.MP4", &mp4_bytes(seed, 40_000 + seed as usize));
+            fat.delete(&file, false);
+            fat.build()
         };
-        assert!(!card().is_same_card(&other));
+        let case = new_case("again");
+        let run = |image: Vec<u8>| {
+            let len = image.len() as u64;
+            recover_from_card(
+                &case,
+                BlockReader::new(Cursor::new(image), len),
+                &card(),
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(run(card_with(1)).read_out, 1);
+        let first = crate::recovery_scan::latest_candidates(&case).remove(0);
+        assert_eq!(
+            run(card_with(1)).read_out,
+            0,
+            "the same recording is read once"
+        );
+        assert_eq!(run(card_with(2)).read_out, 1);
+        let rows = crate::recovery_scan::latest_candidates(&case);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for row in &rows {
+            let seed = if row.id == first.id { 1 } else { 2 };
+            let bytes = fs::read(case.join(&row.preview_path)).unwrap();
+            assert!(
+                bytes == mp4_bytes(seed, 40_000 + seed as usize),
+                "{}",
+                row.id
+            );
+        }
         let _ = fs::remove_dir_all(case);
     }
 }

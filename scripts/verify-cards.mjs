@@ -122,11 +122,16 @@ try {
   let admin = true;
   const asked = [];
   await page.route('**/api/status', async (route) => { const r = await route.fetch(); const json = await r.json(); await route.fulfill({ json: { ...json, card_needs_admin: admin } }); });
-  await page.route('**/api/recover-deleted*', (route) => { asked.push(route.request().url()); admin = false; return route.fulfill({ json: { ok: false, error: '관리자 승인을 받지 못했습니다' } }); });
+  await page.route('**/api/recover-deleted*', (route) => { const url = route.request().url(); if (!/admin=1$/.test(url)) return route.fulfill({ json: { ok: false, needs_admin: true, error: 'Windows 관리자 승인이 필요합니다' } }); asked.push(url); admin = false; return route.fulfill({ json: { ok: false, error: '관리자 승인을 받지 못했습니다' } }); });
   await page.locator('#cardAdminBar').waitFor({ state: 'visible', timeout: 15000 });
   const bar = await page.evaluate(() => { const r = document.getElementById('cardAdminBar').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); return { over: r.bottom > m.top + 1, wide: document.documentElement.scrollWidth > innerWidth, foot: document.getElementById('selectionBar').getBoundingClientRect().bottom <= innerHeight + 1 }; });
   check('f. the offer covers nothing and keeps the page in the window', !bar.over && !bar.wide && bar.foot, JSON.stringify(bar));
   await shot(page, 'card-admin');
+  await page.click('#btnCardAdminLater');
+  check('f. 나중에 hides the offer', await page.locator('#cardAdminBar').isHidden());
+  await page.evaluate(() => { runCaseJob('recover'); }); // the jobs menu's 삭제 영상 찾기
+  await page.locator('#cardAdminBar').waitFor({ state: 'visible', timeout: 15000 });
+  check('f. the menu brings the offer back', true);
   await page.click('#btnCardAdmin');
   await until(async () => asked.length, 10000);
   check('f. approving asks the server with admin=1 and the line goes', asked.length === 1 && /admin=1$/.test(asked[0]) && await page.locator('#cardAdminBar').isHidden(), asked.join());

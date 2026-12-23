@@ -7,8 +7,9 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-/// Device reads are whole blocks at block offsets (a volume handle accepts
-/// only whole sectors).
+/// Device reads are whole pieces at piece offsets (a volume handle accepts
+/// only whole sectors): a short one after a jump, long ones while reading on.
+const JUMP_BLOCK: u64 = 64 * 1024;
 const BLOCK: u64 = 1024 * 1024;
 /// After a failed block, the piece one unreadable spot costs.
 const PIECE: usize = 4096;
@@ -19,7 +20,9 @@ pub struct BlockReader<R> {
     len: u64,
     pos: u64,
     block: Vec<u8>,
-    block_start: Option<u64>,
+    block_start: u64,
+    /// Unreadable parts of `block`, zeroed there.
+    worn: Vec<std::ops::Range<usize>>,
     unreadable: u64,
 }
 
@@ -31,7 +34,8 @@ impl<R: Read + Seek> BlockReader<R> {
             len,
             pos: 0,
             block: Vec::new(),
-            block_start: None,
+            block_start: 0,
+            worn: Vec::new(),
             unreadable: 0,
         }
     }
@@ -44,34 +48,44 @@ impl<R: Read + Seek> BlockReader<R> {
         self.len == 0
     }
 
-    /// Bytes that could not be read and were returned as zeros. A spot read
-    /// twice counts twice.
+    /// Bytes handed out as zeros because the device could not read them. A
+    /// spot handed out twice counts twice, so the difference around a copy
+    /// is what that copy contains.
     pub fn unreadable_bytes(&self) -> u64 {
         self.unreadable
     }
 
-    fn load(&mut self, start: u64) -> io::Result<()> {
-        self.block_start = None;
-        let size = BLOCK.min(self.len - start) as usize;
-        self.block.resize(size, 0);
-        if read_at(&mut self.device, start, &mut self.block).is_err() {
-            let mut failed = 0;
-            for (i, piece) in self.block.chunks_mut(PIECE).enumerate() {
-                if read_at(&mut self.device, start + (i * PIECE) as u64, piece).is_err() {
+    fn load(&mut self) -> io::Result<()> {
+        let reading_on = !self.block.is_empty() && self.pos == self.block_end();
+        let start = self.pos / JUMP_BLOCK * JUMP_BLOCK;
+        let block = if reading_on { BLOCK } else { JUMP_BLOCK };
+        let size = block.min(self.len - start) as usize;
+        self.worn.clear();
+        self.block.clear();
+        let mut data = vec![0u8; size];
+        if read_at(&mut self.device, start, &mut data).is_err() {
+            for (i, piece) in data.chunks_mut(PIECE).enumerate() {
+                let at = i * PIECE;
+                if read_at(&mut self.device, start + at as u64, piece).is_err() {
                     piece.fill(0);
-                    failed += piece.len();
+                    self.worn.push(at..at + piece.len());
                 }
             }
             // Nothing at all: the card is gone, not worn.
-            if failed == size {
+            if self.worn.iter().map(|part| part.len()).sum::<usize>() == size {
+                self.worn.clear();
                 return Err(io::Error::other(format!(
                     "{start} 위치부터 {size}바이트를 전혀 읽지 못했습니다 — 매체가 빠졌거나 고장입니다"
                 )));
             }
-            self.unreadable += failed as u64;
         }
-        self.block_start = Some(start);
+        self.block = data;
+        self.block_start = start;
         Ok(())
+    }
+
+    fn block_end(&self) -> u64 {
+        self.block_start + self.block.len() as u64
     }
 }
 
@@ -85,15 +99,17 @@ impl<R: Read + Seek> Read for BlockReader<R> {
         if self.pos >= self.len || buf.is_empty() {
             return Ok(0);
         }
-        let start = self.pos / BLOCK * BLOCK;
-        if self.block_start != Some(start) {
-            self.load(start)?;
+        if !(self.block_start..self.block_end()).contains(&self.pos) {
+            self.load()?;
         }
-        let from = (self.pos - start) as usize;
-        let n = buf.len().min(self.block.len() - from);
-        buf[..n].copy_from_slice(&self.block[from..from + n]);
-        self.pos += n as u64;
-        Ok(n)
+        let from = (self.pos - self.block_start) as usize;
+        let to = self.block.len().min(from + buf.len());
+        buf[..to - from].copy_from_slice(&self.block[from..to]);
+        for part in &self.worn {
+            self.unreadable += part.end.min(to).saturating_sub(part.start.max(from)) as u64;
+        }
+        self.pos += (to - from) as u64;
+        Ok(to - from)
     }
 }
 
@@ -213,7 +229,7 @@ fn os_error(err: windows::core::Error) -> io::Error {
 }
 
 /// The CLI command [`open_volume_as_admin`] starts with administrator
-/// rights: `open-volume <letter> <pid>`, which ends in [`hand_over`].
+/// rights: `open-volume <letter> <pid> <process start>`, which ends in [`hand_over`].
 pub const HAND_OVER_COMMAND: &str = "open-volume";
 
 /// [`open_volume`] through Windows' administrator prompt. Only a helper gets
@@ -233,8 +249,9 @@ pub fn open_volume_as_admin(letter: char) -> io::Result<BlockReader<std::fs::Fil
 
     let exe = wide(&std::env::current_exe()?.to_string_lossy());
     let args = wide(&format!(
-        "{HAND_OVER_COMMAND} {letter} {}",
-        std::process::id()
+        "{HAND_OVER_COMMAND} {letter} {} {}",
+        std::process::id(),
+        started_at(unsafe { windows::Win32::System::Threading::GetCurrentProcess() })?
     ));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -269,9 +286,10 @@ pub fn open_volume_as_admin(letter: char) -> io::Result<BlockReader<std::fs::Fil
 /// carries a Windows error.
 fn decode_hand_over(code: u32) -> io::Result<usize> {
     match code {
-        0 => Err(io::Error::other(
-            "카드를 여는 과정이 끝까지 실행되지 않았습니다",
-        )),
+        // 0xC…: an NTSTATUS, how Windows ends a crashed process.
+        0 | 0xC000_0000.. => Err(io::Error::other(format!(
+            "카드를 여는 과정이 끝까지 실행되지 않았습니다 (0x{code:X})"
+        ))),
         code if code % 2 == 1 => Err(io::Error::from_raw_os_error((code >> 1) as i32)),
         handle => Ok(handle as usize),
     }
@@ -283,10 +301,10 @@ fn encode_failure(err: &io::Error) -> u32 {
 }
 
 /// Body of `open-volume`: opens the removable drive `letter` for reading in
-/// process `pid`, which must run this same program. Returns the exit code
-/// for [`decode_hand_over`].
+/// process `pid`, which must be the one that started at `started` and run
+/// this same program. Returns the exit code for [`decode_hand_over`].
 #[cfg(windows)]
-pub fn hand_over(letter: char, pid: u32) -> u32 {
+pub fn hand_over(letter: char, pid: u32, started: u64) -> u32 {
     const ERROR_NOT_SUPPORTED: i32 = 50;
     let opened = if is_removable(letter) {
         open_device(letter)
@@ -294,12 +312,22 @@ pub fn hand_over(letter: char, pid: u32) -> u32 {
         Err(io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED))
     };
     opened
-        .and_then(|device| give_to_process(&device, pid))
+        .and_then(|device| give_to_process(&device, pid, started))
         .unwrap_or_else(|err| encode_failure(&err))
 }
 
 #[cfg(windows)]
-fn give_to_process(device: &std::fs::File, pid: u32) -> io::Result<u32> {
+fn started_at(process: windows::Win32::Foundation::HANDLE) -> io::Result<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    unsafe { GetProcessTimes(process, created, exited, kernel, user) }.map_err(os_error)?;
+    Ok(u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime))
+}
+
+#[cfg(windows)]
+fn give_to_process(device: &std::fs::File, pid: u32, started: u64) -> io::Result<u32> {
     use std::os::windows::io::AsRawHandle as _;
     use windows::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, HANDLE,
@@ -326,7 +354,10 @@ fn give_to_process(device: &std::fs::File, pid: u32) -> io::Result<u32> {
     .map_err(os_error)
     .and_then(|()| {
         let asking = std::path::PathBuf::from(String::from_utf16_lossy(&name[..len as usize]));
-        if asking.canonicalize()? != std::env::current_exe()?.canonicalize()? {
+        // The id may belong to a later process by the time it is approved.
+        if started_at(target)? != started
+            || asking.canonicalize()? != std::env::current_exe()?.canonicalize()?
+        {
             return Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32));
         }
         unsafe {
@@ -404,6 +435,13 @@ mod tests {
         bytes[8192..12_288].fill(0);
         assert!(all == bytes, "only the 4 KiB around the spot are lost");
         assert_eq!(reader.unreadable_bytes(), 4096);
+
+        // Another file in the same, still loaded block holds the spot too.
+        reader.seek(SeekFrom::Start(9_000)).unwrap();
+        reader.read_exact(&mut [0; 512]).unwrap();
+        reader.seek(SeekFrom::Start(9_000)).unwrap();
+        reader.read_exact(&mut [0; 512]).unwrap();
+        assert_eq!(reader.unreadable_bytes(), 4096 + 2 * 512);
     }
 
     #[test]
@@ -415,7 +453,9 @@ mod tests {
     #[test]
     fn the_helper_answers_with_a_handle_or_the_reason() {
         assert_eq!(decode_hand_over(0x1a4).unwrap(), 0x1a4);
-        assert!(decode_hand_over(0).is_err(), "a crashed helper");
+        for crashed in [0, 0xC000_0005, 0xC000_013A] {
+            assert!(decode_hand_over(crashed).is_err(), "{crashed:X}");
+        }
         let denied = io::Error::from_raw_os_error(5);
         let answer = decode_hand_over(encode_failure(&denied)).unwrap_err();
         assert_eq!(answer.raw_os_error(), Some(5));
@@ -429,7 +469,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("ft-hand-over-{}", std::process::id()));
         std::fs::write(&path, b"card").unwrap();
         let device = std::fs::File::open(&path).unwrap();
-        let code = give_to_process(&device, std::process::id()).unwrap();
+        let me = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+        let started = started_at(me).unwrap();
+        assert!(give_to_process(&device, std::process::id(), started + 1).is_err());
+        let code = give_to_process(&device, std::process::id(), started).unwrap();
         drop(device);
         let handle = decode_hand_over(code).unwrap();
         let mut given = unsafe { std::fs::File::from_raw_handle(handle as *mut _) };
@@ -443,14 +486,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn only_removable_drives_are_handed_over_and_only_to_this_program() {
-        assert!(decode_hand_over(hand_over('C', std::process::id())).is_err());
+        assert!(decode_hand_over(hand_over('C', std::process::id(), 0)).is_err());
         let mut other = std::process::Command::new("ping")
             .args(["-n", "60", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
-        let refused = give_to_process(&file, other.id()).unwrap_err();
+        let started = {
+            use std::os::windows::io::AsRawHandle as _;
+            started_at(windows::Win32::Foundation::HANDLE(other.as_raw_handle())).unwrap()
+        };
+        let refused = give_to_process(&file, other.id(), started).unwrap_err();
         let _ = other.kill();
         let _ = other.wait();
         assert_eq!(refused.raw_os_error(), Some(5));

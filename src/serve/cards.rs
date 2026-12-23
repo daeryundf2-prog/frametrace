@@ -3,6 +3,7 @@
 //! drive letter. Read-only: volume information and a bounded file count.
 
 use super::*;
+use crate::card_recovery::{Recordings, WALK_MAX_ENTRIES, WALK_MAX_TIME};
 use std::collections::HashMap;
 
 /// One mounted removable volume.
@@ -15,14 +16,6 @@ pub(crate) struct RemovableVolume {
     pub(crate) free_bytes: u64,
 }
 
-/// What one walk over a card found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CardCount {
-    videos: u64,
-    newest_unix: u64,
-    complete: bool,
-}
-
 impl RemovableVolume {
     /// The volume while it stays plugged in.
     fn key(&self) -> String {
@@ -33,9 +26,10 @@ impl RemovableVolume {
     /// the same card with other recordings on it is another id (dashcams
     /// overwrite in a loop, some write one constant serial). Free space is
     /// no part of it: Windows itself writes to a card it mounts.
-    fn id(&self, count: CardCount) -> String {
+    fn id(&self, count: Recordings) -> String {
         let (serial, total) = (self.serial, self.total_bytes);
-        if count.complete {
+        // An empty card has nothing else to be told by.
+        if count.complete && count.videos > 0 {
             format!(
                 "{serial:x}-{total:x}-{}-{}",
                 count.videos, count.newest_unix
@@ -46,12 +40,8 @@ impl RemovableVolume {
     }
 }
 
-/// Bounds of the walk of one card (once per plugging in, on its own thread).
-const CARD_MAX_ENTRIES: usize = 200_000;
-const CARD_MAX_TIME: Duration = Duration::from_secs(20);
-
 /// Volume key → its count, `None` while it is counted.
-type CardCounts = HashMap<String, Option<CardCount>>;
+type CardCounts = HashMap<String, Option<Recordings>>;
 static CARD_COUNTS: Mutex<Option<CardCounts>> = Mutex::new(None);
 
 /// `GET /api/cards` → `{ok, cards: [{id, root, label, total_bytes,
@@ -69,7 +59,7 @@ pub(crate) fn api_cards() -> String {
     };
     for volume in uncounted {
         thread::spawn(move || {
-            let count = count_card(Path::new(&volume.root), CARD_MAX_ENTRIES, CARD_MAX_TIME);
+            let count = Recordings::on(Path::new(&volume.root), WALK_MAX_ENTRIES, WALK_MAX_TIME);
             let mut counts = CARD_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(slot) = counts.get_or_insert_default().get_mut(&volume.key()) {
                 *slot = Some(count);
@@ -106,50 +96,6 @@ fn cards_json(
         }
     }
     (serde_json::json!({ "ok": true, "cards": cards }), uncounted)
-}
-
-/// Counts the videos under `root`. A FrameTrace case folder is not entered:
-/// its clips and proxies are results, not recordings.
-fn count_card(root: &Path, max_entries: usize, max_time: Duration) -> CardCount {
-    let deadline = std::time::Instant::now() + max_time;
-    let mut count = CardCount {
-        videos: 0,
-        newest_unix: 0,
-        complete: true,
-    };
-    let mut entries = 0usize;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        if crate::case_db::case_db_path(&dir).is_file() {
-            continue;
-        }
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in read.flatten() {
-            entries += 1;
-            if entries > max_entries || std::time::Instant::now() > deadline {
-                count.complete = false;
-                return count;
-            }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_file() && super::system::is_video_name(&entry.path()) {
-                count.videos += 1;
-                let modified = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|meta| meta.modified().ok())
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |age| age.as_secs());
-                count.newest_unix = count.newest_unix.max(modified);
-            }
-        }
-    }
-    count
 }
 
 /// Whether FrameTrace runs from that drive or keeps its cases there: a
@@ -257,7 +203,7 @@ mod tests {
         std::fs::create_dir_all(root.join("case/artifacts/clips")).unwrap();
         std::fs::write(root.join("case/db/case.db"), b"x").unwrap();
         std::fs::write(root.join("case/artifacts/clips/c.mp4"), b"x").unwrap();
-        let count = |max| count_card(&root, max, Duration::from_secs(60));
+        let count = |max| Recordings::on(&root, max, Duration::from_secs(60));
 
         let mut card = volume(&root);
         let mut counts = CardCounts::new();
