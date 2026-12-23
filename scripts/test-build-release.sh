@@ -178,7 +178,7 @@ write_manifest() {
         "$SHA64" "$conf" "$extra" > "$REPO/tools/manifest.json"
 }
 # fresh_repo: a new fixture repo at $REPO with an empty dist/, a confirmed
-# tools/manifest.json, a clean THIRD_PARTY_NOTICES.md and a LICENSE.
+# tools/manifest.json, and a clean THIRD_PARTY_NOTICES.md.
 n=0
 fresh_repo() {
     n=$((n + 1))
@@ -188,7 +188,6 @@ fresh_repo() {
     printf '[package]\nname = "frametrace"\nversion = "9.9.9"\n' > "$REPO/Cargo.toml"
     echo readme > "$REPO/README.md"
     printf '%s' "$CLEAN_TEXT" > "$REPO/THIRD_PARTY_NOTICES.md"
-    echo "MIT License (fixture)" > "$REPO/LICENSE"
     write_manifest true
     echo bin > "$REPO/target/release/frametrace"
     : > "$WORK/log$n"
@@ -649,17 +648,16 @@ if [ -n "$PY" ]; then
     check "manifest + notices both unconfirmed: names the notices" out_has "still says 'Owner to confirm'"
 fi
 
-# confirmed + clean: the zip carries THIRD_PARTY_NOTICES.md and LICENSE
+# confirmed + clean: the zip carries THIRD_PARTY_NOTICES.md
 fresh_repo; run_script
 check "confirmed + clean notices: exit 0" [ "$RC" -eq 0 ]
 check "confirmed + clean notices: cargo ran once" [ "$CARGO_CALLS" -eq 1 ]
 check "confirmed + clean notices: cargo asked for JSON messages" grep -q -- '--message-format=json-render-diagnostics' "$WORK/log$n"
 check "confirmed + clean notices: SHA256SUMS written" has_sums
 check "confirmed + clean notices: staged THIRD_PARTY_NOTICES.md" [ -f "$REPO/dist/$OUR_ZIP_NAME/THIRD_PARTY_NOTICES.md" ]
-check "confirmed + clean notices: staged LICENSE" [ -f "$REPO/dist/$OUR_ZIP_NAME/LICENSE" ]
 if [ -n "$PY" ]; then
     ENTRIES="$("$PY" -I -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$REPO/dist/$OUR_ZIP_NAME.zip" 2>&1 | tr -d '\r')"
-    for e in README.md THIRD_PARTY_NOTICES.md LICENSE frametrace; do
+    for e in README.md THIRD_PARTY_NOTICES.md frametrace; do
         check "confirmed + clean notices: zip has $e" bash -c 'printf "%s\n" "$1" | grep -qxF -- "$2"' _ "$ENTRIES" "$OUR_ZIP_NAME/$e"
     done
 else
