@@ -572,6 +572,10 @@ fn c4_cancelled_step_parts_are_swept() {
 /// final name before it is complete; the finished bundle drops the note.
 #[test]
 fn c4_export_bundle_reads_in_progress_until_finished() {
+    // The tests that stamp every running export would stamp this one too.
+    let _serial = super::media::ABANDONED_EXPORTS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let case_dir = temp_case("c4-export");
     let state = bound_state(&case_dir);
     let source = case_dir.join("clip.mp4");
