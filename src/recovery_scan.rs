@@ -549,7 +549,9 @@ fn read_stream_bytes(
 
 /// Structural size of an unallocated hit within `span`: RIFF declares it,
 /// MP4 is walked box by box (only box headers are read). `None` when the
-/// signature has no such rule or the first header does not parse.
+/// signature has no such rule or the first header does not parse, and for an
+/// MP4 without ftyp whose boxes hold no complete file: its frames are then
+/// footage without a header, not a container.
 fn probe_extent(
     read: &dyn Fn(u64, u64) -> Option<Vec<u8>>,
     offset: u64,
@@ -562,8 +564,9 @@ fn probe_extent(
             let declared = u32::from_le_bytes(head.get(4..8)?.try_into().ok()?) as u64 + 8;
             (declared >= 12).then(|| declared.min(span))
         }
-        "mp4-ftyp" => {
+        "mp4-ftyp" | "mp4-moov" | "mp4-mdat" => {
             let mut cursor = 0u64;
+            let (mut moov, mut mdat) = (false, false);
             for _ in 0..64 {
                 if cursor + 8 > span {
                     break;
@@ -586,9 +589,11 @@ fn probe_extent(
                 if size < 8 {
                     break;
                 }
+                moov |= &head[4..8] == b"moov";
+                mdat |= &head[4..8] == b"mdat";
                 cursor = cursor.saturating_add(size);
             }
-            (cursor > 0).then(|| cursor.min(span))
+            (cursor > 0 && (signature == "mp4-ftyp" || (moov && mdat))).then(|| cursor.min(span))
         }
         _ => None,
     }
@@ -605,13 +610,28 @@ struct Counting<'a, R> {
     read: u64,
     reported: u64,
     on_bytes: &'a dyn Fn(u64),
-    frames: crate::frame_carve::FootageScanner,
+    /// Bytes read, on their way to the frame scan's thread.
+    frames: std::sync::mpsc::SyncSender<Vec<u8>>,
+    pending: Vec<u8>,
+}
+
+/// Bytes handed to the frame scan at a time.
+const FRAME_BATCH: usize = 1024 * 1024;
+
+impl<R> Counting<'_, R> {
+    /// Fails only when the frame scan crashed, which its join reports.
+    fn hand_on(&mut self) {
+        let _ = self.frames.send(std::mem::take(&mut self.pending));
+    }
 }
 
 impl<R: Read> Read for Counting<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let read = self.inner.read(buf)?;
-        self.frames.feed(&buf[..read]);
+        self.pending.extend_from_slice(&buf[..read]);
+        if self.pending.len() >= FRAME_BATCH || read == 0 {
+            self.hand_on();
+        }
         self.read += read as u64;
         if self.read - self.reported >= 64 * 1024 * 1024 || read == 0 {
             self.reported = self.read;
@@ -629,33 +649,49 @@ struct RegionScan {
     hit_cap: bool,
 }
 
-/// Signature scan + frame-run scan of one stream in a single read.
+/// Signature scan + frame-run scan of one stream in a single read, side by
+/// side: together they must keep up with a card reader.
 fn scan_region(
     reader: impl Read,
     avcc: Option<crate::video_repair::AvccProbe>,
     on_bytes: &dyn Fn(u64),
 ) -> Result<RegionScan, String> {
-    let mut counting = Counting {
-        inner: BufReader::with_capacity(4 * 1024 * 1024, reader),
-        read: 0,
-        reported: 0,
-        on_bytes,
-        frames: crate::frame_carve::FootageScanner::new(avcc, 0),
-    };
-    let hits = crate::carve::find_video_signatures_in(&mut counting, MAX_HITS)?;
-    // The signature scan stops at its hit cap; the frame scan reads on.
-    let mut rest = vec![0u8; 4 * 1024 * 1024];
-    while counting
-        .read(&mut rest)
-        .map_err(|err| format!("failed to read the scan stream: {err}"))?
-        > 0
-    {}
-    let hit_cap = hits.len() >= MAX_HITS;
-    Ok(RegionScan {
-        hits,
-        stream_bytes: counting.read,
-        frames: counting.frames.finish(),
-        hit_cap,
+    std::thread::scope(|scope| {
+        let (frames, batches) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let frames_found = scope.spawn(move || {
+            let mut scanner = crate::frame_carve::FootageScanner::new(avcc, 0);
+            for batch in batches {
+                scanner.feed(&batch);
+            }
+            scanner.finish()
+        });
+        let mut counting = Counting {
+            inner: BufReader::with_capacity(4 * 1024 * 1024, reader),
+            read: 0,
+            reported: 0,
+            on_bytes,
+            frames,
+            pending: Vec::new(),
+        };
+        let hits = crate::carve::find_video_signatures_in(&mut counting, MAX_HITS)?;
+        // The signature scan stops at its hit cap; the frame scan reads on.
+        let mut rest = vec![0u8; 4 * 1024 * 1024];
+        while counting
+            .read(&mut rest)
+            .map_err(|err| format!("failed to read the scan stream: {err}"))?
+            > 0
+        {}
+        let hit_cap = hits.len() >= MAX_HITS;
+        let stream_bytes = counting.read;
+        drop(counting);
+        Ok(RegionScan {
+            hits,
+            stream_bytes,
+            frames: frames_found
+                .join()
+                .map_err(|_| "the frame scan crashed".to_string())?,
+            hit_cap,
+        })
     })
 }
 
@@ -743,7 +779,7 @@ impl Region<'_> {
 #[allow(clippy::too_many_arguments)]
 fn add_region_candidates(
     target: &ImageTarget,
-    offset_arg: &str,
+    read: &dyn Fn(u64, u64) -> Option<Vec<u8>>,
     unit: u64,
     region: &Region<'_>,
     scan: &RegionScan,
@@ -798,7 +834,12 @@ fn add_region_candidates(
             covered.push((hit.offset, hit.offset + candidates[*at].size_bytes));
             continue;
         }
-        if excluded(address) {
+        // A start code inside a container is that container's payload.
+        let inside_container = hit.signature.ends_with("annexb")
+            && covered
+                .iter()
+                .any(|(start, end)| hit.offset >= *start && hit.offset < *end);
+        if inside_container || excluded(address) {
             continue;
         }
         let next = boundaries
@@ -810,14 +851,10 @@ fn add_region_candidates(
         // The container's own structure (RIFF size, MP4 box chain) bounds
         // it far tighter than the next signature: shown as the size, and
         // what is read out on playback.
-        let probed = probe_extent(
-            &|offset, len| {
-                read_stream_bytes(&target.image, offset_arg, region.runs, unit, offset, len)
-            },
-            hit.offset,
-            &hit.signature,
-            span,
-        );
+        let probed = probe_extent(read, hit.offset, &hit.signature, span);
+        if probed.is_none() && matches!(hit.signature.as_str(), "mp4-moov" | "mp4-mdat") {
+            continue;
+        }
         let size = probed.unwrap_or(span);
         if size < MIN_CARVE_SPAN {
             continue;
@@ -923,7 +960,7 @@ fn add_region_candidates(
             header_ok: None,
             preview_path: format!("{}/{name}", region.preview_dir),
             note: format!(
-                "{} 헤더 없이 남은 {what} 구간 — 영상 {}프레임; 재생하면 같은 카드의 정상 영상 헤더로 다시 묶습니다{}",
+                "{} 헤더 없이 남은 {what} 구간 — 영상 {}프레임; 재생용 파일로 다시 묶습니다{}",
                 region.label,
                 run.video_frames,
                 owner_note(run.start)
@@ -1335,6 +1372,7 @@ fn scan_deleted_native(
         )
     })?;
     let (candidates, scan) = native_candidates(
+        case_dir,
         &mut volume,
         &target.image,
         target.offset,
@@ -1356,6 +1394,7 @@ fn scan_deleted_native(
 /// The deleted / lost video entries of an open volume as candidate rows;
 /// counts them into `summary`.
 pub(crate) fn native_candidates<R: Read + std::io::Seek>(
+    case_dir: &Path,
     volume: &mut crate::fatfs::Volume<R>,
     image: &str,
     partition_offset: u64,
@@ -1364,19 +1403,19 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
 ) -> Result<(Vec<RecoveryCandidate>, crate::fatfs::Scan), String> {
     let kind = volume.kind();
     let unit = volume.cluster_bytes();
-    let scan = volume
-        .scan(&mut |done, total| {
-            if let Some(progress) = progress {
-                progress(done, total);
-            }
-        })
-        .map_err(|err| format!("{}: {err}", image))?;
+    let (scan, free, region) =
+        scan_free_space(case_dir, volume, progress).map_err(|err| format!("{}: {err}", image))?;
     summary.unallocated_bytes = scan.free_clusters * unit;
     for limit in &scan.limits {
         summary.warnings.push(format!("리더 한계: {limit}"));
     }
 
+    let base = partition_offset * 512;
     let mut candidates = Vec::new();
+    let mut entry_by_first = HashMap::new();
+    // Bytes known to belong to an entry. An assumed layout proves nothing:
+    // another video starting inside it stays a candidate of its own.
+    let mut entry_units = Vec::new();
     for entry in &scan.entries {
         let extension = extension_of(&entry.name);
         let video = crate::tsk::path_has_video_extension(&entry.name);
@@ -1446,6 +1485,15 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             _ => layout.runs.clone(),
         };
         let note = native_note(entry, &layout, grade, header, sniffed, kind);
+        if let Some((start, _)) = byte_runs.first() {
+            entry_by_first.insert((start - base) / SECTOR, candidates.len());
+        }
+        if layout.exact {
+            entry_units.extend(byte_runs.iter().flat_map(|(start, bytes)| {
+                let first = (start - base) / SECTOR;
+                first..first + bytes.div_ceil(SECTOR)
+            }));
+        }
         candidates.push(RecoveryCandidate {
             kind: ROW_KIND.to_string(),
             id: format!("fat:{slot}"),
@@ -1474,7 +1522,117 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             times: Some(entry.times.clone()),
         });
     }
+
+    if region.hit_cap {
+        summary.warnings.push(format!(
+            "빈 영역에서 시그니처가 {MAX_HITS}개를 넘어 시그니처 스캔을 멈췄습니다 — 이후 영역은 프레임 구간 스캔만 했습니다"
+        ));
+    }
+    entry_units.sort_unstable();
+    let entry_units = UnitRuns::from_sorted(entry_units);
+    let entries = candidates.len();
+    let bytes_at = |offset: u64, len: u64| -> Vec<(u64, u64)> {
+        let intra = offset % SECTOR;
+        let units = (intra + len).div_ceil(SECTOR);
+        let runs = free
+            .physical(offset / SECTOR, units)
+            .into_iter()
+            .map(|(address, count)| (base + address * SECTOR, count * SECTOR))
+            .collect::<Vec<_>>();
+        window_runs(runs, intra, len)
+    };
+    let reader = std::cell::RefCell::new(volume);
+    add_region_candidates(
+        &ImageTarget {
+            image: image.to_string(),
+            offset: partition_offset,
+        },
+        &|offset, len| {
+            let mut out = Vec::new();
+            let mut volume = reader.borrow_mut();
+            volume.copy_runs(&bytes_at(offset, len), &mut out).ok()?;
+            Some(out)
+        },
+        SECTOR,
+        &Region {
+            stream: STREAM_UNALLOCATED,
+            runs: &free,
+            owners: &[],
+            preview_dir: PREVIEW_UNALLOCATED,
+            prefix: "u",
+            label: "빈 영역",
+        },
+        &region,
+        &|address| entry_units.contains(address),
+        Some(&entry_by_first),
+        &mut candidates,
+        summary,
+    );
+    for row in &mut candidates[entries..] {
+        row.byte_runs = bytes_at(row.stream_offset.unwrap_or(0), row.size_bytes);
+    }
     Ok((candidates, scan))
+}
+
+/// Unit of the built-in reader's free-space addresses.
+const SECTOR: u64 = 512;
+
+/// The part of `runs` that holds `len` bytes after the first `skip`.
+fn window_runs(mut runs: Vec<(u64, u64)>, skip: u64, len: u64) -> Vec<(u64, u64)> {
+    if let Some((start, bytes)) = runs.first_mut() {
+        *start += skip;
+        *bytes -= skip;
+    }
+    trim_runs(&runs, len)
+}
+
+/// Walks the volume and searches its free space for video in the same read:
+/// a card is read once, not twice.
+fn scan_free_space<R: Read + std::io::Seek>(
+    case_dir: &Path,
+    volume: &mut crate::fatfs::Volume<R>,
+    progress: Option<&ScanProgress<'_>>,
+) -> Result<(crate::fatfs::Scan, UnitRuns, RegionScan), String> {
+    let base = volume.base();
+    let probe = crate::video_repair::reference_config(case_dir)
+        .map(|(config, _)| crate::video_repair::AvccProbe::new(&config));
+    let (output, mut input) =
+        std::io::pipe().map_err(|err| format!("failed to start the video search: {err}"))?;
+    let mut free = UnitRuns::default();
+    let (scan, region) = std::thread::scope(|scope| {
+        let search = scope.spawn(move || scan_region(output, probe, &|_| {}));
+        let scan = volume.scan(
+            &mut |done, total| {
+                if let Some(progress) = progress {
+                    progress(done, total);
+                }
+            },
+            &mut |offset, bytes| {
+                let (first, count) = ((offset - base) / SECTOR, bytes.len() as u64 / SECTOR);
+                match free.runs.last_mut() {
+                    Some((start, run)) if *start + *run == first => *run += count,
+                    _ => free.runs.push((first, count)),
+                }
+                // Fails only when the search ended early; its error is
+                // reported below.
+                let _ = input.write_all(bytes);
+            },
+        );
+        drop(input);
+        let region = search
+            .join()
+            .unwrap_or_else(|_| Err("the video search of the free space crashed".to_string()));
+        (scan, region)
+    });
+    let (scan, region) = (scan?, region?);
+    if region.stream_bytes != free.total() * SECTOR {
+        return Err(format!(
+            "빈 영역 {} B 중 {} B만 검사했습니다",
+            free.total() * SECTOR,
+            region.stream_bytes
+        ));
+    }
+    Ok((scan, free, region))
 }
 
 /// Writes the rows of [`native_candidates`] and the scan's audit event.
@@ -1489,7 +1647,7 @@ pub(crate) fn publish_native<R: Read + std::io::Seek>(
 ) -> Result<(), String> {
     let unit = volume.cluster_bytes();
     summary.warnings.push(format!(
-        "Sleuth Kit 없이 내장 {} 리더로 디렉터리 엔트리만 찾았습니다 — 빈 영역 시그니처 스캔·프레임 구간 스캔·할당 파일 꼬리 스캔은 하지 않았습니다",
+        "Sleuth Kit 없이 내장 {} 리더로 디렉터리 엔트리와 빈 영역을 찾았습니다 — 할당 파일 꼬리 스캔은 하지 않았습니다",
         volume.kind().label()
     ));
     let candidates_path = write_candidates(case_dir, scanned_unix, candidates)?;
@@ -1497,7 +1655,7 @@ pub(crate) fn publish_native<R: Read + std::io::Seek>(
     crate::tsk::append_tsk_audit(
         case_dir,
         &format!(
-            "{{\"schema_version\":1,\"event\":\"recovery-scan\",\"backend\":\"fat-native\",\"filesystem\":\"{}\",\"scanned_unix\":{scanned_unix},\"image_path\":\"{}\",\"partition_offset\":{},\"unit_bytes\":{unit},\"unallocated_bytes\":{},\"deleted_entries\":{},\"intact\":{},\"partial\":{},\"overwritten\":{},\"unknown\":{},\"directories\":{},\"orphan_directories\":{},\"live_files\":{},\"carved_candidates\":0,\"frame_runs\":0,\"tail_files\":0,\"tail_bytes\":0,\"tail_candidates\":0,\"candidates_path\":\"{}\",\"reader_limits\":{},\"warnings\":{}}}",
+            "{{\"schema_version\":1,\"event\":\"recovery-scan\",\"backend\":\"fat-native\",\"filesystem\":\"{}\",\"scanned_unix\":{scanned_unix},\"image_path\":\"{}\",\"partition_offset\":{},\"unit_bytes\":{unit},\"unallocated_bytes\":{},\"deleted_entries\":{},\"intact\":{},\"partial\":{},\"overwritten\":{},\"unknown\":{},\"directories\":{},\"orphan_directories\":{},\"live_files\":{},\"carved_candidates\":{},\"frame_runs\":{},\"tail_files\":0,\"tail_bytes\":0,\"tail_candidates\":0,\"candidates_path\":\"{}\",\"reader_limits\":{},\"warnings\":{}}}",
             volume.kind().label(),
             json_escape(image),
             partition_offset,
@@ -1510,6 +1668,8 @@ pub(crate) fn publish_native<R: Read + std::io::Seek>(
             scan.directories,
             scan.orphan_dirs,
             scan.live_files,
+            summary.carved,
+            summary.frame_runs,
             json_escape(&candidates_path.to_string_lossy()),
             crate::audit::json_string_array(&scan.limits),
             crate::audit::json_string_array(&summary.warnings),
@@ -1785,7 +1945,7 @@ fn scan_deleted_tsk(
         };
         add_region_candidates(
             &target,
-            &offset_arg,
+            &|offset, len| read_stream_bytes(&target.image, &offset_arg, &free, unit, offset, len),
             unit,
             &unallocated,
             &region,
@@ -1828,7 +1988,9 @@ fn scan_deleted_tsk(
         };
         add_region_candidates(
             &target,
-            &offset_arg,
+            &|offset, len| {
+                read_stream_bytes(&target.image, &offset_arg, &tails.runs, unit, offset, len)
+            },
             unit,
             &region,
             &tail_scan,
@@ -1990,6 +2152,15 @@ fn read_fat_entry(
             candidate.grade, candidate.note
         ));
     }
+    let mut image = open_image(candidate)?;
+    publish_fat_entry(case_dir, candidate, target, &mut |sink| {
+        crate::fatfs::copy_runs(&mut image, &candidate.byte_runs, sink).map(|written| (written, 0))
+    })
+}
+
+/// The image a candidate of the built-in reader is read from. A card is
+/// not read again: what matters was read out while it was plugged in.
+fn open_image(candidate: &RecoveryCandidate) -> Result<fs::File, String> {
     if candidate
         .image_path
         .starts_with(crate::card_recovery::CARD_PREFIX)
@@ -1999,11 +2170,8 @@ fn read_fat_entry(
                 .to_string(),
         );
     }
-    let mut image = fs::File::open(&candidate.image_path)
-        .map_err(|err| format!("failed to open {}: {err}", candidate.image_path))?;
-    publish_fat_entry(case_dir, candidate, target, &mut |sink| {
-        crate::fatfs::copy_runs(&mut image, &candidate.byte_runs, sink).map(|written| (written, 0))
-    })
+    fs::File::open(&candidate.image_path)
+        .map_err(|err| format!("failed to open {}: {err}", candidate.image_path))
 }
 
 /// Copies an entry's bytes to the sink; answers `(bytes written, of them
@@ -2120,6 +2288,90 @@ impl<W: Write> Window<W> {
     }
 }
 
+/// Streams `(address, count)` units into the sink; answers how many of the
+/// bytes were unreadable and zeroed.
+type ReadUnits<'a> =
+    dyn FnMut(u64, u64, &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<u64, String> + 'a;
+
+/// Where the units of a free-space candidate are.
+struct UnitSpan {
+    unit: u64,
+    /// Bytes to skip in the first unit.
+    intra: u64,
+    runs: Vec<(u64, u64)>,
+    /// `blkcat` version, `None` for the built-in reader.
+    tool: Option<String>,
+}
+
+/// A sink closure as a writer.
+struct Feed<'a>(&'a mut dyn FnMut(&[u8]) -> std::io::Result<()>);
+
+impl Write for Feed<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        (self.0)(bytes).map(|()| bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reads a free-space candidate of the built-in reader out with `copy`
+/// (which copies `(byte offset, bytes)` runs, see [`CopyEntry`]).
+pub(crate) fn read_native_region(
+    case_dir: &Path,
+    candidate: &RecoveryCandidate,
+    target: &Path,
+    copy: &mut CopyRuns<'_>,
+) -> Result<(), String> {
+    let span = UnitSpan {
+        unit: 1,
+        intra: 0,
+        runs: candidate.byte_runs.clone(),
+        tool: None,
+    };
+    publish_region(
+        case_dir,
+        candidate,
+        target,
+        &span,
+        &mut |at, count, sink| {
+            copy(&[(at, count)], &mut Feed(sink)).map(|(_, unreadable)| unreadable)
+        },
+    )
+}
+
+/// Reads the bytes of a headerless frame run out as they are, to `.raw`
+/// next to `target`.
+pub(crate) fn read_native_frames(
+    case_dir: &Path,
+    candidate: &RecoveryCandidate,
+    target: &Path,
+    copy: &mut CopyRuns<'_>,
+) -> Result<(), String> {
+    let raw = target.with_extension("raw");
+    if raw.is_file() {
+        return Ok(());
+    }
+    let as_read = RecoveryCandidate {
+        signature: Some("frame-run".to_string()),
+        ..candidate.clone()
+    };
+    read_native_region(case_dir, &as_read, &raw, copy)
+}
+
+/// Copies byte runs to the sink; answers like [`CopyEntry`].
+pub(crate) type CopyRuns<'a> =
+    dyn FnMut(&[(u64, u64)], &mut dyn Write) -> Result<(u64, u64), String> + 'a;
+
+/// How a headerless frame run is rebuilt (`None`: the candidate is a file).
+pub(crate) fn frame_kind(candidate: &RecoveryCandidate) -> Option<crate::frame_carve::RunKind> {
+    match candidate.signature.as_deref() {
+        Some("avi-frames") => Some(crate::frame_carve::RunKind::AviChunks),
+        Some("h264-frames") => Some(crate::frame_carve::RunKind::AvccNals),
+        _ => None,
+    }
+}
+
 /// Streams `count` units from `address` (blkcat) into `sink`.
 fn blkcat_into(
     map: &UnallocMap,
@@ -2162,22 +2414,21 @@ fn blkcat_into(
 /// An AVI candidate read in 16 MiB steps until its chunk chain breaks:
 /// `(bytes read, where the intact chain ends)`.
 fn read_avi_chain(
-    map: &UnallocMap,
-    runs: &[(u64, u64)],
-    intra: u64,
+    span: &UnitSpan,
     limit: u64,
+    read: &mut ReadUnits<'_>,
 ) -> Result<(Vec<u8>, usize), String> {
-    let step = (16 * 1024 * 1024 / map.unit_bytes).max(1);
+    let step = (16 * 1024 * 1024 / span.unit).max(1);
     let mut window = Window {
         inner: Vec::new(),
-        skip: intra,
+        skip: span.intra,
         limit,
     };
-    for &(address, count) in runs {
+    for &(address, count) in &span.runs {
         let mut offset = 0;
         while offset < count {
             let take = (count - offset).min(step);
-            blkcat_into(map, address + offset, take, &mut |bytes| window.feed(bytes))?;
+            read(address + offset, take, &mut |bytes| window.feed(bytes))?;
             offset += take;
             if let Some(end) = crate::video_repair::avi_data_end(&window.inner, false) {
                 return Ok((window.inner, end));
@@ -2199,12 +2450,7 @@ fn read_unallocated(
     // A headerless frame run: its bytes are read out as they are (the
     // evidence, `.raw`), then rebuilt into a playable file with a healthy
     // video's header at `target`.
-    let frame_kind = match candidate.signature.as_deref() {
-        Some("avi-frames") => Some(crate::frame_carve::RunKind::AviChunks),
-        Some("h264-frames") => Some(crate::frame_carve::RunKind::AvccNals),
-        _ => None,
-    };
-    if let Some(kind) = frame_kind {
+    if let Some(kind) = frame_kind(candidate) {
         let raw = target.with_extension("raw");
         if !raw.is_file() {
             let as_read = RecoveryCandidate {
@@ -2214,6 +2460,12 @@ fn read_unallocated(
             read_unallocated(case_dir, &as_read, &raw)?;
         }
         return crate::video_repair::rebuild_frames(case_dir, &raw, kind, target).map(|_| ());
+    }
+    if !candidate.byte_runs.is_empty() {
+        let mut image = open_image(candidate)?;
+        return read_native_region(case_dir, candidate, target, &mut |runs, sink| {
+            crate::fatfs::copy_runs(&mut image, runs, sink).map(|written| (written, 0))
+        });
     }
     let map_path = newest_named(case_dir, map_prefix(&candidate.stream), ".json")
         .ok_or_else(|| format!("the {} map of the scan is missing", candidate.stream))?;
@@ -2228,8 +2480,40 @@ fn read_unallocated(
     let unit = map.unit_bytes;
     let intra = stream_offset % unit;
     let units = (intra + candidate.size_bytes).div_ceil(unit);
-    let runs = map.runs.physical(stream_offset / unit, units);
+    let span = UnitSpan {
+        unit,
+        intra,
+        runs: map.runs.physical(stream_offset / unit, units),
+        tool: Some(crate::tsk::tsk_command_version("blkcat", &["blkcat"])),
+    };
+    publish_region(
+        case_dir,
+        candidate,
+        target,
+        &span,
+        &mut |address, count, sink| blkcat_into(&map, address, count, sink).map(|()| 0),
+    )
+}
 
+/// Reads the units of `span` for `candidate`, ends them where its structure
+/// ends, publishes them under `target` and logs a `recover-unallocated`
+/// event.
+fn publish_region(
+    case_dir: &Path,
+    candidate: &RecoveryCandidate,
+    target: &Path,
+    span: &UnitSpan,
+    read: &mut ReadUnits<'_>,
+) -> Result<(), String> {
+    let mut unreadable = 0u64;
+    let mut read = |address: u64,
+                    count: u64,
+                    sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>|
+     -> Result<u64, String> {
+        let zeroed = read(address, count, sink)?;
+        unreadable += zeroed;
+        Ok(zeroed)
+    };
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
@@ -2245,7 +2529,7 @@ fn read_unallocated(
     let copied = if signature == "riff-avi" {
         // A cut-off AVI declares no usable size: read 16 MiB at a time
         // and stop where its chunk chain breaks, not at the span's end.
-        read_avi_chain(&map, &runs, intra, candidate.size_bytes).and_then(|(bytes, end)| {
+        read_avi_chain(span, candidate.size_bytes, &mut read).and_then(|(bytes, end)| {
             let mut file = file;
             file.write_all(&bytes[..end])
                 .map_err(|err| format!("write failed: {err}"))?;
@@ -2260,13 +2544,14 @@ fn read_unallocated(
     } else {
         let mut window = Window {
             inner: std::io::BufWriter::with_capacity(1024 * 1024, file),
-            skip: intra,
+            skip: span.intra,
             limit: candidate.size_bytes,
         };
-        let streamed = runs
+        let streamed = span
+            .runs
             .iter()
             .try_for_each(|&(address, count)| {
-                blkcat_into(&map, address, count, &mut |bytes| window.feed(bytes))
+                read(address, count, &mut |bytes| window.feed(bytes)).map(|_| ())
             })
             .and_then(|()| {
                 window
@@ -2311,24 +2596,27 @@ fn read_unallocated(
             return Err(err);
         }
     }
-    let used: Vec<String> = runs
+    let used: Vec<String> = span
+        .runs
         .iter()
         .map(|(address, count)| format!("[{address},{count}]"))
         .collect();
     crate::tsk::append_tsk_audit(
         case_dir,
         &format!(
-            "{{\"schema_version\":1,\"event\":\"recover-unallocated\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",\"partition_offset\":{},\"unit_bytes\":{unit},\"stream_offset\":{stream_offset},\"image_offset\":{},\"unit_runs\":[{}],\"read_bytes\":{available},\"size_bytes\":{extent},\"signature\":\"{}\",\"boundary_note\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\",\"blkcat_version\":\"{}\"}}",
+            "{{\"schema_version\":1,\"event\":\"recover-unallocated\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",\"partition_offset\":{},\"unit_bytes\":{},\"stream_offset\":{},\"image_offset\":{},\"unit_runs\":[{}],\"read_bytes\":{available},\"unreadable_bytes\":{unreadable},\"size_bytes\":{extent},\"signature\":\"{}\",\"boundary_note\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\",\"blkcat_version\":{}}}",
             now_unix()?,
             json_escape(&candidate.id),
-            json_escape(&map.image_path),
-            map.partition_offset,
+            json_escape(&candidate.image_path),
+            candidate.partition_offset,
+            span.unit,
+            candidate.stream_offset.unwrap_or(0),
             candidate.image_offset,
             used.join(","),
             json_escape(&signature),
             json_escape(&boundary_note),
             json_escape(&target.to_string_lossy()),
-            json_escape(&crate::tsk::tsk_command_version("blkcat", &["blkcat"])),
+            crate::audit::optional_string(span.tool.as_deref()),
         ),
     )
 }

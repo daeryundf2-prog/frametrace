@@ -837,6 +837,19 @@ impl AvccProbe {
         self.hevc
     }
 
+    /// First offset in `data` where a unit may start: a length up to 16 MiB
+    /// that is not 0, and a clear forbidden bit.
+    pub(crate) fn find_start(&self, data: &[u8]) -> Option<usize> {
+        if self.n != 4 {
+            return (!data.is_empty()).then_some(0);
+        }
+        data.windows(5).position(|head| {
+            head[0] <= 1
+                && head[4] & 0x80 == 0
+                && (head[0] == 1 || head[1] | head[2] | head[3] != 0)
+        })
+    }
+
     /// `frame_num` of the slice unit at `head` (H.264 only).
     pub(crate) fn order(&self, head: &[u8]) -> Option<u32> {
         let nal = head.get(self.n..)?;
@@ -1525,13 +1538,18 @@ fn repair_mp4(
             configs.push((config, Some((reference, sha))));
         }
     }
-    // Last, because its frame rate is only assumed.
-    if let Some(inband) = (start..end).find_map(|at| inband_config(&data[at..end]))
-        && !configs
+    // The parameter sets inside the stream are its own; another camera's may
+    // decode it wrongly. A reference that has the same ones also knows the
+    // frame rate, which the stream alone does not tell.
+    if let Some(inband) = (start..end).find_map(|at| inband_config(&data[at..end])) {
+        let same = configs
             .iter()
-            .any(|(known, _)| known.parameter_sets == inband.parameter_sets)
-    {
-        configs.push((inband, None));
+            .position(|(known, _)| known.parameter_sets == inband.parameter_sets);
+        let best = match same {
+            Some(at) => configs.remove(at),
+            None => (inband, None),
+        };
+        configs.insert(usize::from(own.is_some() && same != Some(0)), best);
     }
     if configs.is_empty() {
         return Err(

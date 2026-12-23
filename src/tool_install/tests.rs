@@ -2904,6 +2904,18 @@ mod windows_installs {
         std::fs::write(&module, b"print('lens')").unwrap();
         let exe = venv.join("Scripts").join("held.exe");
         std::fs::copy(archive::system32_tool("cmd.exe").unwrap(), &exe).unwrap();
+        // Windows takes and lets go of a program file in its own time.
+        let wait_until_in_use = |wanted: bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while super::image_in_use_under(&venv) != wanted {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "in use stays {}",
+                    !wanted
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
         let mut command = std::process::Command::new(&exe);
         command
             .args(["/d", "/q", "/k"])
@@ -2911,7 +2923,7 @@ mod windows_installs {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let running = Running(command.spawn().unwrap());
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        wait_until_in_use(true);
 
         let again = python();
         let err = pip::install_pip(&tool, &req, &dirs, &again, &Progress::default()).unwrap_err();
@@ -2943,7 +2955,7 @@ mod windows_installs {
         assert_eq!(line["code"], "busy");
 
         drop(running);
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        wait_until_in_use(false);
         pip::install_pip(&tool, &req, &dirs, &python(), &Progress::default()).unwrap();
         assert!(!module.exists(), "rebuilt once nothing runs from it");
         let _ = std::fs::remove_dir_all(base);

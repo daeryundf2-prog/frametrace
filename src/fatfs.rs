@@ -940,6 +940,11 @@ impl<R: Read + Seek> Volume<R> {
         &self.reader
     }
 
+    /// Reader offset of the volume's first byte.
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
     pub fn kind(&self) -> FsKind {
         self.kind
     }
@@ -1460,8 +1465,13 @@ impl<R: Read + Seek> Volume<R> {
     /// Walks the directory tree from the root (live and deleted folders),
     /// then every free cluster not reached by it for directory remnants
     /// (formatted card, deleted folders whose entries are gone).
-    /// `progress(done, total)` counts clusters examined.
-    pub fn scan(&mut self, progress: &mut dyn FnMut(u64, u64)) -> Res<Scan> {
+    /// `progress(done, total)` counts clusters examined. `free` is handed
+    /// the free space in ascending order as `(reader offset, bytes)`.
+    pub fn scan(
+        &mut self,
+        progress: &mut dyn FnMut(u64, u64),
+        free: &mut dyn FnMut(u64, &[u8]),
+    ) -> Res<Scan> {
         let mut scan = Scan::default();
         let mut state = WalkState::default();
         let root = self.root_cluster;
@@ -1482,13 +1492,10 @@ impl<R: Read + Seek> Volume<R> {
         let per_chunk = (FREE_CHUNK / self.cluster_bytes).max(1);
         let mut index = 0u64;
         let mut orphan_limited = false;
-        while index < total && !state.entry_limited {
+        while index < total {
             let run_end = (index + per_chunk).min(total);
-            // Skip clusters that are allocated or already parsed.
-            let first_free = (index..run_end).find(|i| {
-                let cluster = (*i + 2) as u32;
-                self.is_allocated(cluster) == Some(false) && !state.visited.contains(&cluster)
-            });
+            let first_free =
+                (index..run_end).find(|i| self.is_allocated((*i + 2) as u32) == Some(false));
             let Some(first) = first_free else {
                 examined += run_end - index;
                 index = run_end;
@@ -1508,7 +1515,12 @@ impl<R: Read + Seek> Volume<R> {
             let mut data = vec![0u8; bytes as usize];
             let volume_offset = self.cluster_offset(offset).expect("data cluster") - self.base;
             self.read_into(volume_offset, &mut data)?;
+            free(volume_offset + self.base, &data);
             for slot in 0..count {
+                // Past a limit only `free` still needs the bytes.
+                if orphan_limited || state.entry_limited {
+                    break;
+                }
                 let cluster = offset + slot as u32;
                 if state.visited.contains(&cluster) {
                     continue;
@@ -1532,14 +1544,8 @@ impl<R: Read + Seek> Volume<R> {
                     lost: true,
                 });
                 self.walk(&mut state, &mut scan)?;
-                if state.entry_limited {
-                    break;
-                }
             }
             progress(examined, total);
-            if orphan_limited {
-                break;
-            }
         }
         scan.free_clusters = self.free_clusters();
         if state.depth_limited {

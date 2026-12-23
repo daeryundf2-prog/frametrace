@@ -768,7 +768,7 @@ pub fn carve_file(
             copy_range(&source_path, hit.offset, size_bytes, &output_path)
                 .map_err(|err| format!("failed to carve {}: {err}", output_path.display()))?;
             let sha256 = audit::digest_file(&output_path)?;
-            let duplicate_of = first_by_hash.get(&sha256.to_ascii_lowercase()).cloned();
+            let duplicate_of = first_by_hash.get(&sha256).cloned();
             if duplicate_of.is_none() {
                 first_by_hash.insert(sha256.clone(), id.clone());
             }
@@ -810,7 +810,7 @@ pub fn carve_file(
     }
     if total_bytes_limit_reached {
         warnings.push(format!(
-            "total output limit of {} bytes reached after {} artifact(s) ({} bytes): {} candidate(s) were found but not carved; rerun with a higher --max-total-bytes (or a narrower --scan-length window) to carve them",
+            "total output limit of {} bytes reached after {} artifact(s) ({} bytes): {} candidate(s) were found but not carved; footage without a header was not looked for; rerun with a higher --max-total-bytes (or a narrower --scan-length window) to carve them",
             options.max_total_bytes,
             artifacts.len(),
             carved_bytes,

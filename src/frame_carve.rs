@@ -21,6 +21,8 @@ use crate::video_repair::{AvccProbe, INBAND_PEEK, VideoConfig, inband_config};
 
 /// Video frames a run needs before it is reported (~1 s at 30 fps).
 pub const MIN_VIDEO_FRAMES: u64 = 30;
+/// Bytes a chain may take to reach them; they are held in memory until then.
+const MAX_UNPROVEN_BYTES: u64 = 128 * 1024 * 1024;
 /// Largest AVI chunk accepted (a 4K I-frame stays well below).
 const MAX_AVI_CHUNK: u64 = 8 * 1024 * 1024;
 
@@ -77,8 +79,9 @@ impl FrameRun {
 trait UnitCheck {
     /// Bytes needed from a unit's first byte to judge it.
     fn peek(&self) -> usize;
-    /// Positions tried while searching advance by this much.
-    fn step(&self) -> u64;
+    /// First offset in `data` where a unit may start, by a cheap test that
+    /// holds for every unit [`UnitCheck::unit`] accepts.
+    fn find_start(&self, data: &[u8]) -> Option<usize>;
     fn kind(&self) -> RunKind;
     /// NAL runs: whether the configuration is H.265.
     fn hevc(&self) -> bool {
@@ -106,10 +109,12 @@ impl UnitCheck for AviCheck {
     fn peek(&self) -> usize {
         8
     }
-    fn step(&self) -> u64 {
-        // Chunks are word aligned within their file, but a scan region can
-        // start anywhere (a file's tail), so every offset is tried.
-        1
+    /// Chunks are word aligned within their file, but a scan region can
+    /// start anywhere (a file's tail), so every offset is tried.
+    fn find_start(&self, data: &[u8]) -> Option<usize> {
+        data.windows(4).position(|id| {
+            matches!(id[2], b'd' | b'w') && id[0].is_ascii_digit() && id[1].is_ascii_digit()
+        })
     }
     fn kind(&self) -> RunKind {
         RunKind::AviChunks
@@ -135,8 +140,8 @@ impl UnitCheck for AvccCheck {
     fn peek(&self) -> usize {
         AvccProbe::PEEK
     }
-    fn step(&self) -> u64 {
-        1
+    fn find_start(&self, data: &[u8]) -> Option<usize> {
+        self.0.find_start(data)
     }
     fn kind(&self) -> RunKind {
         RunKind::AvccNals
@@ -397,6 +402,13 @@ impl FrameScanner {
                 let check = &self.trackers[index].check;
                 let peek = check.peek();
                 match &self.trackers[index].mode {
+                    // No footage in that much data: a chain of look-alikes.
+                    Mode::Follow { next, run }
+                        if run.video_frames < MIN_VIDEO_FRAMES
+                            && *next - run.start > MAX_UNPROVEN_BYTES =>
+                    {
+                        self.trackers[index].mode = Mode::Search(*next);
+                    }
                     Mode::Follow { next, run } => {
                         let next = *next;
                         if next + peek as u64 > end {
@@ -475,9 +487,16 @@ impl FrameScanner {
                     }
                     Mode::Search(from) => {
                         let mut pos = *from;
-                        let step = check.step();
                         let mut started = None;
                         while pos + peek as u64 <= end {
+                            let ahead = &self.buffer[(pos - self.base) as usize..];
+                            match check.find_start(ahead) {
+                                Some(skip) => pos += skip as u64,
+                                None => pos = end + 1 - peek as u64,
+                            }
+                            if pos + peek as u64 > end {
+                                break;
+                            }
                             if let Some((len, video)) = check.unit(self.peek(pos, peek), true) {
                                 let next = pos + len;
                                 if check.max_gap() > 0 {
@@ -511,7 +530,7 @@ impl FrameScanner {
                                     break;
                                 }
                             }
-                            pos += step;
+                            pos += 1;
                         }
                         let kind = check.kind();
                         let hevc = check.hevc();

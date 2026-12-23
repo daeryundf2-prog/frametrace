@@ -1764,7 +1764,7 @@ pub(crate) fn recover_deleted_then_verify(
 /// The card in drive `letter`, as the case remembers it.
 #[cfg(windows)]
 fn card_in(letter: char) -> Option<crate::card_recovery::CardSource> {
-    crate::card_recovery::CardSource::of(letter).ok()
+    crate::card_recovery::CardSource::volume(letter).ok()
 }
 
 #[cfg(not(windows))]
@@ -1793,7 +1793,7 @@ fn recover_card(
     card: &crate::card_recovery::CardSource,
     admin: bool,
 ) -> String {
-    let present = match card.find() {
+    let present = match card.find(false) {
         Ok(present) => present,
         Err(err) => return api_err(&err),
     };
@@ -1844,7 +1844,7 @@ fn start_card_recovery_after_review(
     card: &crate::card_recovery::CardSource,
 ) {
     // Also after an incomplete analysis: the jobs menu can go on from there.
-    let recorded = crate::card_recovery::record_source(case_dir, card);
+    let recorded = crate::card_recovery::record_source(case_dir, &card.clone().with_recordings());
     {
         let guard = state_lock(state);
         if guard.phase != "review-ready" || guard.case_dir.as_deref() != Some(case_dir) {
