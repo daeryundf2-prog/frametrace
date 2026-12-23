@@ -605,7 +605,7 @@ struct Counting<'a, R> {
     read: u64,
     reported: u64,
     on_bytes: &'a dyn Fn(u64),
-    frames: crate::frame_carve::FrameScanner,
+    frames: crate::frame_carve::FootageScanner,
 }
 
 impl<R: Read> Read for Counting<'_, R> {
@@ -640,7 +640,7 @@ fn scan_region(
         read: 0,
         reported: 0,
         on_bytes,
-        frames: crate::frame_carve::FrameScanner::new(avcc),
+        frames: crate::frame_carve::FootageScanner::new(avcc, 0),
     };
     let hits = crate::carve::find_video_signatures_in(&mut counting, MAX_HITS)?;
     // The signature scan stops at its hit cap; the frame scan reads on.

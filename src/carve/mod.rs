@@ -4,17 +4,22 @@ use crate::util::{json_escape, now_unix, unique_path, write_text_atomic};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 mod extent;
+mod frames;
 mod mp4;
 mod output;
 mod reassemble;
 mod resume;
 mod signatures;
 #[cfg(test)]
+mod test_fixtures;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_recovery;
 
 pub(crate) use extent::refine_extent_in_file;
 use extent::*;
@@ -28,14 +33,34 @@ pub use signatures::{CarveProgress, find_video_signatures_in};
 const CHUNK_SIZE: usize = 1024 * 1024;
 
 /// Overlap must cover the longest signature lookahead: MPEG-TS detection
-/// needs 3 more 0x47 syncs at +188/+376/+564, so 4*188 = 752 bytes.
+/// needs 3 more 0x47 syncs at +188/+376/+564 (M2TS: +4 then +196/+388/
+/// +580), so 4*188 = 752 bytes covers both.
 const OVERLAP_SIZE: usize = 4 * 188;
 
 const DEFAULT_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
-const DEFAULT_MAX_CANDIDATES: usize = 64;
+/// Video candidates the scan collects before it stops. A 256 GB dashcam
+/// or DVR image holds tens of thousands of clips; the old cap of 64 was
+/// spent by the live files at the front of the image.
+const DEFAULT_MAX_CANDIDATES: usize = 50_000;
+
+/// JPEG stills have their own budget so snapshots and thumbnails never
+/// eat into the video candidates; past it JPEG hits are dropped and the
+/// result says so.
+const DEFAULT_MAX_IMAGE_CANDIDATES: usize = 5_000;
+
+/// Bytes the run may write in total; reaching it stops carving and is
+/// reported with the number of candidates left uncarved.
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
 const MIN_CARVE_BYTES: u64 = 16;
+
+/// Longest JPEG a structural walk follows for its EOI marker.
+const MAX_JPEG_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Longest DHAV frame accepted when following a chain (a 4K key frame
+/// stays far below; a corrupt length field must not claim gigabytes).
+const MAX_DHAV_FRAME: u64 = 16 * 1024 * 1024;
 
 /// Signature-scan progress is checkpointed every this many 1 MiB chunks,
 /// so a resume repeats at most ~64 MiB of scanning on huge images.
@@ -48,10 +73,18 @@ const CHECKPOINT_CHUNK_INTERVAL: usize = 64;
 /// from flooding with redundant anchors inside contiguous stream data.
 const ANNEXB_COALESCE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Upper bound on the span a single RIFF header may claim for
-/// embedded-payload suppression — a corrupt/false header cannot
-/// blind the fragment scan beyond this.
+/// Upper bound on the span a single RIFF header or MP4 box header may
+/// claim for embedded-payload suppression — a corrupt/false header
+/// cannot blind the fragment scan beyond this.
 const MAX_RIFF_CLAIM_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Top-level boxes the scan-time MP4 chain has seen (`ScanSuppress::
+/// mp4_seen`): a second moov, a second ftyp, or an mdat after both moov
+/// and mdat (without moof) starts another file.
+const MP4_SEEN_FTYP: u8 = 1;
+const MP4_SEEN_MOOV: u8 = 2;
+const MP4_SEEN_MDAT: u8 = 4;
+const MP4_SEEN_MOOF: u8 = 8;
 
 /// Scan-time suppression state for fragment-prone signatures (Annex-B
 /// anchors, JPEG SOIs). Carve-time suppression cannot run during the
@@ -69,15 +102,104 @@ struct ScanSuppress {
     embedded_until: u64,
     /// Next absolute offset at which an Annex-B anchor may emit.
     annexb_next_emit: u64,
+    /// JPEG hits emitted so far (their own budget, see
+    /// `ScanRules::max_image_candidates`).
+    image_hits: usize,
+    /// A JPEG hit was dropped because the image budget was spent.
+    image_limit_reached: bool,
     /// Every RIFF-declared span `[riff_offset, end)` inside which
     /// fragment-prone signatures were not emitted (E3), in offset order.
     spans: Vec<(u64, u64)>,
+    /// End of the structure the latest frame/pack chain unit claimed
+    /// (DHAV frame, PS pack or PES packet, TS packet run): fragment
+    /// signatures below it are that stream's payload.
+    chain_until: u64,
+    /// Absolute offset where the MPEG-PS chain expects its next start
+    /// code (0: no chain being followed).
+    ps_expect: u64,
+    /// Start-code positions below this were already judged by the PS
+    /// state machine (the chunk overlap re-scans them).
+    ps_seen_until: u64,
+    /// Offset of the latest chain hit: a chain running `segment_bytes`
+    /// past it gets another hit so long recordings are carved in
+    /// consecutive --max-bytes pieces.
+    segment_start: u64,
+    /// Absolute offset where the MP4 top-level box chain expects its next
+    /// box header (0: none), the positions already judged, and the
+    /// MP4_SEEN_* flags of the boxes seen in the chain so far.
+    mp4_expect: u64,
+    mp4_seen_until: u64,
+    mp4_seen: u8,
+}
+
+/// Scan-time limits derived from the options.
+pub(super) struct ScanRules {
+    /// Length after which a frame/pack chain is split into another
+    /// candidate (= `max_bytes`, so each piece is carved whole).
+    segment_bytes: u64,
+    /// Video hits at which the scan stops.
+    max_candidates: usize,
+    /// JPEG hits after which further JPEG signatures are dropped (the
+    /// scan goes on for videos).
+    max_image_candidates: usize,
+    /// Chunks between checkpoint lines.
+    checkpoint_chunks: usize,
+}
+
+impl Default for ScanRules {
+    fn default() -> Self {
+        Self {
+            segment_bytes: DEFAULT_MAX_BYTES,
+            max_candidates: DEFAULT_MAX_CANDIDATES,
+            max_image_candidates: DEFAULT_MAX_IMAGE_CANDIDATES,
+            checkpoint_chunks: CHECKPOINT_CHUNK_INTERVAL,
+        }
+    }
+}
+
+impl ScanRules {
+    fn from_options(options: &CarveOptions) -> Self {
+        Self {
+            segment_bytes: options.max_bytes,
+            max_candidates: options.max_candidates,
+            max_image_candidates: options.max_image_candidates,
+            ..Self::default()
+        }
+    }
+}
+
+fn is_image_hit(hit: &CarveHit) -> bool {
+    hit.signature == "jpeg"
+}
+
+/// Video hits in `hits` (everything but stills).
+fn video_hit_count(hits: &[CarveHit]) -> usize {
+    hits.iter().filter(|hit| !is_image_hit(hit)).count()
+}
+
+/// Keeps the first `cap` video hits (and every image hit before the
+/// last of them): the scan stopped there.
+fn truncate_video_hits(hits: &mut Vec<CarveHit>, cap: usize) {
+    let mut seen = 0usize;
+    hits.retain(|hit| {
+        if is_image_hit(hit) {
+            return true;
+        }
+        seen += 1;
+        seen <= cap
+    });
 }
 
 #[derive(Debug, Clone)]
 pub struct CarveOptions {
     pub max_bytes: u64,
+    /// Video candidates the scan collects before it stops.
     pub max_candidates: usize,
+    /// JPEG stills the scan collects; never counted against
+    /// `max_candidates`.
+    pub max_image_candidates: usize,
+    /// Bytes the run may write in total across every artifact.
+    pub max_total_bytes: u64,
     /// Opt-in fragment reassembly pass. Off by default: joins are
     /// hypotheses, not evidence — enabling emits additional
     /// `reassembled-*` candidate artifacts alongside (never instead of)
@@ -99,6 +221,8 @@ impl Default for CarveOptions {
         Self {
             max_bytes: DEFAULT_MAX_BYTES,
             max_candidates: DEFAULT_MAX_CANDIDATES,
+            max_image_candidates: DEFAULT_MAX_IMAGE_CANDIDATES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             reassemble: false,
             scan_offset: None,
             scan_length: None,
@@ -180,7 +304,16 @@ pub struct CarveResult {
     /// Byte offset the signature scan resumed from (0 = full scan ran).
     pub resumed_scan_offset: u64,
     pub warnings: Vec<String>,
+    /// The scan stopped at `max_candidates` video hits.
     pub candidate_limit_reached: bool,
+    /// JPEG hits past `max_image_candidates` were dropped by the scan.
+    pub image_limit_reached: bool,
+    /// Carving stopped at `max_total_bytes`; `uncarved_candidates` were
+    /// found but not written.
+    pub total_bytes_limit_reached: bool,
+    pub uncarved_candidates: usize,
+    /// Bytes written by this run's artifacts (replayed ones included).
+    pub carved_bytes: u64,
     /// The signature scan reached the end of its window (EOF, or the
     /// `--scan-length` bound) without stopping at the candidate cap.
     /// With a bounded window it says nothing about bytes outside it.
@@ -235,6 +368,13 @@ impl CarveResult {
             self.candidate_limit_reached, self.scan_complete
         ));
         out.push_str(&format!(
+            "  \"image_limit_reached\": {},\n  \"total_bytes_limit_reached\": {},\n  \"uncarved_candidates\": {},\n  \"carved_bytes\": {},\n",
+            self.image_limit_reached,
+            self.total_bytes_limit_reached,
+            self.uncarved_candidates,
+            self.carved_bytes
+        ));
+        out.push_str(&format!(
             "  \"scan_start_offset\": {},\n  \"scan_end_offset\": {},\n",
             self.scan_start_offset, self.scan_end_offset
         ));
@@ -249,6 +389,10 @@ impl CarveResult {
         out.push_str(&format!(
             "    \"max_candidates\": {},\n",
             self.options.max_candidates
+        ));
+        out.push_str(&format!(
+            "    \"max_image_candidates\": {},\n    \"max_total_bytes\": {},\n",
+            self.options.max_image_candidates, self.options.max_total_bytes
         ));
         out.push_str(&format!(
             "    \"reassemble\": {},\n",
@@ -318,6 +462,12 @@ pub fn carve_file(
     if options.max_candidates == 0 {
         return Err("--max-candidates must be greater than 0".to_string());
     }
+    if options.max_total_bytes < options.max_bytes {
+        return Err(format!(
+            "--max-total-bytes ({}) must be at least --max-bytes ({})",
+            options.max_total_bytes, options.max_bytes
+        ));
+    }
 
     let metadata = std::fs::metadata(&source_path)
         .map_err(|err| format!("failed to read source metadata: {err}"))?;
@@ -381,9 +531,18 @@ pub fn carve_file(
         ScanSuppress {
             embedded_until: prior.embedded_until,
             annexb_next_emit: prior.annexb_next_emit,
+            image_hits: prior.image_hits,
+            image_limit_reached: prior.image_limit_reached,
             spans: prior.suppressed_spans,
+            chain_until: prior.chain_until,
+            ps_expect: prior.ps_expect,
+            ps_seen_until: prior.ps_seen_until,
+            segment_start: prior.segment_start,
+            mp4_expect: prior.mp4_expect,
+            mp4_seen_until: prior.mp4_seen_until,
+            mp4_seen: prior.mp4_seen,
         },
-        options.max_candidates,
+        &ScanRules::from_options(options),
         &mut checkpoint,
         progress,
     )?;
@@ -405,7 +564,8 @@ pub fn carve_file(
                 .to_string(),
         );
     }
-    let candidate_limit_reached = hits.len() >= options.max_candidates;
+    let candidate_limit_reached = video_hit_count(&hits) >= options.max_candidates;
+    let image_limit_reached = suppress.image_limit_reached;
     // Complete only if the walk covered the whole source: no candidate cap,
     // no narrowed window, and every requested byte was actually read (a short
     // read — file shrank, I/O ended early — leaves `scanned_to < scan_end`).
@@ -423,148 +583,239 @@ pub fn carve_file(
             options.max_candidates
         ));
     }
+    if image_limit_reached {
+        warnings.push(format!(
+            "image candidate limit reached at {}: further JPEG signatures were not recorded as candidates (video candidates were unaffected); rerun with a higher --max-image-candidates to collect them",
+            options.max_image_candidates
+        ));
+    }
 
     let mut artifacts = Vec::new();
     let mut resumed_artifacts = 0usize;
     // Output paths of artifacts replayed from the checkpoint; a prior run
     // may already have logged them (see `write_carve_outputs`).
     let mut replayed_outputs: Vec<PathBuf> = Vec::new();
-    let mut first_by_hash = HashMap::<String, String>::new();
+    let mut first_by_hash = frames::indexed_hashes(case_dir);
     // Fragment-prone signatures (elementary streams, embeddable JPEGs)
     // inside a span already claimed by an earlier candidate are the same
     // file's payload — suppress them instead of shredding one file into
     // fragments. Container signatures are never suppressed.
-    let is_fragment_sig = |sig: &str| sig.ends_with("-annexb") || sig == "jpeg";
     let mut covered_until = 0u64;
+    // An mdat anchor is a container only when a moov follows it (within
+    // the room to the next container hit, not capped by max_bytes: the
+    // probe only reads box headers). Others are dropped here, before
+    // they could bound a neighbour's extent.
+    let bounds = next_bounds(&hits, source_size);
+    let mut dropped_mdat: Vec<u64> = Vec::new();
+    let hits: Vec<CarveHit> = hits
+        .into_iter()
+        .zip(bounds)
+        .filter(|(hit, bound)| {
+            if hit.signature != "mp4-mdat" {
+                return true;
+            }
+            let keep = mdat_anchor_has_moov(&source_path, hit.offset, bound - hit.offset);
+            if !keep {
+                dropped_mdat.push(hit.offset);
+            }
+            keep
+        })
+        .map(|(hit, _)| hit)
+        .collect();
+    if !dropped_mdat.is_empty() {
+        warnings.push(format!(
+            "{} mdat anchor(s) without a following moov were not carved as MP4 containers (offset(s) {}); their frames, if any, are only recoverable headerless",
+            dropped_mdat.len(),
+            offset_list(&dropped_mdat)
+        ));
+    }
+    let next_bound = next_bounds(&hits, source_size);
     let replayed_ids: std::collections::HashSet<String> = carved_map
         .values()
         .map(|artifact| artifact.id.clone())
         .collect();
     let mut next_number = 0usize;
-    for hit in &hits {
-        if is_fragment_sig(&hit.signature) && hit.offset < covered_until {
-            continue;
+    let mut carved_bytes = 0u64;
+    let mut total_bytes_limit_reached = false;
+    let mut uncarved_candidates = 0usize;
+    // One warning for every tiny candidate skipped, not one per hit: a
+    // large image has thousands of signatures without a parseable unit.
+    let mut tiny_skipped: Vec<u64> = Vec::new();
+    // Files with a signature first; then, in the bytes none of them claims,
+    // footage that lost its header.
+    let mut work: Vec<(CarveHit, u64, Option<String>)> = hits
+        .into_iter()
+        .zip(next_bound)
+        .map(|(hit, bound)| {
+            let available = bound.saturating_sub(hit.offset);
+            (hit, available, None)
+        })
+        .collect();
+    for headerless in [false, true] {
+        if headerless {
+            if total_bytes_limit_reached {
+                break;
+            }
+            let unclaimed = uncovered_parts(&[(scan_start, scanned_to.min(scan_end))], &artifacts);
+            work = frames::headerless_runs(&source_path, case_dir, &unclaimed, progress)?
+                .into_iter()
+                .map(|run| {
+                    let hit = CarveHit {
+                        offset: run.start,
+                        signature: run.signature().to_string(),
+                        extension: run.extension().to_string(),
+                        nested_in: None,
+                    };
+                    let note = format!(
+                        "{} video frames followed in {} units.",
+                        run.video_frames, run.units
+                    );
+                    (hit, run.end - run.start, Some(note))
+                })
+                .collect();
         }
-        // Extents run to the next container signature; mid-run fragment-sig
-        // anchors inside the same span would otherwise truncate it. A
-        // container signature nested inside THIS hit's RIFF span (E3) is
-        // a candidate of its own, not this AVI's end boundary.
-        let next_offset = hits
-            .iter()
-            .filter(|candidate| !is_fragment_sig(&candidate.signature))
-            .filter(|candidate| candidate.nested_in != Some(hit.offset))
-            .map(|candidate| candidate.offset)
-            .filter(|offset| offset > &hit.offset)
-            .min()
-            .unwrap_or(source_size);
-        let available = next_offset.saturating_sub(hit.offset);
-        let (size_bytes, boundary_note) =
-            refine_extent(&source_path, hit, available, options.max_bytes);
-        // Single-run TS noise floor: a real fragment needs more than the
-        // 4 detection packets; anything smaller is almost always garbage.
-        let min_bytes = if hit.signature == "mpegts-sync" {
-            (188 * 8) as u64
-        } else {
-            MIN_CARVE_BYTES
-        };
-        if size_bytes < min_bytes {
-            warnings.push(format!("skipped tiny candidate at offset {}", hit.offset));
-            continue;
-        }
+        for (index, (hit, available, run_note)) in work.iter().enumerate() {
+            let available = *available;
+            if skipped_when_covered(&hit.signature) && hit.offset < covered_until {
+                continue;
+            }
+            let (size_bytes, boundary_note) = match run_note {
+                Some(note) => (available.min(options.max_bytes), note.clone()),
+                None => refine_extent(&source_path, hit, available, options.max_bytes),
+            };
+            // Single-run TS noise floor: a real fragment needs more than the
+            // 4 detection packets; anything smaller is almost always garbage.
+            let min_bytes = match hit.signature.as_str() {
+                "mpegts-sync" => 188 * 8,
+                "m2ts-sync" => 192 * 8,
+                _ => MIN_CARVE_BYTES,
+            };
+            if size_bytes < min_bytes {
+                tiny_skipped.push(hit.offset);
+                continue;
+            }
+            // The total-output limit is checked before the copy so the run
+            // never writes past it; what was left is counted and reported.
+            if carved_bytes.saturating_add(size_bytes) > options.max_total_bytes
+                && !carved_map.contains_key(&hit.offset)
+            {
+                total_bytes_limit_reached = true;
+                uncarved_candidates = work.len() - index;
+                break;
+            }
 
-        let mut validation_note = format!(
-            "{} {}",
-            validation_note_for_signature(&hit.signature),
-            boundary_note
-        );
-        if let Some(owner) = hit.nested_in {
-            validation_note.push_str(&format!(
+            let mut validation_note = format!(
+                "{} {}",
+                validation_note_for_signature(&hit.signature),
+                boundary_note
+            );
+            if let Some(owner) = hit.nested_in {
+                validation_note.push_str(&format!(
                 " Signature lies inside the RIFF AVI span declared at offset {owner}; it may be that container's own payload rather than an independent file."
             ));
-        }
-        if available > options.max_bytes {
-            let note = format!(
-                "truncated by max_bytes={} from a heuristic span of {} bytes at offset {}",
-                options.max_bytes, available, hit.offset
-            );
-            warnings.push(note.clone());
-            validation_note.push_str(&format!(" {note}."));
-        }
-        if let Some(artifact) = carved_map.get(&hit.offset)
-            && artifact.output_path.is_file()
-        {
-            let current_hash = audit::digest_file(&artifact.output_path)?;
-            if !current_hash.eq_ignore_ascii_case(&artifact.sha256) {
-                return Err(format!(
-                    "stale completed carve artifact {}: current hash differs from recorded hash; output preserved; rerun with --no-resume to create fresh artifacts",
-                    artifact.output_path.display()
-                ));
             }
-            first_by_hash
-                .entry(artifact.sha256.clone())
-                .or_insert_with(|| artifact.id.clone());
-            resumed_artifacts += 1;
-            replayed_outputs.push(artifact.output_path.clone());
-            let mut replayed = artifact.clone();
-            replayed.validation_note = validation_note;
-            covered_until = covered_until.max(hit.offset + size_bytes);
-            artifacts.push(replayed);
-            continue;
-        }
+            if available > options.max_bytes {
+                let note = format!(
+                    "truncated by max_bytes={} from a heuristic span of {} bytes at offset {}",
+                    options.max_bytes, available, hit.offset
+                );
+                warnings.push(note.clone());
+                validation_note.push_str(&format!(" {note}."));
+            }
+            if let Some(artifact) = carved_map.get(&hit.offset)
+                && artifact.output_path.is_file()
+            {
+                let current_hash = audit::digest_file(&artifact.output_path)?;
+                if !current_hash.eq_ignore_ascii_case(&artifact.sha256) {
+                    return Err(format!(
+                        "stale completed carve artifact {}: current hash differs from recorded hash; output preserved; rerun with --no-resume to create fresh artifacts",
+                        artifact.output_path.display()
+                    ));
+                }
+                first_by_hash
+                    .entry(artifact.sha256.clone())
+                    .or_insert_with(|| artifact.id.clone());
+                resumed_artifacts += 1;
+                replayed_outputs.push(artifact.output_path.clone());
+                let mut replayed = artifact.clone();
+                replayed.validation_note = validation_note;
+                covered_until = covered_until.max(hit.offset + size_bytes);
+                carved_bytes = carved_bytes.saturating_add(artifact.size_bytes);
+                artifacts.push(replayed);
+                continue;
+            }
 
-        // E4: `carve_<run>_<n>` — unique across runs, so a validation,
-        // deepfake screening or timeline entry can never be attributed to
-        // a different run's artifact that reused the same number.
-        // Numbered by position (as before), skipping any replayed id.
-        next_number = next_number.max(artifacts.len());
-        let id = loop {
-            next_number += 1;
-            let candidate = format!("carve_{run_tag}_{next_number:06}");
-            if !replayed_ids.contains(&candidate) {
-                break candidate;
+            // E4: `carve_<run>_<n>` — unique across runs, so a validation,
+            // deepfake screening or timeline entry can never be attributed to
+            // a different run's artifact that reused the same number.
+            // Numbered by position (as before), skipping any replayed id.
+            next_number = next_number.max(artifacts.len());
+            let id = loop {
+                next_number += 1;
+                let candidate = format!("carve_{run_tag}_{next_number:06}");
+                if !replayed_ids.contains(&candidate) {
+                    break candidate;
+                }
+            };
+            let output_path = unique_path(
+                &case_dir
+                    .join("artifacts/carved")
+                    .join(format!("{}_{:012x}.{}", id, hit.offset, hit.extension)),
+            );
+            // Per-artifact check: the exact size is only known once the scan
+            // finishes, so verify before each copy_range.
+            crate::diskspace::ensure_available(&output_path, size_bytes, "carve-file")?;
+            copy_range(&source_path, hit.offset, size_bytes, &output_path)
+                .map_err(|err| format!("failed to carve {}: {err}", output_path.display()))?;
+            let sha256 = audit::digest_file(&output_path)?;
+            let duplicate_of = first_by_hash.get(&sha256.to_ascii_lowercase()).cloned();
+            if duplicate_of.is_none() {
+                first_by_hash.insert(sha256.clone(), id.clone());
             }
-        };
-        let output_path = unique_path(
-            &case_dir
-                .join("artifacts/carved")
-                .join(format!("{}_{:012x}.{}", id, hit.offset, hit.extension)),
-        );
-        // Per-artifact check: the exact size is only known once the scan
-        // finishes, so verify before each copy_range.
-        crate::diskspace::ensure_available(&output_path, size_bytes, "carve-file")?;
-        copy_range(&source_path, hit.offset, size_bytes, &output_path)
-            .map_err(|err| format!("failed to carve {}: {err}", output_path.display()))?;
-        let sha256 = audit::digest_file(&output_path)?;
-        let duplicate_of = first_by_hash.get(&sha256).cloned();
-        if duplicate_of.is_none() {
-            first_by_hash.insert(sha256.clone(), id.clone());
+            let validation_status = if duplicate_of.is_some() {
+                "duplicate-candidate"
+            } else {
+                "candidate-unvalidated"
+            }
+            .to_string();
+            let artifact = CarvedArtifact {
+                id,
+                source_path: source_path.clone(),
+                output_path,
+                offset: hit.offset,
+                size_bytes,
+                signature: hit.signature.clone(),
+                extension: hit.extension.clone(),
+                sha256,
+                validation_status,
+                validation_note,
+                duplicate_of,
+                run_id: Some(run_tag.clone()),
+                carved_unix: Some(now_unix()?),
+            };
+            // Checkpoint the artifact right after it lands on disk: a crash
+            // before this line re-carves the range, a crash after it replays.
+            checkpoint.append_line(&format!("{{\"carved\":{}}}", artifact.to_json()))?;
+            covered_until = covered_until.max(hit.offset + size_bytes);
+            carved_bytes = carved_bytes.saturating_add(size_bytes);
+            artifacts.push(artifact);
         }
-        let validation_status = if duplicate_of.is_some() {
-            "duplicate-candidate"
-        } else {
-            "candidate-unvalidated"
-        }
-        .to_string();
-        let artifact = CarvedArtifact {
-            id,
-            source_path: source_path.clone(),
-            output_path,
-            offset: hit.offset,
-            size_bytes,
-            signature: hit.signature.clone(),
-            extension: hit.extension.clone(),
-            sha256,
-            validation_status,
-            validation_note,
-            duplicate_of,
-            run_id: Some(run_tag.clone()),
-            carved_unix: Some(now_unix()?),
-        };
-        // Checkpoint the artifact right after it lands on disk: a crash
-        // before this line re-carves the range, a crash after it replays.
-        checkpoint.append_line(&format!("{{\"carved\":{}}}", artifact.to_json()))?;
-        covered_until = covered_until.max(hit.offset + size_bytes);
-        artifacts.push(artifact);
+    }
+    if !tiny_skipped.is_empty() {
+        warnings.push(format!(
+            "skipped {} tiny candidate(s) without a complete unit at offset(s) {}",
+            tiny_skipped.len(),
+            offset_list(&tiny_skipped)
+        ));
+    }
+    if total_bytes_limit_reached {
+        warnings.push(format!(
+            "total output limit of {} bytes reached after {} artifact(s) ({} bytes): {} candidate(s) were found but not carved; rerun with a higher --max-total-bytes (or a narrower --scan-length window) to carve them",
+            options.max_total_bytes,
+            artifacts.len(),
+            carved_bytes,
+            uncarved_candidates
+        ));
     }
 
     if options.reassemble {
@@ -614,6 +865,10 @@ pub fn carve_file(
         resumed_scan_offset: resume_offset,
         warnings,
         candidate_limit_reached,
+        image_limit_reached,
+        total_bytes_limit_reached,
+        uncarved_candidates,
+        carved_bytes,
         scan_complete,
         scan_start_offset: scan_start,
         scan_end_offset: scan_end,
@@ -649,6 +904,72 @@ pub(super) fn carve_run_tag(run_id: &str) -> String {
     format!("{unix}-{}", &digest[..4])
 }
 
+/// Fragment-prone signatures: elementary-stream anchors and stills,
+/// which never bound another candidate's extent and are skipped inside
+/// a span an earlier candidate already covers.
+fn is_fragment_sig(signature: &str) -> bool {
+    signature.ends_with("-annexb") || signature == "jpeg"
+}
+
+/// MP4 boxes anchored without an ftyp: an MP4's own moov and mdat are
+/// hits too, so they never bound another MP4 hit (the box walk finds the
+/// file's end) and are skipped when the MP4 before them covers them.
+fn is_mp4_anchor(signature: &str) -> bool {
+    signature == "mp4-moov" || signature == "mp4-mdat"
+}
+
+fn is_mp4_sig(signature: &str) -> bool {
+    signature == "mp4-ftyp" || is_mp4_anchor(signature)
+}
+
+/// Hits that are the payload of an earlier candidate whose extent
+/// reaches past them.
+fn skipped_when_covered(signature: &str) -> bool {
+    is_fragment_sig(signature) || is_mp4_anchor(signature)
+}
+
+/// For every hit, the offset its extent may run to: the next container
+/// signature (fragment anchors never truncate a span; moov/mdat anchors
+/// never truncate an MP4), skipping container signatures nested inside
+/// THIS hit's RIFF span (E3) — those are candidates of their own, not
+/// the AVI's end — or `source_size`. Two backward passes plus one hop
+/// per nested hit: linear in the hits.
+fn next_bounds(hits: &[CarveHit], source_size: u64) -> Vec<u64> {
+    // next_container[i] = first container hit after i;
+    // next_hard[i] = the same without moov/mdat anchors (for MP4 hits).
+    let mut next_container = vec![None::<usize>; hits.len()];
+    let mut next_hard = vec![None::<usize>; hits.len()];
+    let (mut following, mut following_hard) = (None, None);
+    for index in (0..hits.len()).rev() {
+        next_container[index] = following;
+        next_hard[index] = following_hard;
+        let signature = hits[index].signature.as_str();
+        if !is_fragment_sig(signature) {
+            following = Some(index);
+            if !is_mp4_anchor(signature) {
+                following_hard = Some(index);
+            }
+        }
+    }
+    hits.iter()
+        .enumerate()
+        .map(|(index, hit)| {
+            let chain = if is_mp4_sig(&hit.signature) {
+                &next_hard
+            } else {
+                &next_container
+            };
+            let mut candidate = chain[index];
+            while let Some(at) = candidate
+                && hits[at].nested_in == Some(hit.offset)
+            {
+                candidate = chain[at];
+            }
+            candidate.map_or(source_size, |at| hits[at].offset)
+        })
+        .collect()
+}
+
 /// Parts of `spans` not covered by any artifact's carved extent.
 pub(super) fn uncovered_parts(
     spans: &[(u64, u64)],
@@ -667,11 +988,22 @@ pub(super) fn uncovered_parts(
         })
         .collect();
     covered.sort_unstable();
+    let mut sorted_spans = spans.to_vec();
+    sorted_spans.sort_unstable();
+    // Both lists ascend, so one cursor over `covered` serves every span:
+    // an extent that ended before this span cannot touch a later one.
     let mut out = Vec::new();
-    for &(start, end) in spans {
+    let mut first = 0usize;
+    for (start, end) in sorted_spans {
+        while first < covered.len() && covered[first].1 <= start {
+            first += 1;
+        }
         let mut cursor = start;
-        for &(cov_start, cov_end) in &covered {
-            if cov_end <= cursor || cov_start >= end {
+        for &(cov_start, cov_end) in &covered[first..] {
+            if cov_start >= end {
+                break;
+            }
+            if cov_end <= cursor {
                 continue;
             }
             if cov_start > cursor {
@@ -687,6 +1019,15 @@ pub(super) fn uncovered_parts(
         }
     }
     out
+}
+
+/// At most 16 offsets spelled out, then a count.
+fn offset_list(offsets: &[u64]) -> String {
+    let mut parts: Vec<String> = offsets.iter().take(16).map(u64::to_string).collect();
+    if offsets.len() > 16 {
+        parts.push(format!("and {} more", offsets.len() - 16));
+    }
+    parts.join(", ")
 }
 
 /// At most 16 spans spelled out, then a count — warnings stay readable.

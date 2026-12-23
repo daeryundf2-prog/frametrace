@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Debug)]
 pub(super) struct Mp4Box {
-    typ: [u8; 4],
+    pub(super) typ: [u8; 4],
     offset: u64,
     size: u64,
     /// Offset of the box payload (after the 8/16-byte header).
