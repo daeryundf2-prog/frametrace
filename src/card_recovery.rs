@@ -82,6 +82,7 @@ impl Recordings {
     }
 
     /// Whether both walks saw everything and saw different recordings.
+    #[cfg(any(windows, test))]
     fn differ_from(self, other: Self) -> bool {
         self.complete && other.complete && self != other
     }
@@ -177,6 +178,7 @@ impl CardSource {
         )
     }
 
+    #[cfg(any(windows, test))]
     fn is_same_card(&self, other: &Self) -> bool {
         self.serial == other.serial
             && self.total_bytes == other.total_bytes

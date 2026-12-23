@@ -284,6 +284,7 @@ pub fn open_volume_as_admin(letter: char) -> io::Result<BlockReader<std::fs::Fil
 /// The helper's exit code: an even number is the handle it left in the
 /// process it works for (handles are multiples of 4, in 32 bits), an odd one
 /// carries a Windows error.
+#[cfg(any(windows, test))]
 fn decode_hand_over(code: u32) -> io::Result<usize> {
     match code {
         // 0xC…: an NTSTATUS, how Windows ends a crashed process.
@@ -295,6 +296,7 @@ fn decode_hand_over(code: u32) -> io::Result<usize> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn encode_failure(err: &io::Error) -> u32 {
     const ERROR_GEN_FAILURE: i32 = 31;
     (err.raw_os_error().unwrap_or(ERROR_GEN_FAILURE) as u32) << 1 | 1
