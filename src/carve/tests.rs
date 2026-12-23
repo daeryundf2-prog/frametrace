@@ -1883,7 +1883,11 @@ fn mp4_without_ftyp_is_anchored_and_adjacent_files_stay_apart() {
         .iter()
         .map(|a| a.signature.as_str())
         .collect();
-    assert_eq!(signatures, vec!["mp4-ftyp", "mp4-moov", "mp4-mdat"]);
+    // The lone mdat is no MP4, but its frames are found without a header.
+    assert_eq!(
+        signatures,
+        vec!["mp4-ftyp", "mp4-moov", "mp4-mdat", "h264-frames"]
+    );
     assert!(
         result
             .warnings

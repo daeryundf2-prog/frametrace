@@ -229,7 +229,7 @@ pub(crate) fn rebuild_frames(
             report.method = "h264-frames-rebuild";
             report.notes.insert(
                 0,
-                "헤더(ftyp·moov) 없이 남은 H.264/H.265 프레임을 참조 영상의 코덱 설정으로 다시 묶었습니다".to_string(),
+                "헤더(ftyp·moov) 없이 남은 H.264/H.265 프레임을 다시 묶었습니다".to_string(),
             );
             report
         }
@@ -748,6 +748,55 @@ pub(crate) fn reference_config(case_dir: &Path) -> Option<(VideoConfig, PathBuf)
         })
 }
 
+/// Longest parameter set taken from a stream.
+const MAX_INBAND_SET: usize = 255;
+/// Bytes [`inband_config`] may need from a position to judge it.
+pub(crate) const INBAND_PEEK: usize = 1024;
+
+/// The codec configuration a length-prefixed stream carries itself when
+/// `data` starts with its parameter sets (SPS + PPS, H.265: VPS + SPS +
+/// PPS), as cameras repeat them before key frames. Its frame rate is not
+/// known from there: 30 is assumed.
+pub(crate) fn inband_config(data: &[u8]) -> Option<VideoConfig> {
+    // Cheap rejection first: this runs at every byte of a scan.
+    if data.len() < 6 || data[0] != 0 || data[1] != 0 || data[2] != 0 {
+        return None;
+    }
+    let hevc = data[4] == 0x40 && data[5] == 0x01;
+    if !hevc && !matches!(data[4], 0x27 | 0x47 | 0x67) {
+        return None;
+    }
+    let mut parameter_sets = Vec::new();
+    let mut at = 0;
+    for kind in if hevc { &[32u8, 33, 34][..] } else { &[7, 8] } {
+        let len = be32(data, at)? as usize;
+        if !(3..=MAX_INBAND_SET).contains(&len) {
+            return None;
+        }
+        let set = data.get(at + 4..at + 4 + len)?;
+        let found = if hevc {
+            (set[0] >> 1) & 0x3F
+        } else {
+            set[0] & 0x1F
+        };
+        if found != *kind || !nal_header_ok(hevc, set) {
+            return None;
+        }
+        parameter_sets.push(set.to_vec());
+        at += 4 + len;
+    }
+    if !hevc {
+        frame_num_coding(&parameter_sets[0])?;
+    }
+    // A plausible unit follows.
+    nal_header_ok(hevc, data.get(at + 4..at + 6)?).then_some(VideoConfig {
+        hevc,
+        length_size: 4,
+        parameter_sets,
+        fps: 30.0,
+    })
+}
+
 /// An H.264 configuration for tests: 4-byte lengths, PPS id 0.
 #[cfg(test)]
 pub(crate) fn test_config() -> VideoConfig {
@@ -782,6 +831,10 @@ impl AvccProbe {
             pps: pps_ids(config),
             frame_num: config_frame_num(config),
         }
+    }
+
+    pub(crate) fn is_hevc(&self) -> bool {
+        self.hevc
     }
 
     /// `frame_num` of the slice unit at `head` (H.264 only).
@@ -1455,8 +1508,9 @@ fn repair_mp4(
     // Configurations to try: the file's own moov (tables broken, config
     // intact), then healthy videos of the case.
     let mut configs: Vec<(VideoConfig, Option<(PathBuf, String)>)> = Vec::new();
-    if own_moov && let Some(own) = video_config(data) {
-        configs.push((own, None));
+    let own = own_moov.then(|| video_config(data)).flatten();
+    if let Some(own) = &own {
+        configs.push((own.clone(), None));
     }
     for reference in reference_candidates(case_dir, source) {
         if configs.len() > MAX_REFERENCES {
@@ -1470,6 +1524,14 @@ fn repair_mp4(
             let sha = crate::sha256::digest_bytes(&bytes);
             configs.push((config, Some((reference, sha))));
         }
+    }
+    // Last, because its frame rate is only assumed.
+    if let Some(inband) = (start..end).find_map(|at| inband_config(&data[at..end]))
+        && !configs
+            .iter()
+            .any(|(known, _)| known.parameter_sets == inband.parameter_sets)
+    {
+        configs.push((inband, None));
     }
     if configs.is_empty() {
         return Err(
@@ -1562,6 +1624,10 @@ fn repair_mp4(
             path.file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default()
+        )),
+        None if own.as_ref() != Some(&config) => notes.push(format!(
+            "코덱 설정(SPS/PPS)은 영상 데이터 안에서 가져왔습니다 — 프레임레이트를 알 수 없어 {:.0}fps로 가정했으므로 재생 속도와 길이는 실제와 다를 수 있습니다",
+            config.fps
         )),
         None => notes.push(format!(
             "코덱 설정과 프레임레이트({:.2}fps)는 파일 자체의 moov에서 가져왔습니다",
