@@ -1538,13 +1538,18 @@ fn repair_mp4(
             configs.push((config, Some((reference, sha))));
         }
     }
-    // Last, because its frame rate is only assumed.
-    if let Some(inband) = (start..end).find_map(|at| inband_config(&data[at..end]))
-        && !configs
+    // The parameter sets inside the stream are its own; another camera's may
+    // decode it wrongly. A reference that has the same ones also knows the
+    // frame rate, which the stream alone does not tell.
+    if let Some(inband) = (start..end).find_map(|at| inband_config(&data[at..end])) {
+        let same = configs
             .iter()
-            .any(|(known, _)| known.parameter_sets == inband.parameter_sets)
-    {
-        configs.push((inband, None));
+            .position(|(known, _)| known.parameter_sets == inband.parameter_sets);
+        let best = match same {
+            Some(at) => configs.remove(at),
+            None => (inband, None),
+        };
+        configs.insert(usize::from(own.is_some() && same != Some(0)), best);
     }
     if configs.is_empty() {
         return Err(

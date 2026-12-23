@@ -549,7 +549,9 @@ fn read_stream_bytes(
 
 /// Structural size of an unallocated hit within `span`: RIFF declares it,
 /// MP4 is walked box by box (only box headers are read). `None` when the
-/// signature has no such rule or the first header does not parse.
+/// signature has no such rule or the first header does not parse, and for an
+/// MP4 without ftyp whose boxes hold no complete file: its frames are then
+/// footage without a header, not a container.
 fn probe_extent(
     read: &dyn Fn(u64, u64) -> Option<Vec<u8>>,
     offset: u64,
@@ -562,8 +564,9 @@ fn probe_extent(
             let declared = u32::from_le_bytes(head.get(4..8)?.try_into().ok()?) as u64 + 8;
             (declared >= 12).then(|| declared.min(span))
         }
-        "mp4-ftyp" => {
+        "mp4-ftyp" | "mp4-moov" | "mp4-mdat" => {
             let mut cursor = 0u64;
+            let (mut moov, mut mdat) = (false, false);
             for _ in 0..64 {
                 if cursor + 8 > span {
                     break;
@@ -586,9 +589,11 @@ fn probe_extent(
                 if size < 8 {
                     break;
                 }
+                moov |= &head[4..8] == b"moov";
+                mdat |= &head[4..8] == b"mdat";
                 cursor = cursor.saturating_add(size);
             }
-            (cursor > 0).then(|| cursor.min(span))
+            (cursor > 0 && (signature == "mp4-ftyp" || (moov && mdat))).then(|| cursor.min(span))
         }
         _ => None,
     }
@@ -847,6 +852,9 @@ fn add_region_candidates(
         // it far tighter than the next signature: shown as the size, and
         // what is read out on playback.
         let probed = probe_extent(read, hit.offset, &hit.signature, span);
+        if probed.is_none() && matches!(hit.signature.as_str(), "mp4-moov" | "mp4-mdat") {
+            continue;
+        }
         let size = probed.unwrap_or(span);
         if size < MIN_CARVE_SPAN {
             continue;
