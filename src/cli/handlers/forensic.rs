@@ -196,6 +196,7 @@ pub fn carve_file(
             return Err(err);
         }
     };
+    let rebuilt = rebuild_headerless(case_dir, &result.artifacts);
     case_db::complete_job(
         case_dir,
         &job.job_id,
@@ -207,6 +208,9 @@ pub fn carve_file(
     println!("job: {} ({})", job.job_id, job.job_type);
     println!("source: {}", result.source_path.display());
     println!("artifacts carved: {}", result.artifacts.len());
+    if rebuilt > 0 {
+        println!("headerless videos rebuilt for playback: {rebuilt}");
+    }
     if result.resumed_artifacts > 0 || result.resumed_scan_offset > 0 {
         println!(
             "resumed from checkpoint: {} artifact(s) reused, scan offset {}",
@@ -218,6 +222,35 @@ pub fn carve_file(
         case_dir.join("db/carve_results.json").display()
     );
     Ok(())
+}
+
+/// A playable copy of every carved frame run (footage without a header);
+/// returns how many were made. The carved bytes stay as they are.
+fn rebuild_headerless(case_dir: &Path, artifacts: &[carve::CarvedArtifact]) -> usize {
+    use crate::frame_carve::RunKind;
+    let mut rebuilt = 0;
+    for artifact in artifacts {
+        let (kind, extension) = match artifact.signature.as_str() {
+            "avi-frames" => (RunKind::AviChunks, "avi"),
+            "h264-frames" | "h265-frames" => (RunKind::AvccNals, "mp4"),
+            _ => continue,
+        };
+        let target = case_dir
+            .join("artifacts/Recovery/Repaired")
+            .join(format!("{}.{extension}", artifact.id));
+        if artifact.duplicate_of.is_some() || target.is_file() {
+            continue;
+        }
+        match crate::video_repair::rebuild_frames(case_dir, &artifact.output_path, kind, &target) {
+            Ok(_) => rebuilt += 1,
+            Err(err) => crate::util::print_step_warning(&format!(
+                "{}: 헤더 없는 영상을 재생용 파일로 만들지 못했습니다 — 꺼낸 데이터는 {}에 있습니다: {err}",
+                artifact.id,
+                artifact.output_path.display()
+            )),
+        }
+    }
+    rebuilt
 }
 
 pub fn inspect_image(

@@ -8,6 +8,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 mod extent;
+mod frames;
 mod mp4;
 mod output;
 mod reassemble;
@@ -17,6 +18,8 @@ mod signatures;
 mod test_fixtures;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_recovery;
 
 pub(crate) use extent::refine_extent_in_file;
 use extent::*;
@@ -592,7 +595,7 @@ pub fn carve_file(
     // Output paths of artifacts replayed from the checkpoint; a prior run
     // may already have logged them (see `write_carve_outputs`).
     let mut replayed_outputs: Vec<PathBuf> = Vec::new();
-    let mut first_by_hash = HashMap::<String, String>::new();
+    let mut first_by_hash = frames::indexed_hashes(case_dir);
     // Fragment-prone signatures (elementary streams, embeddable JPEGs)
     // inside a span already claimed by an earlier candidate are the same
     // file's payload — suppress them instead of shredding one file into
@@ -638,129 +641,165 @@ pub fn carve_file(
     // One warning for every tiny candidate skipped, not one per hit: a
     // large image has thousands of signatures without a parseable unit.
     let mut tiny_skipped: Vec<u64> = Vec::new();
-    for (index, hit) in hits.iter().enumerate() {
-        if skipped_when_covered(&hit.signature) && hit.offset < covered_until {
-            continue;
+    // Files with a signature first; then, in the bytes none of them claims,
+    // footage that lost its header.
+    let mut work: Vec<(CarveHit, u64, Option<String>)> = hits
+        .into_iter()
+        .zip(next_bound)
+        .map(|(hit, bound)| {
+            let available = bound.saturating_sub(hit.offset);
+            (hit, available, None)
+        })
+        .collect();
+    for headerless in [false, true] {
+        if headerless {
+            if total_bytes_limit_reached {
+                break;
+            }
+            let unclaimed = uncovered_parts(&[(scan_start, scanned_to.min(scan_end))], &artifacts);
+            work = frames::headerless_runs(&source_path, case_dir, &unclaimed, progress)?
+                .into_iter()
+                .map(|run| {
+                    let hit = CarveHit {
+                        offset: run.start,
+                        signature: run.signature().to_string(),
+                        extension: run.extension().to_string(),
+                        nested_in: None,
+                    };
+                    let note = format!(
+                        "{} video frames followed in {} units.",
+                        run.video_frames, run.units
+                    );
+                    (hit, run.end - run.start, Some(note))
+                })
+                .collect();
         }
-        let available = next_bound[index].saturating_sub(hit.offset);
-        let (size_bytes, boundary_note) =
-            refine_extent(&source_path, hit, available, options.max_bytes);
-        // Single-run TS noise floor: a real fragment needs more than the
-        // 4 detection packets; anything smaller is almost always garbage.
-        let min_bytes = match hit.signature.as_str() {
-            "mpegts-sync" => 188 * 8,
-            "m2ts-sync" => 192 * 8,
-            _ => MIN_CARVE_BYTES,
-        };
-        if size_bytes < min_bytes {
-            tiny_skipped.push(hit.offset);
-            continue;
-        }
-        // The total-output limit is checked before the copy so the run
-        // never writes past it; what was left is counted and reported.
-        if carved_bytes.saturating_add(size_bytes) > options.max_total_bytes
-            && !carved_map.contains_key(&hit.offset)
-        {
-            total_bytes_limit_reached = true;
-            uncarved_candidates = hits.len() - index;
-            break;
-        }
+        for (index, (hit, available, run_note)) in work.iter().enumerate() {
+            let available = *available;
+            if skipped_when_covered(&hit.signature) && hit.offset < covered_until {
+                continue;
+            }
+            let (size_bytes, boundary_note) = match run_note {
+                Some(note) => (available.min(options.max_bytes), note.clone()),
+                None => refine_extent(&source_path, hit, available, options.max_bytes),
+            };
+            // Single-run TS noise floor: a real fragment needs more than the
+            // 4 detection packets; anything smaller is almost always garbage.
+            let min_bytes = match hit.signature.as_str() {
+                "mpegts-sync" => 188 * 8,
+                "m2ts-sync" => 192 * 8,
+                _ => MIN_CARVE_BYTES,
+            };
+            if size_bytes < min_bytes {
+                tiny_skipped.push(hit.offset);
+                continue;
+            }
+            // The total-output limit is checked before the copy so the run
+            // never writes past it; what was left is counted and reported.
+            if carved_bytes.saturating_add(size_bytes) > options.max_total_bytes
+                && !carved_map.contains_key(&hit.offset)
+            {
+                total_bytes_limit_reached = true;
+                uncarved_candidates = work.len() - index;
+                break;
+            }
 
-        let mut validation_note = format!(
-            "{} {}",
-            validation_note_for_signature(&hit.signature),
-            boundary_note
-        );
-        if let Some(owner) = hit.nested_in {
-            validation_note.push_str(&format!(
+            let mut validation_note = format!(
+                "{} {}",
+                validation_note_for_signature(&hit.signature),
+                boundary_note
+            );
+            if let Some(owner) = hit.nested_in {
+                validation_note.push_str(&format!(
                 " Signature lies inside the RIFF AVI span declared at offset {owner}; it may be that container's own payload rather than an independent file."
             ));
-        }
-        if available > options.max_bytes {
-            let note = format!(
-                "truncated by max_bytes={} from a heuristic span of {} bytes at offset {}",
-                options.max_bytes, available, hit.offset
-            );
-            warnings.push(note.clone());
-            validation_note.push_str(&format!(" {note}."));
-        }
-        if let Some(artifact) = carved_map.get(&hit.offset)
-            && artifact.output_path.is_file()
-        {
-            let current_hash = audit::digest_file(&artifact.output_path)?;
-            if !current_hash.eq_ignore_ascii_case(&artifact.sha256) {
-                return Err(format!(
-                    "stale completed carve artifact {}: current hash differs from recorded hash; output preserved; rerun with --no-resume to create fresh artifacts",
-                    artifact.output_path.display()
-                ));
             }
-            first_by_hash
-                .entry(artifact.sha256.clone())
-                .or_insert_with(|| artifact.id.clone());
-            resumed_artifacts += 1;
-            replayed_outputs.push(artifact.output_path.clone());
-            let mut replayed = artifact.clone();
-            replayed.validation_note = validation_note;
-            covered_until = covered_until.max(hit.offset + size_bytes);
-            carved_bytes = carved_bytes.saturating_add(artifact.size_bytes);
-            artifacts.push(replayed);
-            continue;
-        }
+            if available > options.max_bytes {
+                let note = format!(
+                    "truncated by max_bytes={} from a heuristic span of {} bytes at offset {}",
+                    options.max_bytes, available, hit.offset
+                );
+                warnings.push(note.clone());
+                validation_note.push_str(&format!(" {note}."));
+            }
+            if let Some(artifact) = carved_map.get(&hit.offset)
+                && artifact.output_path.is_file()
+            {
+                let current_hash = audit::digest_file(&artifact.output_path)?;
+                if !current_hash.eq_ignore_ascii_case(&artifact.sha256) {
+                    return Err(format!(
+                        "stale completed carve artifact {}: current hash differs from recorded hash; output preserved; rerun with --no-resume to create fresh artifacts",
+                        artifact.output_path.display()
+                    ));
+                }
+                first_by_hash
+                    .entry(artifact.sha256.clone())
+                    .or_insert_with(|| artifact.id.clone());
+                resumed_artifacts += 1;
+                replayed_outputs.push(artifact.output_path.clone());
+                let mut replayed = artifact.clone();
+                replayed.validation_note = validation_note;
+                covered_until = covered_until.max(hit.offset + size_bytes);
+                carved_bytes = carved_bytes.saturating_add(artifact.size_bytes);
+                artifacts.push(replayed);
+                continue;
+            }
 
-        // E4: `carve_<run>_<n>` — unique across runs, so a validation,
-        // deepfake screening or timeline entry can never be attributed to
-        // a different run's artifact that reused the same number.
-        // Numbered by position (as before), skipping any replayed id.
-        next_number = next_number.max(artifacts.len());
-        let id = loop {
-            next_number += 1;
-            let candidate = format!("carve_{run_tag}_{next_number:06}");
-            if !replayed_ids.contains(&candidate) {
-                break candidate;
+            // E4: `carve_<run>_<n>` — unique across runs, so a validation,
+            // deepfake screening or timeline entry can never be attributed to
+            // a different run's artifact that reused the same number.
+            // Numbered by position (as before), skipping any replayed id.
+            next_number = next_number.max(artifacts.len());
+            let id = loop {
+                next_number += 1;
+                let candidate = format!("carve_{run_tag}_{next_number:06}");
+                if !replayed_ids.contains(&candidate) {
+                    break candidate;
+                }
+            };
+            let output_path = unique_path(
+                &case_dir
+                    .join("artifacts/carved")
+                    .join(format!("{}_{:012x}.{}", id, hit.offset, hit.extension)),
+            );
+            // Per-artifact check: the exact size is only known once the scan
+            // finishes, so verify before each copy_range.
+            crate::diskspace::ensure_available(&output_path, size_bytes, "carve-file")?;
+            copy_range(&source_path, hit.offset, size_bytes, &output_path)
+                .map_err(|err| format!("failed to carve {}: {err}", output_path.display()))?;
+            let sha256 = audit::digest_file(&output_path)?;
+            let duplicate_of = first_by_hash.get(&sha256.to_ascii_lowercase()).cloned();
+            if duplicate_of.is_none() {
+                first_by_hash.insert(sha256.clone(), id.clone());
             }
-        };
-        let output_path = unique_path(
-            &case_dir
-                .join("artifacts/carved")
-                .join(format!("{}_{:012x}.{}", id, hit.offset, hit.extension)),
-        );
-        // Per-artifact check: the exact size is only known once the scan
-        // finishes, so verify before each copy_range.
-        crate::diskspace::ensure_available(&output_path, size_bytes, "carve-file")?;
-        copy_range(&source_path, hit.offset, size_bytes, &output_path)
-            .map_err(|err| format!("failed to carve {}: {err}", output_path.display()))?;
-        let sha256 = audit::digest_file(&output_path)?;
-        let duplicate_of = first_by_hash.get(&sha256).cloned();
-        if duplicate_of.is_none() {
-            first_by_hash.insert(sha256.clone(), id.clone());
+            let validation_status = if duplicate_of.is_some() {
+                "duplicate-candidate"
+            } else {
+                "candidate-unvalidated"
+            }
+            .to_string();
+            let artifact = CarvedArtifact {
+                id,
+                source_path: source_path.clone(),
+                output_path,
+                offset: hit.offset,
+                size_bytes,
+                signature: hit.signature.clone(),
+                extension: hit.extension.clone(),
+                sha256,
+                validation_status,
+                validation_note,
+                duplicate_of,
+                run_id: Some(run_tag.clone()),
+                carved_unix: Some(now_unix()?),
+            };
+            // Checkpoint the artifact right after it lands on disk: a crash
+            // before this line re-carves the range, a crash after it replays.
+            checkpoint.append_line(&format!("{{\"carved\":{}}}", artifact.to_json()))?;
+            covered_until = covered_until.max(hit.offset + size_bytes);
+            carved_bytes = carved_bytes.saturating_add(size_bytes);
+            artifacts.push(artifact);
         }
-        let validation_status = if duplicate_of.is_some() {
-            "duplicate-candidate"
-        } else {
-            "candidate-unvalidated"
-        }
-        .to_string();
-        let artifact = CarvedArtifact {
-            id,
-            source_path: source_path.clone(),
-            output_path,
-            offset: hit.offset,
-            size_bytes,
-            signature: hit.signature.clone(),
-            extension: hit.extension.clone(),
-            sha256,
-            validation_status,
-            validation_note,
-            duplicate_of,
-            run_id: Some(run_tag.clone()),
-            carved_unix: Some(now_unix()?),
-        };
-        // Checkpoint the artifact right after it lands on disk: a crash
-        // before this line re-carves the range, a crash after it replays.
-        checkpoint.append_line(&format!("{{\"carved\":{}}}", artifact.to_json()))?;
-        covered_until = covered_until.max(hit.offset + size_bytes);
-        carved_bytes = carved_bytes.saturating_add(size_bytes);
-        artifacts.push(artifact);
     }
     if !tiny_skipped.is_empty() {
         warnings.push(format!(

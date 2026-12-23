@@ -224,6 +224,12 @@ pub(super) fn validation_note_for_signature(signature: &str) -> &'static str {
         "mp4-mdat" => {
             "MP4 without an ftyp box, anchored on its mdat with the moov after it (mdat-first camera layout); carved along the box structure — verify playback before reporting as recovered."
         }
+        "h264-frames" | "h265-frames" => {
+            "Length-prefixed video frames without a file header (ftyp/moov lost, as when the first cluster of a deleted MP4 was reused), followed with the codec parameters of the stream itself or of a healthy video of the case; not playable as it is — verify the rebuilt copy before reporting."
+        }
+        "avi-frames" => {
+            "AVI movi chunks without the RIFF header (the first cluster of a deleted AVI was reused); not playable as it is — verify the rebuilt copy before reporting."
+        }
         "riff-avi" => {
             "RIFF AVI signature found and carved contiguously; verify AVI index/playback before reporting as recovered."
         }
