@@ -140,7 +140,9 @@ try {
   check('d. an uncovered time says so and opens the closest', !!(await until(async () => /찍힌 영상이 없습니다/.test(await toastText()))));
 
   await page.locator('#query').fill('');
+  await page.locator('#btnMoreFilters').click();
   await page.locator('#status').selectOption('validation-failed');
+  await page.locator('#status').press('Escape');
   await until(async () => (await page.locator('#recordGrid .card').count()) === 0);
   await page.locator('#query').fill('14:30:02');
   await page.keyboard.press('Enter');

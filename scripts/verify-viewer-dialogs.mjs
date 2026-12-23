@@ -217,6 +217,7 @@ try {
   await openTools(page);
   await page.selectOption('#videoMode', '50');
   check('preset size drives the slider', (await page.locator('#videoZoom').inputValue()) === '50');
+  await page.locator('#videoMode').press('Escape'); // closes the tools menu
 
   // --- ft-reload with unsaved marks: refused + acked, page not reloaded ----
   // (this fixture's /api/import-marks never succeeds, so marks stay pending)
@@ -339,6 +340,7 @@ try {
       el.dispatchEvent(ev);
     }, [selector, kind]);
     await page.locator('.card[data-id="vid_3"]').click();
+    await page.locator('#btnDetails').click();
     await page.waitForSelector('#customTagInput');
     await page.locator('#customTagInput').fill('합성태그');
     await imeEnter('#customTagInput', 'composing');

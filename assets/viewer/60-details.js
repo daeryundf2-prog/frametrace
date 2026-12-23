@@ -63,7 +63,9 @@ function renderDetails() {
     telemetryDrawnFor = null;
     playNextStage = false;
     renderPlayheadClock();
-    ftRoot.querySelector(".tag-editor-wrap")?.remove(); // it edits the record shown before
+    // Both edit the record shown before.
+    ftRoot.querySelector(".tag-editor-wrap")?.remove();
+    document.getElementById("noteRow").innerHTML = "";
     return;
   }
   els.mediaTitle.textContent = record.originalName || record.name || record.id;
@@ -196,12 +198,12 @@ function renderDetails() {
   // replace existing tag editor if any
   const oldEditor = ftRoot.querySelector(".tag-editor-wrap");
   if (oldEditor) oldEditor.remove();
-  // The review annotation (tags + note) sits in the 요약 tab, the default
-  // one, so marking/tagging never needs a tab switch.
+  // Tags sit in the 요약 tab, the default one; the note is always in reach,
+  // right under the video.
   const metaEl = els.summaryList;
   metaEl.insertAdjacentHTML("afterend", `<div class="tag-editor-wrap">${tagEditorHtml}
-    <textarea id="evidenceNote" class="note-input" rows="2" placeholder="${t("note.placeholder")}" aria-label="${escapeHtml(t("note.placeholder"))}"${locked ? ` readonly aria-readonly="true" title="${escapeHtml(t(lockKey("save.readonlyEdit")))}"` : ""}>${escapeHtml(state.notes[record.id] || "")}</textarea>
   </div>`);
+  document.getElementById("noteRow").innerHTML = `<textarea id="evidenceNote" class="note-input" rows="1" placeholder="${t("note.placeholder")}" aria-label="${escapeHtml(t("note.placeholder"))}"${locked ? ` readonly aria-readonly="true" title="${escapeHtml(t(lockKey("save.readonlyEdit")))}"` : ""}>${escapeHtml(state.notes[record.id] || "")}</textarea>`;
   document.getElementById("evidenceNote").addEventListener("input", e => {
     if (refuseLockedEdit()) { e.target.value = state.notes[record.id] || ""; return; } // R5 U1
     const value = e.target.value;

@@ -58,6 +58,7 @@ try {
   page.on('pageerror', (e) => errors.push(String(e)));
   await page.goto(base);
   await page.waitForSelector('.card');
+  await page.locator('#btnRail').click(); // the filters start folded
   const calCounts = () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#dayHistogram button[data-day]')].map((b) => [b.dataset.day, b.querySelector('.cal-n').textContent])));
   const treeDays = () => page.evaluate(() => {
     const items = [...document.querySelectorAll('#facetTree > *')];

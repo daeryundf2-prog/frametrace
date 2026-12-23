@@ -509,6 +509,12 @@ function htRenderPanel() {
   const title = $("hToolsPanelTitle");
   if (title && title.textContent !== htT("title", null, loc)) title.textContent = htT("title", null, loc);
   htWrite(list, rows.map(m => htRowHtml(m, loc)).join(""));
+  // Folded to the names while nothing in it needs the examiner: a missing
+  // required tool, a running install or its result opens it by itself.
+  $("hToolsSummary").textContent = rows.map(m => m.text).join(" · ");
+  const urgent = rows.some(m => m.level !== "info" || m.progress);
+  if (urgent && !HT.urgent) $("hToolsMore").open = true;
+  HT.urgent = urgent;
 }
 function htRenderPrompt() {
   const pr = HT.prompt;

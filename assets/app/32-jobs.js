@@ -99,9 +99,9 @@ function jobsSheetHtml() {
     <h3>클립 내보내기</h3>
     <ul class="h-clips" id="jobsClipList"></ul>
   </section>
-  <section class="h-job-sec h-job-logsec" aria-label="로그">
+  <details class="h-job-sec h-job-logsec" id="jobsLog">
+    <summary><svg class="ic h-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg>자세한 로그</summary>
     <div class="h-job-secrow">
-      <h3>로그</h3>
       <span class="h-job-logtools">
         <button type="button" id="btnLogBottom" class="quiet" hidden title="로그 맨 아래로 이동하고 자동 스크롤을 다시 켭니다">${IC("chevron-down")}최신으로</button>
         <button type="button" id="btnCopyLog" class="quiet" title="현재까지의 로그를 클립보드로 복사합니다">${IC("copy")}복사</button>
@@ -109,7 +109,7 @@ function jobsSheetHtml() {
       </span>
     </div>
     <pre class="h-job-log" id="log" tabindex="0" aria-label="분석 로그 (스크롤 가능)"></pre>
-  </section>
+  </details>
 </div>
 <div class="h-sheet-foot h-job-foot" id="jobsFoot">
   <button type="button" id="btnJobReload" class="primary" hidden>새 데이터 반영</button>
@@ -722,7 +722,8 @@ function renderJobsSheet() {
     let html = "";
     if (pv.state === "failed" || (pv.state === "stopped" && p.error)) html = errorHtml(p.error);
     else if (cj && cj.outcome === "failed") html = rawMismatchError(cj.message) ? errorHtml(cj.message) : `<div>오류: ${esc(cj.message)}</div>`;
-    jobsErrWrite(err, html);
+    // A new failure: the log says what happened before it.
+    if (jobsErrWrite(err, html) && html) $("jobsLog").open = true;
     err.hidden = !html;
   }
 

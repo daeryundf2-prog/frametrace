@@ -140,7 +140,7 @@ function checkLayout(label, g, expectRecentPrimary) {
   check(`${label}: two blocks stacked without overlap`, b1.visible && b2.visible && b1.bottom <= b2.top, JSON.stringify(g.blocks.map((b) => [Math.round(b.top), Math.round(b.bottom)])));
   check(`${label}: centered column <= 760px`, Math.abs((b1.left + b1.right) / 2 - g.vw / 2) < 2 && b1.w <= 761, `${Math.round(b1.left)}..${Math.round(b1.right)} of ${g.vw}`);
   check(`${label}: every visible control >= 24px`, g.small.length === 0, g.small.join(', '));
-  check(`${label}: exactly one primary per block`, g.primaryPerBlock.every((n) => n === 1), JSON.stringify(g.primaryPerBlock));
+  check(`${label}: one primary for the evidence, one for the recent cases if there are any`, JSON.stringify(g.primaryPerBlock) === JSON.stringify([1, expectRecentPrimary ? 1 : 0]), JSON.stringify(g.primaryPerBlock));
 }
 
 // Cards of the review grid in the host — the hosted viewer fragment, or
@@ -178,7 +178,7 @@ try {
   await until(() => page.locator('#recentEmpty').isVisible(), 5000);
   const titles = await page.locator('#inputCard .sblock h3').allTextContents();
   check('a. exactly two blocks: 증거 넣기 · 이전 프로젝트', JSON.stringify(titles) === JSON.stringify(['증거 넣기', '이전 프로젝트']), JSON.stringify(titles));
-  check('a. each block has a one-line explanation', (await page.locator('#inputCard .sblock .sbdesc').count()) === 2);
+  check('a. one line says what to put in, the list explains itself', (await page.locator('#inputCard .sblock .sbdesc').count()) === 1);
   check('a. empty state says "아직 연 프로젝트가 없습니다"', (await page.locator('#recentEmpty').textContent()).includes('아직 연 프로젝트가 없습니다') && await page.locator('#recentCaseRow').isHidden());
   const removed = await page.evaluate(() => ['stageNav', 'crumbs', 'onboard', 'blkViewer', 'btnViewerOpen', 's1', 'resultCard', 'reviewFrame'].filter((id) => document.getElementById(id)));
   check('a. no step rail, breadcrumb, onboarding or 뷰어 보기 block in the page', removed.length === 0, removed.join(','));

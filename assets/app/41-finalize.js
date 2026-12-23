@@ -1007,7 +1007,10 @@ function finPaint() {
   btn.setAttribute("aria-describedby", "finalVerdict");
   if (FIN.busy) btn.setAttribute("aria-busy", "true"); else btn.removeAttribute("aria-busy");
   finEl("btnFinalRecheck").disabled = FIN.busy || FIN.loading;
-  finSetHtml(finEl("finalLinks"), finResultHtml());
+  const result = finResultHtml();
+  finSetHtml(finEl("finalLinks"), result);
+  // What was made comes first: the examiner is here to open it.
+  if (result && finEl("finalVerdict").nextElementSibling !== finEl("finalLinks")) finEl("finalVerdict").after(finEl("finalLinks"));
   const mount = finMount();
   if (FIN.busy) mount.setAttribute("aria-busy", "true"); else mount.removeAttribute("aria-busy");
 }

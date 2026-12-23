@@ -238,7 +238,7 @@ html[data-mode="wait"] .h-host > .ft-viewer { display: none; }
 /* Hosted viewer while the pop-out runs (§6.7): the media column keeps its
    place (no layout shift) under the note; video + verdict live in the
    second window, the grid and selection bar stay here. */
-.h-host .ft-viewer.popped .media, .h-host .ft-viewer.popped .hsplitter { visibility: hidden; }
+.h-host .ft-viewer.popped .media { visibility: hidden; }
 .h-popnote { position: absolute; z-index: 30; top: 40px; right: 0; bottom: 44px; width: var(--h-media-w); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; background: var(--surface); border-left: 1px solid var(--border); text-align: center; font-size: var(--fs-sm); }
 .h-popnote b { font-size: var(--fs-md); font-weight: 600; }
 .h-popnote span { max-width: 420px; color: var(--muted); }

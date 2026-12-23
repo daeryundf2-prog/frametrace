@@ -459,12 +459,12 @@ const FTStore = {
 | 빈 상태 `#inputCard` | 열 760px 중앙, 블록 간 12px, 수직 중앙(`min-height:100%`, `padding 20px 0`) | 동일 | 블록 2개 `#blkEvidence`(입력 40px·`btnStart` primary lg), `#blkRecent`(목록 `max-height: max(110px, 100vh − 420px)`, 상단 행 `[이어서 검토]` primary lg 36px) |
 | 뷰어 `.topbar` | 40px | 40px | 불변 |
 | 뷰어 `.workarea` | 724−40−44 = **640px** | 1036−40−44 = **952px** | `grid-template-columns: var(--rail-w) minmax(0,1fr)` |
-| 좌 레일 `#leftRail` | **240px** | **280px** (≥1600) | 기본 열림(`--rail-w` 토큰), Ctrl+B 접힘 → 0; ≥1000/＜1000 두 폭별로 열림 상태 기억(`ft.viewer.rail.v2`) |
-| 중앙 그리드 열 | 1366−240−480−6 = **640px** (≥600) | 1920−280−640−6 = **994px** (≥960) | `vsplitter` 6px; 드래그 범위 유지(`aria-valuemin 28`…) — 기본값은 px 토큰에서 계산 |
-| 우 미디어 열 `section.media` | **480px** | **640px** (≥1600) | `--media-w` |
-| 영상 스테이지 `#mediaStage` | **270px**(16:9) | **360px** | 최소값이 아니라 미디어 열 폭의 16:9(`aspect-ratio`) — 더 키우면 레터박스만 늘어난다. `hsplitter` 드래그(120…100vh−320, `#mediaStage` 인라인 height, 저장 키 `layout.stageH`), 더블클릭/Enter 기본값 |
-| 툴바 `#mediaToolbar` | 1행 44px(transport: −10초/+10초·프레임 이동은 아이콘 버튼 — 라벨은 접근 이름, 키는 툴팁) + `tbMore` 팝오버 | 1행 44px (미디어 열 <1000px이면 팝오버 — 640px에서도 팝오버) | 현행 로직 |
-| 상세 탭 `.mini-info` | 640−270−44−6 = **320px** (탭 32 + 288 스크롤) | 952−360−88−6 = **498px** | 스크롤 영역 |
+| 필터 `#leftRail` | 접힘 (열면 **240px**) | 접힘 (열면 **280px**) | 기본 접힘, `#btnRail`·Ctrl+B로 열고 닫음; ≥1000/＜1000 두 폭 별로 기억(`ft.viewer.rail.v3`) |
+| 목록 열 `.browse` | **360px** | **360px** | `min(360px, 40%)`; `vsplitter`로 넓힘(28–72%), 더블클릭/Enter 기본값 |
+| 영상 열 `section.media` | 나머지 (**1000px**) | 나머지 (**1554px**, 상세 정보 340px 포함) | §31 |
+| 영상 스테이지 `#mediaStage` | 영상 열에서 제목·도구 줄·메모를 뺀 전부 | 동일 | 높이를 따로 저장하지 않는다 (`#hsplitter` 삭제) |
+| 툴바 `#mediaToolbar` | 1행: 이동·속도·프레임·IN/OUT, 듀얼·프레임 캡처·구간 내보내기, `#tbMore` 팝오버 | 동일 | 도구를 폭에 따라 옮기지 않는다; 상세 정보가 열린 <1600px에서는 세 버튼의 글자만 숨김 |
+| 상세 정보 `#detailsPane` | 닫힘 (열면 영상 옆 **340px**) | 열림 340px | `#btnDetails`, 선택은 `ft.viewer.details.v1`에 기억 |
 | `#selectionBar` | 44px 전폭(36px primary + 3px 패딩 + 1px 경계, ≤52), **1행**, sticky bottom | 동일 | `btnApplyMarks` = 영역 유일 primary. **판독 블록을 우측 열로 옮기지 않는다**(§10 Q1). 1366에서 1행 유지: `#reviewProgress`는 <1600px에서 숨김(페이저 `#triageStatus`가 같은 수치), 호스트에서는 `#examinerName` 숨김(검토자는 결과물 시트 `#finalExaminer` → `FTViewer.setExaminer`; 마운트 시 셸 prefs의 이름으로 시드) — DOM과 동작은 유지 |
 | 시트 `.h-sheet` | 폭 **480px**, top 44, height 724, right 0 | 폭 **560px**, height 1036 | §6.3 |
 | 팝오버 `.h-pop` | min 240 / max min(380, 100vw−32) | 동일 | opener 아래 6px, 우측 정렬 |
@@ -1107,3 +1107,15 @@ const FTStore = {
 - 검색창에 시각을 넣고 Enter → 그 시각의 영상(`82-incident.js`). 파일 자신의 이름에 적힌 시각만 쓰고, 이어붙인·복원한 영상은 제외한다.
 - `FTViewer.showFilter(chip)`: 필터를 비우고 프리셋 칩 하나를 적용한다. 최종화 점검 목록의 [보기]가 쓴다.
 - 하네스: `verify-cards`, `verify-triage`.
+
+## 31. 영상 중심 화면 (2026-12-23)
+
+§6.1의 배치 표는 이 절에 맞춰 고쳤다. 원칙: **영상이 화면이고 나머지는 영상을 돕는다.**
+
+- **목록** 기본 모양은 `density-list`(한 줄에 녹화 하나, `--card-h` 76px): 촬영 시각이 가장 크고, 정상 상태("검증됨", "원본")는 적지 않는다. 카드 모양("넉넉"·"촘촘")은 정렬·표시에 남아 있다(`ft.viewer.density.v2`). 가상 그리드의 행 계산은 그대로다. 기본 정렬은 촬영 시간순(`time-asc`).
+- **필터**: 출처·검증 상태 선택 상자(`#kind`, `#status`)는 정렬·표시 패널 안에 있다. 건수 버튼(`.count-pills`)과 검색은 밖에 남는다.
+- **메모** `#evidenceNote`는 `#noteRow`(영상 바로 아래)에 있어 상세 정보를 닫거나 시어터 모드여도 쓸 수 있다. `m`은 화면 모드를 바꾸지 않는다. 태그 단추는 상세 정보의 요약 탭과 하단 `태그` 메뉴 양쪽에 있다.
+- **시작 화면**: 설명은 한 줄. 도구 안내(`#hToolsMore`)는 접혀 있고 필수 도구가 없거나 설치가 진행·실패하면 스스로 열린다. 이전 프로젝트가 없으면 그 칸에는 주 버튼이 없다.
+- **작업 시트**: 로그는 `#jobsLog`로 접혀 있고 새 실패가 생기면 열린다.
+- **결과물 시트**: 만든 결과가 있으면 `#finalLinks`가 판정(`#finalVerdict`) 바로 다음에 온다.
+- 내보내는 독립 뷰어(evidence_viewer.html)도 같은 화면이다. 담기는 자료와 문구는 바뀌지 않는다.

@@ -2,9 +2,9 @@
 // (docs/ui-rebuild-contract.md §6, §8.2 verify-layout) against the REAL
 // server in a real browser, isolated config, two synthetic cases:
 //
-//   1. region rects: #hTopStrip 44px; hosted viewer: #leftRail 240/280,
-//      section.media 480/640, #mediaStage 270/360, #selectionBar <= 52,
-//      grid column >= 600/960 (1366x768 / 1920x1080)
+//   1. region rects: #hTopStrip 44px; hosted viewer: filters folded,
+//      list 360, section.media 1000/1554, #mediaStage >= 500/820, #selectionBar <= 52
+//      (1366x768 / 1920x1080)
 //   2. no horizontal scroll; every top-strip control inside the viewport,
 //      >= 24px and not covered (elementFromPoint at its centre)
 //   3. empty state: two blocks, [이어서 검토] primary >= 36px, column <= 760
@@ -148,12 +148,14 @@ function checkRegions(label, g, wide) {
   check(`${label}: host fills the screen under the strip`, g.host && Math.abs(g.host.top - 44) < 1 && Math.abs(g.host.bottom - g.vh) < 1 && Math.abs(g.host.w - g.vw) < 1, JSON.stringify(g.host));
   // F4: the viewer fragment is hosted in the shell page — a legacy frame is a failure.
   if (!check(`${label}: viewer fragment hosted in the page (no legacy frame)`, g.hosted)) return;
-  const [rail, media, stage, grid] = wide ? [280, 640, 360, 960] : [240, 480, 270, 600];
-  check(`${label}: #leftRail ${rail}px`, g.rail && Math.round(g.rail.w) === rail, JSON.stringify(g.rail && g.rail.w));
+  // §31: the video takes what a 360px list leaves; filters start folded,
+  // details start open only where both fit.
+  const [media, stage] = wide ? [1554, 820] : [1000, 500];
+  check(`${label}: filters folded`, !g.rail || g.rail.w === 0, JSON.stringify(g.rail && g.rail.w));
   check(`${label}: section.media ${media}px`, g.media && Math.round(g.media.w) === media, JSON.stringify(g.media && g.media.w));
-  check(`${label}: #mediaStage ${stage}px tall`, g.stage && Math.abs(g.stage.h - stage) <= 1, JSON.stringify(g.stage && g.stage.h));
+  check(`${label}: #mediaStage >= ${stage}px tall`, g.stage && g.stage.h >= stage, JSON.stringify(g.stage && g.stage.h));
   check(`${label}: #selectionBar <= 52px`, g.selection && g.selection.h <= 52, JSON.stringify(g.selection && g.selection.h));
-  check(`${label}: grid column >= ${grid}px`, g.browse && g.browse.w >= grid, JSON.stringify(g.browse && g.browse.w));
+  check(`${label}: list 360px`, g.browse && Math.round(g.browse.w) === 360, JSON.stringify(g.browse && g.browse.w));
 }
 const intersects = (a, b) => !!a && !!b && a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
 
@@ -688,6 +690,10 @@ try {
     });
     await page.goto(`${base}/?token=${token}`);
     await openProject(page);
+    // All three rows on screen, and the filters open.
+    await page.evaluate(() => { const s = document.getElementById('sortBy'); s.value = 'id'; s.dispatchEvent(new Event('change', { bubbles: true })); });
+    await page.locator('#btnRail').click();
+    await sleep(300);
     const r17 = await page.evaluate(() => {
       const pill = document.getElementById('pillAnomaly');
       const bar = document.querySelector('.ft-viewer .topbar');
@@ -710,7 +716,7 @@ try {
     check('R17/R18 U2: 1366x768 — every viewer top-bar control on screen, uncovered, unclipped; no sideways scroll', r17.n > 0 && !r17.bad.length && !r17.hscroll, JSON.stringify(r17.bad));
     check('R17 U1: marker-unusable banner "변조 가능성", no rescan hint', /변조 가능성/.test(r17.banner) && !/다시 스캔/.test(r17.banner), r17.banner);
     check('R18 U1/U2: badges — 이상 후보 · 확인 불가 3 (인증 안 됨 1, 다른 PC 키 1), none clipped', r17.auth === 3 && r17.unauth === 1 && r17.pc === 1 && !r17.badgeBad, JSON.stringify(r17));
-    check('R18 U1: the "인증 안 된 후보 1" chip is on the rail without "더보기"', r17.unauthChip === '인증 안 된 후보 1', JSON.stringify(r17.unauthChip));
+    check('R18 U1: the "인증 안 된 후보 1" chip is among the filters without "더보기"', r17.unauthChip === '인증 안 된 후보 1', JSON.stringify(r17.unauthChip));
     await context.close();
   }
   // R18 U1 (track I2): records-meta `logChains.anomaly.withheld: {reason}`

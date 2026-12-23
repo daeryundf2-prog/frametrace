@@ -102,6 +102,7 @@ try {
   await page.keyboard.press('k');
   await page.locator('#evidenceNote').fill('keep this note');
   await page.locator('#evidenceNote').evaluate((el) => el.blur());
+  await page.locator('#btnDetails').click(); // the tag buttons sit in the details
   const tagName = await page.locator('.tag-btn').first().getAttribute('data-preset-tag');
   await page.locator('.tag-btn').first().click();
   await page.evaluate(() => document.activeElement?.blur());
@@ -253,6 +254,7 @@ async function runChangedElsewhereCheck(browser) {
   await page.locator('#btnTagMenu').click();
   await page.locator(`#tagMenuList [data-tag="${presets[0]}"]`).click();
   await page.keyboard.press('Escape').catch(() => {});
+  await page.locator('#btnDetails').click();
   await page.locator(`.tag-btn[data-preset-tag="${presets[1]}"]`).click(); // unjournaled
   await page.waitForTimeout(250); // requestRender paints on the next frame
   await page.evaluate(() => document.activeElement?.blur());

@@ -27,8 +27,6 @@ function moveActive(step) {
 function editNote() {
   if (refuseLockedEdit()) return;
   if (!selectedRecord()) { toast(t("toast.pickEvidence")); return; }
-  if (state.layout.theater) toggleTheater(); // it hides the details
-  document.getElementById("tabSummary")?.click();
   const note = document.getElementById("evidenceNote");
   if (!note || !note.offsetParent || getComputedStyle(note).visibility === "hidden") { toast(t("note.hidden")); return; }
   note.scrollIntoView({ block: "center" });
@@ -1781,47 +1779,17 @@ document.getElementById("btnDownloadSelection").addEventListener("click", () => 
   document.getElementById(id)?.setAttribute("aria-keyshortcuts", keys);
 });
 
-// --- player toolbar: transport row + "더보기" overflow ----------------------
-// Row 1 (transport) is always inline. The secondary tools (pop-out, dual,
-// save, capture, clip exports, proxy, size/zoom) are the SAME elements moved
-// — never cloned, so ids stay unique and every handler stays bound — into a
-// popover when the media column is narrower than 1000 px, and back into row 2
-// when it is wider. A ResizeObserver drives it; nothing is ever clipped.
-const TOOLBAR_INLINE_MIN_WIDTH = 1000;
-const toolbarOverflow = (() => {
-  const wrap = document.getElementById("tbMore");
-  const list = document.getElementById("moreToolsList");
-  const row = document.getElementById("toolsRow");
-  const media = ftRoot.querySelector("section.media");
+// --- player toolbar: "더보기" shows when one of its tools is working ---------
+{
   const more = document.getElementById("btnMoreTools");
-  if (!wrap || !list || !row || !media || !more) return null;
-  const tools = [...row.children];
-  let compact = null;
-  const syncBusy = () => {
-    const busy = tools.some(el => el.getAttribute && el.getAttribute("aria-busy") === "true");
+  const tools = [...document.getElementById("moreToolsList").children];
+  const observer = new MutationObserver(() => {
+    const busy = tools.some(el => el.getAttribute("aria-busy") === "true");
     more.classList.toggle("busy", busy);
     if (busy) more.setAttribute("aria-busy", "true"); else more.removeAttribute("aria-busy");
-  };
-  function apply(narrow) {
-    if (narrow === compact) return;
-    compact = narrow;
-    list.hidden = true;
-    setMenuExpanded(list.id, false);
-    if (narrow) tools.forEach(el => list.appendChild(el));
-    else tools.forEach(el => row.appendChild(el));
-    row.hidden = narrow;
-    wrap.hidden = !narrow;
-  }
-  if (typeof MutationObserver === "function") {
-    const mo = new MutationObserver(syncBusy);
-    tools.forEach(el => { if (el.nodeType === 1) mo.observe(el, { attributes: true, attributeFilter: ["aria-busy"] }); });
-  }
-  const measure = () => apply((media.clientWidth || 0) < TOOLBAR_INLINE_MIN_WIDTH);
-  measure();
-  if (typeof ResizeObserver === "function") new ResizeObserver(measure).observe(media);
-  else window.addEventListener("resize", measure, { signal: ftSignal });
-  return { apply, measure };
-})();
+  });
+  tools.forEach(el => observer.observe(el, { attributes: true, attributeFilter: ["aria-busy"] }));
+}
 
 // --- live index chip (created by 99-loader.js) -----------------------------
 // 99-loader appends a fixed bottom-right chip with its own aria-live, which
