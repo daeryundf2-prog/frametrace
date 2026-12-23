@@ -184,9 +184,8 @@ function drawRecentList() {
   if (empty) empty.hidden = !!recentItems.length;
   if (typeof document.createElement !== "function" || typeof list.appendChild !== "function") return;
   list.innerHTML = "";
-  // Exactly one primary in the block: the first openable row (labelled
-  // "이어서 검토", or "이어서" for an interrupted analysis), else
-  // '다른 케이스 폴더 열기…'. Every other row action is quiet.
+  // One primary in the block: the first openable row (labelled "이어서
+  // 검토", or "이어서" for an interrupted analysis). The rest is quiet.
   let primaryGiven = false;
   recentItems.forEach((it, i) => {
     const s = recentState(it, st);
@@ -224,8 +223,6 @@ function drawRecentList() {
     li.appendChild(btn);
     list.appendChild(li);
   });
-  const other = $("btnOpenOther");
-  if (other && other.classList) other.classList.toggle("primary", !primaryGiven);
 }
 async function recentAction(i, btn) {
   const it = recentItems[i];

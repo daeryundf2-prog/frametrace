@@ -30,3 +30,8 @@
 .dlg-body .h-tool-dl dd { margin: 0; overflow-wrap: anywhere; }
 /* distribution notice (T5): the file comes from the publisher, not FrameTrace */
 .dlg-body .h-tool-notice { margin: 8px 0; color: var(--muted); font-size: var(--fs-xs); line-height: var(--lh-ctl); overflow-wrap: anywhere; }
+#hToolsMore > summary { display: flex; align-items: center; gap: var(--sp-2); min-height: 32px; cursor: pointer; list-style: none; }
+#hToolsMore > summary::-webkit-details-marker { display: none; }
+#hToolsMore[open] > summary { margin-bottom: var(--sp-1); }
+#hToolsMore[open] .h-tools-sum { display: none; }
+.h-tools-sum { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--fs-xs); }

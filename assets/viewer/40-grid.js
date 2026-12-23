@@ -326,8 +326,8 @@ function selectedRecord() { return state.activeId == null ? undefined : recordBy
 function markOf(record) { return state.marks[record.id] || null; }
 
 function saveLayout() {
-  const { videoMode, videoZoom, theater, dual, stageH, colSplit, rate } = state.layout;
-  storageSet(LAYOUT_KEY, { videoMode, videoZoom, theater, dual, stageH, colSplit, rate });
+  const { videoMode, videoZoom, theater, dual, colSplit, rate } = state.layout;
+  storageSet(LAYOUT_KEY, { videoMode, videoZoom, theater, dual, colSplit, rate });
 }
 
 let layoutSaveTimer = null;
@@ -338,10 +338,6 @@ function saveLayoutSoon() {
 
 function applyLayout() {
   els.root.classList.toggle("theater", !!state.layout.theater);
-  // The stage is 16:9 of the media column by default (CSS aspect-ratio);
-  // a dragged #hsplitter height pins it.
-  const h = Number(state.layout.stageH) || 0;
-  els.mediaStage.style.height = h >= STAGE_MIN ? h + "px" : "";
   applyColumnSplit();
   applyVideoScale();
   els.videoMode.value = state.layout.videoMode;
@@ -356,9 +352,6 @@ function applyLayout() {
 // in CSS (grid fills, media 40% / min 420px); a dragged or keyed value is
 // stored as the browse pane percentage of .main (28–72).
 const COL_MIN = 28, COL_MAX = 72;
-// #hsplitter drag range for the video stage height (px).
-const STAGE_MIN = 120;
-const stageMax = () => Math.max(STAGE_MIN, window.innerHeight - 320);
 function applyColumnSplit() {
   const main = ftRoot.querySelector(".main");
   const pct = Number(state.layout.colSplit) || 0;
@@ -379,12 +372,6 @@ function syncSplitterAria() {
   const w = main.clientWidth;
   const pct = w > 0 ? Math.round((browse.getBoundingClientRect().width / w) * 100) : Math.round(Number(state.layout.colSplit) || 60);
   splitter.setAttribute("aria-valuenow", String(Math.max(COL_MIN, Math.min(COL_MAX, pct || 60))));
-  const hs = document.getElementById("hsplitter");
-  if (hs && els.mediaStage) {
-    hs.setAttribute("aria-valuenow", String(Math.round(els.mediaStage.offsetHeight || 0)));
-    hs.setAttribute("aria-valuemin", String(STAGE_MIN));
-    hs.setAttribute("aria-valuemax", String(stageMax()));
-  }
 }
 
 function setupColumnSplitter() {
@@ -432,53 +419,6 @@ function setupColumnSplitter() {
     event.stopPropagation();
     state.layout.colSplit = Math.max(COL_MIN, Math.min(COL_MAX, next));
     applyColumnSplit();
-    saveLayoutSoon();
-  });
-}
-
-function setupHeightSplitter() {
-  const splitter = document.getElementById("hsplitter");
-  const stage = els.mediaStage;
-  let startY = 0;
-  let startH = 0;
-  let dragging = false;
-  splitter.addEventListener("pointerdown", event => {
-    dragging = true;
-    startY = event.clientY;
-    startH = stage.offsetHeight;
-    splitter.classList.add("dragging");
-    splitter.setPointerCapture(event.pointerId);
-    event.preventDefault();
-  });
-  splitter.addEventListener("pointermove", event => {
-    if (!dragging) return;
-    state.layout.stageH = Math.max(STAGE_MIN, Math.min(stageMax(), startH + event.clientY - startY));
-    applyLayout();
-  });
-  const end = () => {
-    if (!dragging) return;
-    dragging = false;
-    splitter.classList.remove("dragging");
-    saveLayout();
-  };
-  splitter.addEventListener("pointerup", end);
-  splitter.addEventListener("dblclick", () => {
-    state.layout.stageH = 0;
-    saveLayout();
-    applyLayout();
-  });
-  splitter.addEventListener("keydown", event => {
-    const step = event.shiftKey ? 80 : 20;
-    const cur = stage.offsetHeight;
-    let next = null;
-    if (event.key === "ArrowUp") next = cur - step;
-    else if (event.key === "ArrowDown") next = cur + step;
-    else if (event.key === "Enter" && !imeComposing(event)) { event.preventDefault(); state.layout.stageH = 0; saveLayout(); applyLayout(); return; }
-    if (next === null) return;
-    event.preventDefault();
-    event.stopPropagation();
-    state.layout.stageH = Math.max(STAGE_MIN, Math.min(stageMax(), next));
-    applyLayout();
     saveLayoutSoon();
   });
 }
@@ -1177,8 +1117,10 @@ function knownDaySpan() {
 // count pills, detail tabs and the thumbnail retry button. Wired once from
 // 95-init.js. Preferences are per-browser conveniences: every storage access
 // is guarded and the page works without it.
-const RAIL_KEY = "ft.viewer.rail.v2";
-const DENSITY_KEY = "ft.viewer.density.v1";
+const RAIL_KEY = "ft.viewer.rail.v3";
+const DENSITY_KEY = "ft.viewer.density.v2";
+const DETAILS_KEY = "ft.viewer.details.v1";
+const DETAILS_BESIDE_FROM = 1600; // room for the video and the details at once
 const DETAIL_TAB_KEY = "ft.viewer.detailTab.v1";
 const RAIL_AUTO_BELOW = 1000; // docs/ui-rebuild-contract.md §6.1: open from 1000px, Ctrl+B collapses
 function prefGet(key, fallback) {
@@ -1189,9 +1131,8 @@ function prefSet(key, value) {
 }
 
 // The rail remembers open/closed separately for wide (>=1000px) and narrow
-// frames; narrow frames start collapsed so the grid keeps its columns.
-// v2: the threshold moved from 1500px to 1000px (1366 opens by default).
-let railPrefs = Object.assign({ wide: true, narrow: false }, prefGet(RAIL_KEY, {}) || {});
+// frames. Both start collapsed: the width belongs to the video.
+let railPrefs = Object.assign({ wide: false, narrow: false }, prefGet(RAIL_KEY, {}) || {});
 let railWidthClass = null;
 const railClassNow = () => (window.innerWidth >= RAIL_AUTO_BELOW ? "wide" : "narrow");
 function applyRail() {
@@ -1208,9 +1149,10 @@ function toggleRail() {
   syncSplitterAria();
 }
 
-let gridDensity = prefGet(DENSITY_KEY, "comfortable") === "compact" ? "compact" : "comfortable";
+const DENSITIES = ["list", "comfortable", "compact"];
+let gridDensity = DENSITIES.find(name => name === prefGet(DENSITY_KEY, "")) || "list";
 function applyDensity() {
-  els.root.classList.toggle("density-compact", gridDensity === "compact");
+  DENSITIES.forEach(name => els.root.classList.toggle("density-" + name, gridDensity === name));
   ftRoot.querySelectorAll("[data-density]").forEach(btn => btn.setAttribute("aria-pressed", btn.dataset.density === gridDensity ? "true" : "false"));
 }
 
@@ -1218,11 +1160,29 @@ function menuItems(list) {
   return [...list.querySelectorAll("button:not([disabled]), select:not([disabled]), input:not([disabled])")].filter(el => el.offsetParent !== null);
 }
 
+// Details and note beside the video. Remembered once the examiner chose;
+// until then open only where the video keeps its size next to them.
+let detailsPref = prefGet(DETAILS_KEY, null);
+const detailsOpen = () => detailsPref ?? window.innerWidth >= DETAILS_BESIDE_FROM;
+function applyDetails() {
+  els.root.classList.toggle("details-open", detailsOpen());
+  document.getElementById("btnDetails")?.setAttribute("aria-expanded", String(detailsOpen()));
+}
+function showDetails(open) {
+  if (open === detailsOpen()) return;
+  detailsPref = open;
+  prefSet(DETAILS_KEY, open);
+  applyDetails();
+}
+
 function setupLayoutChrome() {
   applyRail();
   applyDensity();
+  applyDetails();
+  document.getElementById("btnDetails")?.addEventListener("click", () => showDetails(!detailsOpen()));
   window.addEventListener("resize", () => {
     if (railClassNow() !== railWidthClass) applyRail();
+    applyDetails();
     syncSplitterAria();
   }, { signal: ftSignal });
   document.getElementById("btnRail")?.addEventListener("click", toggleRail);

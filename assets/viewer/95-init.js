@@ -189,7 +189,6 @@ if (!ftHosted) {
     });
   }
 }
-setupHeightSplitter();
 setupColumnSplitter();
 setupGridDelegation();
 setupLayoutChrome();
