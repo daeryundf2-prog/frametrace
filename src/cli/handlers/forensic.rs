@@ -569,12 +569,13 @@ pub fn recover_card(case_dir: &Path, admin: bool) -> Result<(), String> {
         "recover-card completed",
     )?;
     println!(
-        "카드에서 삭제된 영상 {}개를 찾아 {}개를 케이스로 꺼냈습니다 (덮어쓰기 없음 {}, 일부 덮어씀 {}, 전부 덮어씀 {}, 실패 {})",
-        recovery.scan.deleted_entries,
+        "카드에서 삭제된 영상 {}개를 찾아 {}개를 케이스로 꺼냈습니다 (덮어쓰기 없음 {}, 일부 덮어씀 {}, 전부 덮어씀 {}, 빈 영역에서 찾음 {}, 실패 {})",
+        recovery.scan.deleted_entries + recovery.scan.carved + recovery.scan.frame_runs,
         recovery.read_out,
         recovery.scan.intact,
         recovery.scan.partial,
         recovery.scan.overwritten,
+        recovery.scan.carved + recovery.scan.frame_runs,
         recovery.failed
     );
     for warning in &recovery.scan.warnings {

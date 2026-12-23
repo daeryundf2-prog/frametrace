@@ -247,8 +247,14 @@ pub fn recover_from_card<R: Read + Seek>(
         .map_err(|err| format!("{name}: {err} — FAT32·exFAT 카드만 직접 읽을 수 있습니다"))?;
     let mut done = CardRecovery::default();
     done.scan.backend = "fat-native".to_string();
-    let (mut candidates, scan) =
-        crate::recovery_scan::native_candidates(&mut volume, &name, 0, &mut done.scan, progress)?;
+    let (mut candidates, scan) = crate::recovery_scan::native_candidates(
+        case_dir,
+        &mut volume,
+        &name,
+        0,
+        &mut done.scan,
+        progress,
+    )?;
 
     let bytes_of = |runs: &[(u64, u64)]| runs.iter().map(|run| run.1).sum::<u64>();
     // What an earlier run read out stays as it was then, with its marks,
@@ -298,10 +304,21 @@ pub fn recover_from_card<R: Read + Seek>(
         }
         let worn_before = volume.reader().unreadable_bytes();
         let runs = row.byte_runs.clone();
-        let copied = crate::recovery_scan::publish_fat_entry(case_dir, row, &target, &mut |sink| {
-            let written = volume.copy_runs(&runs, sink)?;
-            Ok((written, volume.reader().unreadable_bytes() - worn_before))
-        });
+        let mut copy = |runs: &[(u64, u64)], sink: &mut dyn std::io::Write| {
+            let before = volume.reader().unreadable_bytes();
+            let written = volume.copy_runs(runs, sink)?;
+            Ok((written, volume.reader().unreadable_bytes() - before))
+        };
+        let frames = crate::recovery_scan::frame_kind(row);
+        let copied = if row.source == crate::recovery_scan::SOURCE_FAT_ENTRY {
+            crate::recovery_scan::publish_fat_entry(case_dir, row, &target, &mut |sink| {
+                copy(&runs, sink)
+            })
+        } else if frames.is_some() {
+            crate::recovery_scan::read_native_frames(case_dir, row, &target, &mut copy)
+        } else {
+            crate::recovery_scan::read_native_region(case_dir, row, &target, &mut copy)
+        };
         if let Err(err) = copied {
             failures_in_a_row += 1;
             done.failed += 1;
@@ -309,13 +326,34 @@ pub fn recover_from_card<R: Read + Seek>(
             continue;
         }
         failures_in_a_row = 0;
-        done.read_out += 1;
         read += bytes;
         let worn = volume.reader().unreadable_bytes() - worn_before;
         if worn > 0 {
             row.note.push_str(&format!(
                 " · 카드에서 읽히지 않은 {worn}바이트는 0으로 채웠습니다"
             ));
+        }
+        if let Some(kind) = frames {
+            // Now, while the healthy videos of the card can lend their header.
+            let raw = target.with_extension("raw");
+            if let Err(err) = crate::video_repair::rebuild_frames(case_dir, &raw, kind, &target) {
+                done.failed += 1;
+                done.scan.warnings.push(format!(
+                    "{}: 헤더 없는 영상을 재생용 파일로 만들지 못했습니다 — 꺼낸 데이터는 {}에 있습니다: {err}",
+                    row.name,
+                    raw.display()
+                ));
+                continue;
+            }
+            done.read_out += 1;
+            continue; // checked by the rebuild
+        }
+        done.read_out += 1;
+        if !row.size_exact
+            && let Ok(meta) = fs::metadata(&target)
+        {
+            row.size_bytes = meta.len();
+            row.size_exact = true;
         }
         if let Err(err) = crate::validation::validate_artifact(
             case_dir,
@@ -473,6 +511,57 @@ mod tests {
                 row.id
             );
         }
+        let _ = fs::remove_dir_all(case);
+    }
+
+    /// A complete MP4 box chain around `len` bytes of footage.
+    fn boxed_mp4(seed: u32, len: usize) -> Vec<u8> {
+        let mut mp4 = b"\0\0\0\x18ftypisom\0\0\x02\0isommp42".to_vec();
+        mp4.extend((len as u32 + 8).to_be_bytes());
+        mp4.extend(b"mdat");
+        mp4.extend(crate::fatfs::tests::pattern(seed, len));
+        mp4.extend(b"\0\0\0\x10moov\0\0\0\x08free");
+        mp4
+    }
+
+    /// No directory entry names them any more: found in the free space, read
+    /// out whole, and once.
+    #[test]
+    fn videos_without_a_directory_entry_come_from_the_free_space() {
+        use crate::fatfs::tests::Fat32Builder;
+        let (gone, listed) = (boxed_mp4(1, 90_000), boxed_mp4(2, 70_000));
+        let mut fat = Fat32Builder::new(8, 70_000);
+        let folder = fat.mkdir(2, "DCIM").0;
+        let lost = fat.add_file(folder, "REC001.MP4", &gone);
+        fat.delete(&lost, false);
+        fat.clear_dir(folder);
+        let known = fat.add_file(2, "REC002.MP4", &listed);
+        fat.delete(&known, false);
+        let image = fat.build();
+        let case = new_case("free-space");
+        let run = || {
+            let len = image.len() as u64;
+            let reader = BlockReader::new(Cursor::new(image.clone()), len);
+            recover_from_card(&case, reader, &card(), None).unwrap()
+        };
+        let done = run();
+        assert_eq!(
+            (done.read_out, done.failed),
+            (2, 0),
+            "{:?}",
+            done.scan.warnings
+        );
+        assert_eq!((done.scan.deleted_entries, done.scan.carved), (1, 1));
+        let rows = crate::recovery_scan::latest_candidates(&case);
+        let bytes = |source: &str| {
+            let row = rows.iter().find(|row| row.source == source).unwrap();
+            assert!(row.size_exact);
+            fs::read(case.join(&row.preview_path)).unwrap()
+        };
+        assert!(bytes("unallocated") == gone);
+        assert!(bytes(crate::recovery_scan::SOURCE_FAT_ENTRY) == listed);
+        assert_eq!(run().read_out, 0);
+        assert_eq!(crate::recovery_scan::latest_candidates(&case).len(), 2);
         let _ = fs::remove_dir_all(case);
     }
 }

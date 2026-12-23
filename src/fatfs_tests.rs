@@ -698,7 +698,9 @@ fn open(image: &[u8]) -> Volume<Cursor<Vec<u8>>> {
 }
 
 fn scan_all(volume: &mut Volume<Cursor<Vec<u8>>>) -> Scan {
-    volume.scan(&mut |_, _| {}).expect("scan completes")
+    volume
+        .scan(&mut |_, _| {}, &mut |_, _| {})
+        .expect("scan completes")
 }
 
 fn by_name<'a>(scan: &'a Scan, name: &str) -> &'a Entry {
@@ -803,7 +805,7 @@ fn fat32_deleted_entry_recovers_its_first_short_name_byte_from_the_checksum() {
     let file = fs.add_file(2, "CLIP.AVI", &pattern(5, 600));
     fs.delete(&file, false);
     let mut volume = open(&fs.build());
-    let scan = volume.scan(&mut |_, _| {}).unwrap();
+    let scan = volume.scan(&mut |_, _| {}, &mut |_, _| {}).unwrap();
     assert_eq!(scan.entries[0].name, "CLIP.AVI");
     assert!(scan.entries[0].checksum_ok);
 }
@@ -933,7 +935,7 @@ fn cyclic_fat_chains_terminate() {
     fs.fat_mut()[2] = sub;
     let _ = file;
     let mut volume = open(&fs.build());
-    let scan = volume.scan(&mut |_, _| {}).unwrap();
+    let scan = volume.scan(&mut |_, _| {}, &mut |_, _| {}).unwrap();
     assert_eq!(scan.directories, 1, "root and LOOP share one looped chain");
     // The loop puts LOOP's entries after the root's end marker: V.MP4 is
     // reported once, as a stale entry, and the walk ends.
@@ -948,7 +950,7 @@ fn cyclic_fat_chains_terminate() {
     fs.fat_mut()[3] = 3;
     fs.delete(&sub_ref);
     let mut volume = open(&fs.build());
-    let scan = volume.scan(&mut |_, _| {}).unwrap();
+    let scan = volume.scan(&mut |_, _| {}, &mut |_, _| {}).unwrap();
     // V.MP4 is still marked in use, but its folder is deleted: reported
     // once as lost, never as live.
     assert_eq!(scan.entries.len(), 1);
@@ -1007,7 +1009,7 @@ fn truncated_image_opens_with_a_limit_and_reads_what_is_there() {
         volume.limits()
     );
     assert!(volume.cluster_count() < 400);
-    let scan = volume.scan(&mut |_, _| {}).unwrap();
+    let scan = volume.scan(&mut |_, _| {}, &mut |_, _| {}).unwrap();
     assert!(
         scan.limits
             .iter()
@@ -1119,7 +1121,14 @@ fn partition_tables_locate_the_volume() {
     assert_eq!(found[0].0.table, "mbr");
     assert_eq!(found[0].1, FsKind::Fat32);
     let mut opened = Volume::open(Cursor::new(mbr), 2048 * 512).unwrap();
-    assert_eq!(opened.scan(&mut |_, _| {}).unwrap().entries.len(), 3);
+    assert_eq!(
+        opened
+            .scan(&mut |_, _| {}, &mut |_, _| {})
+            .unwrap()
+            .entries
+            .len(),
+        3
+    );
     // GPT: protective MBR, header at LBA 1, entries at LBA 2, data at 2048.
     let mut gpt = vec![0u8; 2048 * 512];
     gpt[0x1BE + 4] = 0xEE;

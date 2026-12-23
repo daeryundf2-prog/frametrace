@@ -285,18 +285,17 @@ pub fn find_video_signatures_in(
     };
 
     loop {
-        let mut chunk = vec![0u8; CHUNK_SIZE];
+        // A pipe hands out a few KiB per read: whole chunks are collected.
+        let mut scan = Vec::with_capacity(OVERLAP_SIZE + CHUNK_SIZE);
+        scan.extend_from_slice(&overlap);
         let read = reader
-            .read(&mut chunk)
+            .by_ref()
+            .take(CHUNK_SIZE as u64)
+            .read_to_end(&mut scan)
             .map_err(|err| format!("failed to read carve source: {err}"))?;
         if read == 0 {
             break;
         }
-        chunk.truncate(read);
-
-        let mut scan = Vec::with_capacity(overlap.len() + chunk.len());
-        scan.extend_from_slice(&overlap);
-        scan.extend_from_slice(&chunk);
         let scan_start = offset.saturating_sub(overlap.len() as u64);
         scan_buffer_state(&scan, scan_start, offset, &mut hits, &mut suppress, &rules);
         if video_hit_count(&hits) >= rules.max_candidates {
@@ -360,6 +359,32 @@ fn chain_expects(expect: u64, absolute: u64) -> bool {
     expect != 0 && expect == absolute
 }
 
+/// Whether any signature of [`scan_buffer_state`] can start at `index`:
+/// almost no position passes, so the full rules run on a few bytes only.
+/// Must accept every position those rules act on.
+fn may_start(scan: &[u8], index: usize) -> bool {
+    let Some(head) = scan.get(index..index + 8) else {
+        return true;
+    };
+    let ts_sync = |at: usize| scan.get(at) == Some(&0x47);
+    let own = match head[0] {
+        0 => head[1] == 0 && (head[2] == 1 || (head[2] == 0 && head[3] == 1)),
+        0xff => head[1] == 0xd8,
+        0x1a => head[1] == 0x45,
+        0x47 => ts_sync(index + 188),
+        b'R' => head[1] == b'I',
+        b'D' => head[1] == b'H',
+        b'I' => head[1] == b'M',
+        _ => false,
+    };
+    // An MP4 box type or the sync byte of an M2TS packet comes fourth.
+    own || match head[4] {
+        0x47 => ts_sync(index + 4 + 192),
+        b'f' | b'm' => matches!(&head[4..], b"ftyp" | b"moov" | b"mdat"),
+        _ => false,
+    }
+}
+
 /// Header length of an MPEG program-stream pack starting at `at`, when the
 /// bytes there form one: MPEG-2 (`01` marker, 14 bytes + stuffing) or
 /// MPEG-1 (`0010` marker, 12 bytes). `None` when they do not; `Err(())`
@@ -392,6 +417,9 @@ pub(super) fn scan_buffer_state(
     for index in 0..scan.len() {
         let absolute = scan_start + index as u64;
         if absolute < current_chunk_start.saturating_sub(OVERLAP_SIZE as u64) {
+            continue;
+        }
+        if !chain_expects(suppress.mp4_expect, absolute) && !may_start(scan, index) {
             continue;
         }
         // Chains (DHAV frames, PS packs, TS packet runs) split into
