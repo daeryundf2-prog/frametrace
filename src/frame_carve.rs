@@ -88,6 +88,11 @@ trait UnitCheck {
         false
     }
     fn unit(&self, head: &[u8], starting: bool) -> Option<(u64, bool)>;
+    /// Bytes after a unit of `len` that may be padding: writers disagree
+    /// whether an odd AVI chunk gets one.
+    fn maybe_padding(&self, _len: u64) -> u64 {
+        0
+    }
     /// Foreign bytes a chain may skip and continue after (0: none).
     fn max_gap(&self) -> u64 {
         0
@@ -125,12 +130,19 @@ impl UnitCheck for AviCheck {
         let stream = id[0].is_ascii_digit() && id[1].is_ascii_digit();
         let video = stream && matches!(&id[2..4], b"dc" | b"db");
         let audio = stream && &id[2..4] == b"wb";
-        // Index and padding chunks continue a chain but never start one.
-        let filler = !starting && ((&id[..2] == b"ix" && id[2].is_ascii_digit()) || id == b"JUNK");
+        // Index, padding and side-data chunks (GPS / sensor text between the
+        // frames) continue a chain but never start one.
+        let filler = !starting
+            && ((&id[..2] == b"ix" && id[2].is_ascii_digit())
+                || id == b"JUNK"
+                || (stream && matches!(&id[2..4], b"tx" | b"st" | b"pc")));
         if !(video || audio || filler) || size == 0 || size > MAX_AVI_CHUNK {
             return None;
         }
-        Some((8 + size + (size & 1), video))
+        Some((8 + size, video))
+    }
+    fn maybe_padding(&self, len: u64) -> u64 {
+        len & 1
     }
 }
 
@@ -184,6 +196,8 @@ struct Tracker {
     largest: u64,
     /// Picture number of the run's last video unit.
     last_order: Option<u32>,
+    /// [`UnitCheck::maybe_padding`] of the last unit, not skipped yet.
+    padding: u64,
 }
 
 /// Floor of the size a picture start across a gap may have.
@@ -207,6 +221,7 @@ impl Tracker {
             mode: Mode::Search(from),
             largest: 0,
             last_order: None,
+            padding: 0,
         }
     }
 }
@@ -420,11 +435,21 @@ impl FrameScanner {
                             }
                             break;
                         }
+                        let padding = self.trackers[index].padding;
                         let head = self.peek(next, peek);
                         match check.unit(head, false) {
+                            None if padding > 0 => {
+                                let tracker = &mut self.trackers[index];
+                                tracker.padding = 0;
+                                if let Mode::Follow { next, .. } = &mut tracker.mode {
+                                    *next += padding;
+                                }
+                            }
                             Some((len, video)) => {
+                                let padding = check.maybe_padding(len);
                                 let order = if video { check.order(head) } else { None };
                                 let tracker = &mut self.trackers[index];
+                                tracker.padding = padding;
                                 if video {
                                     tracker.largest = tracker.largest.max(len);
                                     tracker.last_order = order.or(tracker.last_order);
@@ -518,14 +543,16 @@ impl FrameScanner {
                                         Some(false) => {}
                                         None => break,
                                     }
-                                } else if next + peek as u64 > end {
+                                } else if next + check.maybe_padding(len) + peek as u64 > end {
                                     // A start counts once the following unit
                                     // also parses (one stray match is noise);
                                     // until it is buffered the search waits.
                                     if !eof {
                                         break;
                                     }
-                                } else if check.unit(self.peek(next, peek), false).is_some() {
+                                } else if (0..=check.maybe_padding(len)).any(|pad| {
+                                    check.unit(self.peek(next + pad, peek), false).is_some()
+                                }) {
                                     started = Some((pos, len, video));
                                     break;
                                 }
@@ -537,6 +564,8 @@ impl FrameScanner {
                         match started {
                             Some((start, len, video)) => {
                                 let order = check.order(self.peek(start, peek));
+                                let padding = check.maybe_padding(len);
+                                self.trackers[index].padding = padding;
                                 self.trackers[index].largest = if video { len } else { 0 };
                                 self.trackers[index].last_order = order;
                                 self.trackers[index].mode = Mode::Follow {
@@ -602,12 +631,48 @@ mod tests {
         out
     }
 
+    /// A dashcam that never pads odd chunks and writes sensor data between
+    /// the frames (GX5): one run, whole.
+    #[test]
+    fn unpadded_chunks_and_side_data_keep_the_run_together() {
+        let mut footage = Vec::new();
+        for i in 0..40usize {
+            for (id, len) in [
+                (b"03st", 80),
+                (b"00dc", 3001 + i),
+                (b"01dc", 900 + i),
+                (b"02wb", 1001),
+            ] {
+                footage.extend_from_slice(id);
+                footage.extend_from_slice(&(len as u32).to_le_bytes());
+                footage.extend(std::iter::repeat_n(0x11u8, len));
+            }
+        }
+        // It starts on the first frame: side data never starts a run.
+        let lead = 88;
+        let mut stream = vec![0xA5u8; 5_001];
+        stream.extend(&footage);
+        stream.extend(vec![0x5Au8; 9_000]);
+        for feed in [1, 4093, 1 << 20] {
+            let mut scanner = FrameScanner::new(None::<AvccProbe>);
+            for piece in stream.chunks(feed) {
+                scanner.feed(piece);
+            }
+            let runs = scanner.finish();
+            assert_eq!(runs.len(), 1, "{runs:?}");
+            assert_eq!(runs[0].start, 5_001 + lead);
+            assert_eq!(runs[0].end, 5_001 + footage.len() as u64);
+            assert_eq!(runs[0].video_frames, 80);
+        }
+    }
+
     #[test]
     fn finds_headerless_avi_runs_between_foreign_bytes() {
         let mut stream = vec![0xA5u8; 5_001];
         let first = stream.len() as u64;
         stream.extend(avi_frames(40));
-        let first_end = stream.len() as u64;
+        // The padding after the last chunk belongs to no chunk.
+        let first_end = stream.len() as u64 - 1;
         stream.extend(vec![0x5Au8; 70_000]);
         let second = stream.len() as u64;
         stream.extend(avi_frames(35));

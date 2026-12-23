@@ -350,7 +350,7 @@ fn printable(id: &[u8]) -> bool {
 fn is_movi_id(id: &[u8]) -> bool {
     let stream = id[0].is_ascii_digit()
         && id[1].is_ascii_digit()
-        && matches!(&id[2..4], b"dc" | b"db" | b"wb" | b"tx" | b"pc");
+        && matches!(&id[2..4], b"dc" | b"db" | b"wb" | b"tx" | b"st" | b"pc");
     let index = &id[..2] == b"ix" && id[2].is_ascii_digit() && id[3].is_ascii_digit();
     stream || index || id == b"JUNK" || id == b"LIST"
 }
@@ -396,6 +396,17 @@ impl AviStats {
 
 fn leading_note(frames: u64) -> String {
     format!("첫 키프레임 앞의 {frames}프레임은 참조 화면이 없어 디코딩할 수 없으므로 뺐습니다")
+}
+
+/// Where the chunk after the one of `size` at `pos` starts. The format pads
+/// odd chunks to even length, but some dashcams do not: without the padding
+/// when a movi chunk follows directly.
+fn next_movi_chunk(data: &[u8], pos: usize, size: usize) -> usize {
+    let end = pos + 8 + size;
+    if size & 1 == 1 && !data.get(end..end + 4).is_some_and(is_movi_id) {
+        return end + 1;
+    }
+    end
 }
 
 /// Where an AVI's intact chunk chain ends in `buf`, a prefix of the file
@@ -447,11 +458,17 @@ pub(crate) fn avi_data_end(buf: &[u8], complete: bool) -> Option<usize> {
                 continue;
             }
         }
-        let next = pos + 8 + size + (size & 1);
-        if next > buf.len() {
+        if pos + 8 + size + (size & 1) > buf.len() {
             return complete.then_some(pos);
         }
-        pos = next;
+        if inside && !complete && pos + 8 + size + 4 > buf.len() {
+            return None; // too early to tell whether a padding byte follows
+        }
+        pos = if inside {
+            next_movi_chunk(buf, pos, size)
+        } else {
+            pos + 8 + size + (size & 1)
+        };
     }
 }
 
@@ -519,7 +536,7 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
         if id[0].is_ascii_digit() {
             chunks.push((p, size));
         }
-        p += 8 + size + (size & 1);
+        p = next_movi_chunk(data, p, size);
     }
     if stats.broken_at.is_none() && p < movi_end {
         stats.broken_at = Some(p as u64);
@@ -556,9 +573,14 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
     out.extend_from_slice(b"LIST\0\0\0\0movi");
     let movi_fourcc = movi_list + 8;
     let mut index = Vec::with_capacity(chunks.len() * 16);
+    // Per stream: the other camera's first frame is a key frame too.
+    let mut per_stream = std::collections::BTreeMap::<usize, u32>::new();
     let mut first_video = true;
     for &(at, size) in &chunks {
         let id = &data[at..at + 4];
+        *per_stream
+            .entry(usize::from(id[0] - b'0') * 10 + usize::from(id[1].saturating_sub(b'0')))
+            .or_default() += 1;
         let body = &data[at + 8..at + 8 + size];
         let key = if is_video(at) {
             let key = first_video || avi_keyframe(body, hevc);
@@ -588,10 +610,7 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
     out.extend_from_slice(&index);
     let riff_size = (out.len() - 8) as u32;
     put_le32(&mut out, 4, riff_size);
-    patch_avi_header(
-        &mut out[hdrl_at..hdrl_at + hdrl_len],
-        stats.video_frames as u32,
-    );
+    patch_avi_header(&mut out[hdrl_at..hdrl_at + hdrl_len], &per_stream);
     Ok((out, stats))
 }
 
@@ -632,15 +651,31 @@ fn avi_video_handler(hdrl: &[u8]) -> Option<String> {
         })
 }
 
-/// avih: total frames + AVIF_HASINDEX; the video strh: its length.
-fn patch_avi_header(hdrl: &mut [u8], video_frames: u32) {
-    for (id, at, size) in avi_header_chunks(hdrl) {
+/// avih: total frames + AVIF_HASINDEX; every stream's strh: its own chunk
+/// count, by stream number (a front + rear recording has two video streams).
+fn patch_avi_header(hdrl: &mut [u8], frames: &std::collections::BTreeMap<usize, u32>) {
+    let mut longest = 0u32;
+    let chunks = avi_header_chunks(hdrl);
+    let mut streams: Vec<(usize, usize)> = chunks
+        .iter()
+        .filter(|(id, _, size)| id == b"strh" && *size >= 36)
+        .map(|(_, at, size)| (*at, *size))
+        .collect();
+    streams.sort_unstable();
+    for (stream, (at, _)) in streams.into_iter().enumerate() {
+        let count = frames.get(&stream).copied().unwrap_or(0);
+        if matches!(&hdrl[at..at + 4], b"vids" | b"txts") {
+            put_le32(hdrl, at + 32, count);
+        }
+        if &hdrl[at..at + 4] == b"vids" {
+            longest = longest.max(count);
+        }
+    }
+    for (id, at, size) in chunks {
         if &id == b"avih" && size >= 20 {
             let flags = le32(hdrl, at + 12).unwrap_or(0) | 0x10;
             put_le32(hdrl, at + 12, flags);
-            put_le32(hdrl, at + 16, video_frames);
-        } else if &id == b"strh" && size >= 36 && &hdrl[at..at + 4] == b"vids" {
-            put_le32(hdrl, at + 32, video_frames);
+            put_le32(hdrl, at + 16, longest);
         }
     }
 }
@@ -1744,6 +1779,54 @@ mod tests {
         let broken = broken_avi(4, true);
         assert_eq!(avi_data_end(&broken, false), Some(intact.len()));
         assert_eq!(avi_data_end(b"not an avi at all", false), Some(0));
+    }
+
+    /// The dashcam wrote no padding: nothing is cut off at the first odd
+    /// chunk, and the copy is padded as the format wants.
+    #[test]
+    fn a_two_camera_avi_is_not_shown_twice_as_long() {
+        let mut one = broken_avi(1, false);
+        let strl = one.windows(4).position(|w| w == b"strl").unwrap() - 8;
+        let len = 8 + le32(&one, strl + 4).unwrap() as usize;
+        let second = one[strl..strl + len].to_vec();
+        one.splice(strl + len..strl + len, second);
+        let hdrl = one.windows(4).position(|w| w == b"hdrl").unwrap() - 4;
+        let size = le32(&one, hdrl).unwrap() + len as u32;
+        put_le32(&mut one, hdrl, size);
+        let movi = one.windows(4).position(|w| w == b"movi").unwrap() + 4;
+        one.truncate(movi);
+        for _ in 0..6 {
+            one.extend(chunk(b"00dc", &[0xFF, 0xD8, 1, 2]));
+            one.extend(chunk(b"01dc", &[0xFF, 0xD8, 3, 4]));
+        }
+        let (fixed, stats) = repair_avi(&one).unwrap();
+        assert_eq!(stats.video_frames, 12);
+        let avih = fixed.windows(4).position(|w| w == b"avih").unwrap();
+        assert_eq!(le32(&fixed, avih + 8 + 16), Some(6));
+        let lengths: Vec<_> = (0..fixed.len() - 4)
+            .filter(|at| &fixed[*at..*at + 4] == b"strh")
+            .map(|at| le32(&fixed, at + 8 + 32).unwrap())
+            .collect();
+        assert_eq!(lengths, [6, 6]);
+    }
+
+    #[test]
+    fn an_avi_without_padding_is_read_and_rebuilt_whole() {
+        let padded = broken_avi(5, false);
+        let movi = padded.windows(4).position(|w| w == b"movi").unwrap() + 4;
+        let mut source = padded[..movi].to_vec();
+        let (mut at, mut odd) = (movi, 0);
+        while at + 8 <= padded.len() && is_movi_id(&padded[at..at + 4]) {
+            let size = le32(&padded, at + 4).unwrap() as usize;
+            source.extend(&padded[at..at + 8 + size]);
+            odd += size & 1;
+            at += 8 + size + (size & 1);
+        }
+        assert!(odd > 0, "the fixture has odd chunks");
+        assert_eq!(avi_data_end(&source, true), Some(source.len()));
+        let (fixed, stats) = repair_avi(&source).unwrap();
+        assert_eq!((stats.video_frames, stats.audio_chunks), (5, 5));
+        assert_eq!(repair_avi(&padded).unwrap().0, fixed);
     }
 
     #[test]
