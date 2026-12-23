@@ -1145,7 +1145,11 @@ pub(crate) fn drain_after_busy_release(state: &SharedState) {
     let _gate = match MARKS_GATE.try_lock() {
         Ok(gate) => gate,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            #[cfg(test)]
+            SKIPPED_DRAINS.with(|skipped| skipped.set(skipped.get() + 1));
+            return;
+        }
     };
     drain_queue_under_gate(state, &case_dir);
 }
@@ -1189,6 +1193,9 @@ thread_local! {
     /// the marks gate still held — where a job's release used to strand it.
     pub(crate) static AFTER_QUEUE_WRITE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Drains this thread left to the holder of the gate. The gate is one per
+    /// process, so in tests the holder can be another test's server.
+    pub(crate) static SKIPPED_DRAINS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Marks import while phase-2 enrichment is running (`review-partial` +

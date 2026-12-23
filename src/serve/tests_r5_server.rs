@@ -582,6 +582,16 @@ fn s10_save_queued_as_the_job_ends_is_applied_at_once() {
     ));
     super::marks::AFTER_QUEUE_WRITE.with(|hook| *hook.borrow_mut() = None);
     assert_eq!(saved["ok"], true, "{saved}");
+    // The first skip is the job's own, inside the save. A second one means the
+    // save did drain but met another test's gate: only then drain again.
+    super::marks::SKIPPED_DRAINS.with(|skipped| {
+        while skipped.get() > 1 {
+            skipped.set(1);
+            super::marks::drain_after_busy_release(&state);
+            std::thread::yield_now();
+        }
+        assert_eq!(skipped.get(), 1, "the job's drain ran inside the save");
+    });
     assert_eq!(
         pending_marks_count(&case),
         Some(0),

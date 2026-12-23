@@ -42,6 +42,10 @@ fn bound(case: &Path) -> SharedState {
 
 #[test]
 fn cancelled_export_selected_writes_a_manifest_marked_partial() {
+    // The tests that stamp every running export would stamp this one too.
+    let _serial = super::media::ABANDONED_EXPORTS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let case = scratch("r3-cancel");
     let sources = case.join("src");
     std::fs::create_dir_all(&sources).unwrap();
@@ -109,6 +113,10 @@ fn cancelled_export_selected_writes_a_manifest_marked_partial() {
 
 #[test]
 fn uncancelled_export_selected_reports_complete() {
+    // The tests that stamp every running export would stamp this one too.
+    let _serial = super::media::ABANDONED_EXPORTS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let case = scratch("r3-full");
     let source = case.join("src/a.mp4");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
