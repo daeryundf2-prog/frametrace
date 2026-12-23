@@ -336,7 +336,7 @@ html:root .ft-viewer .count-pills button.toggle.is-zero:not([aria-pressed="true"
 .ft-viewer.density-list .grid { --card-h: 76px; --card-min-w: 260px; padding: 4px 8px 8px; }
 .ft-viewer.density-list .card { flex-direction: row; border-color: transparent; background: transparent; }
 .ft-viewer.density-list .card:hover { background: var(--surface-2); }
-.ft-viewer.density-list .card.active { background: var(--accent-soft); }
+.ft-viewer.density-list .card.active, .ft-viewer.density-list .card[aria-selected="true"] { background: var(--accent-soft); }
 .ft-viewer.density-list .card .thumb { flex: 0 0 116px; margin: 5px 0 5px 5px; border-radius: var(--radius); overflow: hidden; }
 .ft-viewer.density-list .card .meta { flex: 1 1 auto; justify-content: center; padding: 4px 8px 4px 10px; gap: 1px; }
 .ft-viewer.density-list .card .time-row { order: -1; }
@@ -349,7 +349,7 @@ html:root .ft-viewer .count-pills button.toggle.is-zero:not([aria-pressed="true"
 .ft-viewer .pager { padding: 4px 12px; }
 .ft-viewer.vgrid #pageStatus { display: none; }
 /* the video keeps its width next to open details: icons only */
-@media (max-width: 1599.98px) { .ft-viewer.details-open #mediaToolbar .tb-main > span { display: none; } }
+@media (max-width: 1599.98px) { .ft-viewer.details-open #mediaToolbar .tb-main > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
 .ft-viewer .note-row { background: var(--surface); }
-.ft-viewer .note-row .note-input { margin: 0; height: 40px; min-height: 40px; max-height: 160px; border: 0; border-top: 1px solid var(--border); border-radius: 0; padding: 9px 12px; font-size: var(--fs-sm); background: var(--surface); color: var(--text); }
-.ft-viewer .media-title #btnDetails { height: 24px; padding: 0 10px; font-size: var(--fs-xs); flex: none; }
+.ft-viewer .note-row .note-input { margin: 0; field-sizing: content; min-height: 40px; max-height: 160px; border: 0; border-top: 1px solid var(--border); border-radius: 0; padding: 9px 12px; font-size: var(--fs-sm); background: var(--surface); color: var(--text); }
+html:root .ft-viewer #btnDetails { height: 24px; min-height: 24px; padding: 0 10px; font-size: var(--fs-xs); flex: none; }

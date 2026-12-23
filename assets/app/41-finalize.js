@@ -1009,8 +1009,12 @@ function finPaint() {
   finEl("btnFinalRecheck").disabled = FIN.busy || FIN.loading;
   const result = finResultHtml();
   finSetHtml(finEl("finalLinks"), result);
-  // What was made comes first: the examiner is here to open it.
-  if (result && finEl("finalVerdict").nextElementSibling !== finEl("finalLinks")) finEl("finalVerdict").after(finEl("finalLinks"));
+  // What was just made comes first: the examiner is here to open it. An
+  // earlier result stays below the checks that say what changed since.
+  const made = verdict.classList.contains("done") && !!result;
+  if (made !== (verdict.nextElementSibling === finEl("finalLinks"))) {
+    if (made) verdict.after(finEl("finalLinks")); else finEl("finalAdvanced").before(finEl("finalLinks"));
+  }
   const mount = finMount();
   if (FIN.busy) mount.setAttribute("aria-busy", "true"); else mount.removeAttribute("aria-busy");
 }

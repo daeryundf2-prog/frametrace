@@ -578,6 +578,9 @@ $("btnSaveLog").addEventListener("click", () => {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
+$("jobsLog").addEventListener("toggle", () => {
+  if ($("jobsLog").open) $("btnLogBottom").click(); // the newest lines tell the story
+});
 $("log").addEventListener("scroll", () => {
   if (logAtBottom($("log"))) $("btnLogBottom").hidden = true;
 });

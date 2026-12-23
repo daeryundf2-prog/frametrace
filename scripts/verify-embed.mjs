@@ -34,6 +34,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { startIsolatedServer } from './lib/isolated-server.mjs';
+import { revealInGrid } from './lib/reveal-card.mjs';
 import {
   appMarkup, appBundleJs, viewerBundleJs, viewerFragment, includeViewerBody, inlineIcons,
   concatParts, tokensPath, kitPath, viewerOwnCssPaths, topLevelBindings, scanCode, callArgs, VIEWER_INCLUDE,
@@ -239,14 +240,17 @@ await host.keyboard.press('k');
 if (shellHosts) {
   await host.evaluate(() => hCloseSheet('finalize', false));
   await host.evaluate(() => hOpenSheet('jobs', document.getElementById('hBtnJobs')));
+  await host.locator('#jobsLog > summary').click(); // the log starts folded
   await host.waitForSelector(sheetBtnSel, { state: 'visible', timeout: 10000 });
 }
+const railFolded = () => host.evaluate(() => document.getElementById('ftViewer').classList.contains('rail-collapsed'));
+const railBefore = await railFolded();
 await host.focus(sheetBtnSel);
 await host.keyboard.press('j');
 await host.keyboard.press('1');
 await host.keyboard.press('Control+b');
 if (shellHosts) await host.evaluate(() => hCloseSheet('jobs', false));
-check('4 keys-off inputs/buttons: active card + marks unchanged', await activeId(host) === first && !(await markOf(host, first)) && await host.evaluate(() => !document.getElementById('ftViewer').classList.contains('rail-collapsed') || window.innerWidth < 1000), `active ${await activeId(host)}`);
+check('4 keys-off inputs/buttons: active card + marks unchanged', await activeId(host) === first && !(await markOf(host, first)) && await railFolded() === railBefore, `active ${await activeId(host)}`);
 await host.focus(stripBtnSel);
 await host.keyboard.press('j');
 const second = await activeId(host);
@@ -375,6 +379,7 @@ await host.waitForTimeout(300);
 check('7 closePopout(): popout{open:false}', await host.evaluate(() => !FTViewer.isPoppedOut() && window.__ev.some((e) => e.type === 'popout' && e.detail.open === false)));
 
 // 6 computed style: hosted vs standalone
+await revealInGrid(host, '.mark-chip.important');
 const SPOTS = ['.ft-viewer .card', '.ft-viewer .topbar', '#selectionBar button.primary', '#exportMenuList', '.mark-chip.important', '#toastHost .toast'];
 const styleOf = (page) => page.evaluate((sels) => sels.map((s) => {
   const el = document.querySelector(s);

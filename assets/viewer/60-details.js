@@ -203,14 +203,27 @@ function renderDetails() {
   const metaEl = els.summaryList;
   metaEl.insertAdjacentHTML("afterend", `<div class="tag-editor-wrap">${tagEditorHtml}
   </div>`);
-  document.getElementById("noteRow").innerHTML = `<textarea id="evidenceNote" class="note-input" rows="1" placeholder="${t("note.placeholder")}" aria-label="${escapeHtml(t("note.placeholder"))}"${locked ? ` readonly aria-readonly="true" title="${escapeHtml(t(lockKey("save.readonlyEdit")))}"` : ""}>${escapeHtml(state.notes[record.id] || "")}</textarea>`;
-  document.getElementById("evidenceNote").addEventListener("input", e => {
-    if (refuseLockedEdit()) { e.target.value = state.notes[record.id] || ""; return; } // R5 U1
-    const value = e.target.value;
-    if (value.trim()) state.notes[record.id] = value;
-    else state.notes[record.id] = "";
-    touchAnnotation(record.id);
-  });
+  // The field stays the same element while its record does: a render during
+  // typing would take the caret and a half-composed syllable, and the next
+  // key would be a shortcut.
+  const noteRow = document.getElementById("noteRow");
+  const noteKey = JSON.stringify([record.id, locked && lockKey("save.readonlyEdit"), state.locale]);
+  const noteText = state.notes[record.id] || "";
+  const noteField = document.getElementById("evidenceNote");
+  if (noteField && noteRow.dataset.key === noteKey) {
+    // Different only when another window changed it.
+    if ((noteField.value.trim() ? noteField.value : "") !== noteText) noteField.value = noteText;
+  } else {
+    noteRow.dataset.key = noteKey;
+    noteRow.innerHTML = `<textarea id="evidenceNote" class="note-input" rows="1" placeholder="${t("note.placeholder")}" aria-label="${escapeHtml(t("note.placeholder"))}"${locked ? ` readonly aria-readonly="true" title="${escapeHtml(t(lockKey("save.readonlyEdit")))}"` : ""}>${escapeHtml(noteText)}</textarea>`;
+    document.getElementById("evidenceNote").addEventListener("input", e => {
+      if (refuseLockedEdit()) { e.target.value = state.notes[record.id] || ""; return; } // R5 U1
+      const value = e.target.value;
+      if (value.trim()) state.notes[record.id] = value;
+      else state.notes[record.id] = "";
+      touchAnnotation(record.id);
+    });
+  }
   ftRoot.querySelectorAll(".tag-btn").forEach(btn => {
     btn.addEventListener("click", () => {
       toggleTag(record.id, btn.dataset.presetTag);

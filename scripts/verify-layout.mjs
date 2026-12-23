@@ -694,6 +694,8 @@ try {
     await page.evaluate(() => { const s = document.getElementById('sortBy'); s.value = 'id'; s.dispatchEvent(new Event('change', { bubbles: true })); });
     await page.locator('#btnRail').click();
     await sleep(300);
+    await page.evaluate(() => { document.getElementById('recordGrid').scrollTop = 0; });
+    await sleep(300);
     const r17 = await page.evaluate(() => {
       const pill = document.getElementById('pillAnomaly');
       const bar = document.querySelector('.ft-viewer .topbar');
