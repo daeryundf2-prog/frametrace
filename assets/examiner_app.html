@@ -63,7 +63,7 @@
     <div class="h-pop" id="hToolsPop" role="group" aria-label="외부 도구 · 감사 로그" data-keys="off" hidden>
       <div class="h-pop-title">외부 도구 · 감사 로그</div>
       <div class="h-env" id="hEnv"></div>
-      <p class="h-pop-note">없는 도구가 있어도 폴더 분석은 동작합니다. E01에는 libewf, 삭제 파일 조사에는 Sleuth Kit이 필요합니다.</p>
+      <p class="h-pop-note">없는 도구가 있어도 폴더 분석은 동작합니다. NTFS 이미지를 조사하려면 Sleuth Kit이 필요합니다.</p>
     </div>
   </div>
   <div class="h-popwrap">
@@ -121,7 +121,6 @@
           <ul class="ev-recent-list" id="evRecentList" aria-labelledby="evRecentTitle"></ul>
         </div>
         <div class="ev-dropveil" id="evDropVeil" aria-hidden="true"><svg class="ic" aria-hidden="true"><use href="#i-file-image"/></svg>여기에 놓으십시오</div>
-        <small class="need" id="e01Need" hidden>libewf 미설치 — E01을 분석하려면 tools/libewf 폴더 또는 PATH에 ewf* 도구가 필요합니다 (상단 ‘도구’ 참고)</small>
         <div class="preflight" id="preflight" aria-live="polite" hidden></div>
         <div class="resumebox" id="resumeBox" hidden>
           <span id="resumeText"></span>
@@ -169,9 +168,9 @@
             </div>
             </div>
             <div class="checks" id="verifyRow" style="display:none;">
-              <p class="case-hint">E01은 추출 없이 바로 분석해 뷰어를 엽니다. 영상은 재생·추출할 때만 이미지에서 읽습니다.</p>
-              <label><input type="checkbox" id="skipE01Verify"> E01 해시 검증 생략 (기본: 뷰어를 연 뒤 백그라운드에서 ewfverify로 검증 — 최종 증거용은 생략 비권장)</label>
-              <label><input type="checkbox" id="rawE01"> 원본 이미지를 raw로 먼저 전체 추출 (예전 방식 — 이미지 크기만큼 시간·디스크가 듭니다)</label>
+              <p class="case-hint">이미지는 추출 없이 바로 분석해 뷰어를 엽니다. 영상은 재생·추출할 때만 이미지에서 읽습니다.</p>
+              <label><input type="checkbox" id="skipE01Verify"> E01 해시 검증 생략 (기본: 뷰어를 연 뒤 백그라운드에서 검증 — 최종 증거용은 생략 비권장)</label>
+              <label><input type="checkbox" id="rawE01"> 원본 이미지를 raw로 먼저 전체 추출 (libewf 도구가 필요하고, 이미지 크기만큼 시간·디스크가 듭니다)</label>
             </div>
           </div>
         </details>

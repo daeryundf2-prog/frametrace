@@ -2,7 +2,7 @@
 
 use super::*;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum InputKind {
     Folder,
     E01,
@@ -29,8 +29,8 @@ impl InputKind {
             ],
             InputKind::E01Direct => &[
                 "케이스 준비",
-                "E01 메타데이터 (ewfinfo)",
-                "파일시스템 조사 (export 생략)",
+                "이미지 확인",
+                "파일 목록 읽기",
                 "논리 파일 색인",
                 "리뷰 생성",
             ],

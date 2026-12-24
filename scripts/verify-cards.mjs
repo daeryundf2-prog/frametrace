@@ -41,12 +41,13 @@ try {
   const context = await browser.newContext({ viewport: { width: 1366, height: 768 } });
   const errors = [];
   let cards = [];
+  let unmounted = [];
   let starts = 0;
   const card = (id, videos = 12) => ({ id, root: cardDir, label: 'BLACKBOX', total_bytes: 64e9, video_files: videos, complete: true });
   const open = async () => {
     const page = await context.newPage();
     page.on('pageerror', (e) => errors.push(String(e)));
-    await page.route('**/api/cards', (route) => route.fulfill({ json: { ok: true, cards } }));
+    await page.route('**/api/cards', (route) => route.fulfill({ json: { ok: true, cards, unmounted } }));
     page.on('request', (r) => { if (r.url().endsWith('/api/start')) starts++; });
     await page.goto(`${server.base}/?token=${server.token}`);
     await page.waitForSelector('#sourcePath');
@@ -63,6 +64,20 @@ try {
   await polled(page, 2);
   await page.waitForTimeout(8000);
   check('a. a card without visible videos is offered, never started', starts === 0 && /보이는 영상 없음/.test(await box(page).innerText()) && await box(page).getByRole('button', { name: '삭제된 영상 찾기' }).isVisible());
+
+  // A PC set up to protect evidence media keeps the card offline.
+  cards = [];
+  unmounted = [{ disk: 4, total_bytes: 31719424000, offline: true, read_only: true }];
+  await box(page).getByRole('button', { name: '이미지 파일 고르기' }).waitFor({ timeout: 10000 });
+  const closed = await box(page).innerText();
+  check('a2. a card Windows keeps closed is explained and never started', /바로 열 수 없습니다/.test(closed) && /오프라인·읽기 전용/.test(closed) && /이미지 파일/.test(closed) && starts === 0, closed.replace(/\s+/g, ' '));
+  await shot(page, 'card-unmounted');
+  await box(page).getByRole('button', { name: '이미지 파일 고르기' }).click();
+  check('a2. its button opens the file picker', !!(await until(async () => page.locator('[role="dialog"]:visible').count(), 5000)));
+  await page.keyboard.press('Escape');
+  unmounted = [];
+  await polled(page, 2);
+  check('a2. gone with the card', await box(page).isHidden());
 
   await page.locator('#sourcePath').pressSequentially('D');
   cards = [card('one')];

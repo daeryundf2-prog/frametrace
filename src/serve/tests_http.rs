@@ -58,6 +58,7 @@ const EXPECTED_ROUTES: &[(&str, &str)] = &[
     // R4-B6 / R4-B2.
     ("GET", "/api/marks-pending"),
     ("POST", "/api/launch-code"),
+    ("POST", "/api/client-summary"),
     ("POST", "/api/start"),
     ("POST", "/api/finalize"),
     ("POST", "/api/recover-deleted"),

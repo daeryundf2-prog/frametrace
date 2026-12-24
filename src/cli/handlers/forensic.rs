@@ -27,7 +27,7 @@ pub fn inspect_e01(
             path: e01_file.to_path_buf(),
             source_id: None,
             write_protect: None,
-            acquisition_tool: Some("libewf ewfinfo".to_string()),
+            acquisition_tool: Some(e01::inspecting_tool(&options).to_string()),
             evidence_hash: None,
             notes: Some("Auto-registered by inspect-e01".to_string()),
             metadata_json: None,
@@ -49,7 +49,7 @@ pub fn inspect_e01(
         // TSK reads the E01 through libewf, so filesystem triage needs no
         // raw export; decompression makes any probe-class timeout
         // meaningless, so run unbounded.
-        println!("filesystem triage: mmls/fls read the E01 via libewf (no export)");
+        println!("filesystem triage: the E01 is read in place (no export)");
         let tsk_options = crate::tsk::TskInspectOptions {
             timeout_secs: None,
             ..Default::default()
@@ -273,6 +273,10 @@ fn inspect_image_run(
     options: TskInspectOptions,
 ) -> Result<Option<String>, String> {
     ensure_case(case_dir)?;
+    // Without Sleuth Kit the built-in FAT32 / exFAT reader lists the image.
+    // One the caller named explicitly is never replaced.
+    let native = options.fls_bin == "fls"
+        && crate::tool_policy::resolve_tool_binary(&options.fls_bin, &["fls"]).is_err();
     let source = case_db::register_evidence_source(
         case_dir,
         &case_db::EvidenceSourceInput {
@@ -282,7 +286,14 @@ fn inspect_image_run(
             write_protect: Some(
                 "treat image as read-only; recover into derived artifacts".to_string(),
             ),
-            acquisition_tool: Some("Sleuth Kit mmls/fls".to_string()),
+            acquisition_tool: Some(
+                if native {
+                    "FrameTrace FAT32/exFAT reader"
+                } else {
+                    "Sleuth Kit mmls/fls"
+                }
+                .to_string(),
+            ),
             evidence_hash: None,
             notes: Some("Auto-registered by inspect-image".to_string()),
             metadata_json: Some(tsk_inspect_options_json(&options)),
@@ -303,7 +314,17 @@ fn inspect_image_run(
         // honest progress.
         let _ = case_db::report_job_progress(case_dir, &progress_job_id, None, entries_seen);
     };
-    let result = match tsk::inspect_image(case_dir, image_file, &options, Some(&fls_progress)) {
+    let inspected = if native {
+        crate::native_image::inspect(
+            case_dir,
+            image_file,
+            options.partition_offset,
+            options.max_entries,
+        )
+    } else {
+        tsk::inspect_image(case_dir, image_file, &options, Some(&fls_progress))
+    };
+    let result = match inspected {
         Ok(result) => result,
         Err(err) => {
             let _ = case_db::fail_job(case_dir, &job.job_id, &err);
@@ -547,6 +568,20 @@ pub fn scan_deleted(case_dir: &Path) -> Result<(), String> {
     for warning in &summary.warnings {
         println!("warning: {warning}");
     }
+    Ok(())
+}
+
+/// See [`crate::client_summary`].
+pub fn client_summary(
+    case_dir: &Path,
+    at: &str,
+    clock_offset: i64,
+    minutes: i64,
+) -> Result<(), String> {
+    ensure_case(case_dir)?;
+    let moment = crate::client_summary::Moment::parse(at, clock_offset, minutes)?;
+    let path = crate::client_summary::write(case_dir, &moment)?;
+    println!("client summary: {}", path.display());
     Ok(())
 }
 

@@ -13,14 +13,16 @@ Target environment: Windows 10/11 x64, local examiner PC, attached HDD/SSD/SD ca
    `choco install ffmpeg`) and make sure both tools are in `PATH`:
    - `ffmpeg.exe`
    - `ffprobe.exe`
-4. Install libewf tools if E01/Ex01 evidence containers will be processed.
+4. Optional: libewf tools, only to export an E01 to a raw image or for Ex01/L01/S01.
+   E01 images are read and verified without them.
    Upstream ships source only for Windows, so use the automated source build:
    - `powershell -ExecutionPolicy Bypass -File scripts/build-libewf-tools.ps1` (installs a per-user
      MSYS2, builds libewf, drops `ewf*.exe` + `libewf-3.dll` and its DLLs into
      `target/release/tools/libewf`; pass `-Destination <FrameTrace folder>\tools\libewf`
      for a portable copy; no admin required)
    - or place a trusted community build (exes + DLLs) into `tools/libewf/`.
-5. Install The Sleuth Kit tools if raw-image file-system inspection or deleted inode recovery will be processed
+5. Optional: The Sleuth Kit tools, for images with NTFS or other file systems
+   (FAT32 and exFAT images are read without them)
    (`winget install Sleuthkit.Sleuthkit` or `https://sleuthkit.org`):
    - `mmls.exe`
    - `fls.exe`
@@ -141,6 +143,8 @@ the local review workstation on `127.0.0.1` and opens it in the browser.
 4. 이어서 카드에서 **삭제된 영상**을 찾아 케이스로 꺼낸다. Windows가 관리자 승인을 요구하면 화면 위에 [승인하고 찾기]가 나온다.
    끝날 때까지 카드를 빼지 않는다. 꺼낸 영상은 카드를 뺀 뒤에도 볼 수 있다.
 
+카드를 꽂았는데 **"바로 열 수 없습니다"**가 나오면 Windows가 카드를 오프라인으로 두었거나 드라이브 문자를 주지 않은 것이다. 증거 보호용 PC에서는 정상이다. FrameTrace는 이 설정을 바꾸지 않는다. 이미징 프로그램으로 이미지(E01 또는 raw)를 만들어 그 파일을 넣는다.
+
 같은 카드를 다시 꽂으면 새로 분석하지 않고 [결과 열기]를 보여 준다. 포맷한 카드처럼 보이는 영상이 없으면 [삭제된 영상 찾기]로 직접 시작한다.
 
 - 카드는 읽기만 한다. 관리자 권한은 카드를 읽기 전용으로 여는 과정에만 쓰고, 분석은 일반 권한으로 한다.
@@ -149,6 +153,23 @@ the local review workstation on `127.0.0.1` and opens it in the browser.
 - 케이스를 만든 뒤 다시 녹화한 카드나 다른 카드는 거부한다. 새 케이스로 분석한다.
 - 꺼낸 영상은 모두 "후보"다. 일부 덮어쓴 영상은 그 사실을 함께 표시하고, 전부 덮어쓴 영상은 목록에만 남긴다.
 - 증거 보전이 우선이면 쓰기 방지 장치를 쓰고, 먼저 전체 이미지를 만든다.
+
+## 이미지 파일로 분석하기
+
+E01(첫 조각 `.E01`)이나 FAT32·exFAT 카드의 raw 이미지(`.dd`, `.raw`, `.img`)를 첫 화면에 넣고 [분석 시작]을 누른다.
+
+- 남은 영상이 이름과 폴더 그대로 바로 나오고, 재생할 때만 이미지에서 읽는다.
+- 삭제 영상 찾기가 이어진다. 빈 영역과 함께 남은 파일의 쓰지 않은 뒷부분도 찾는다.
+- E01은 마지막에 전체를 다시 읽어 저장된 MD5·SHA-1과 비교한다. raw에는 저장된 해시가 없어 비교하지 않는다.
+- 지워진 영상의 상세 정보에 "기록상 이 자리에 나중에 저장된 파일"이 순서대로 나온다. 디렉터리에 남은 기록에서 확인한 것이라 그 전의 기록은 빠져 있을 수 있다.
+
+## 의뢰인에게 줄 요약
+
+결과물 화면(Alt+R)의 [의뢰인용 요약 만들기]에서 사고 시각과 블랙박스 시계의 차이를 넣는다. 그 시간대의 녹화가 남았는지, 지워졌는지, 언제 녹화된 영상이 덮었는지를 쉬운 말로 적은 한 장이 케이스의 `exports` 폴더에 생긴다. 영상의 내용은 적지 않으므로 직접 확인해야 한다.
+
+```powershell
+.\target\release\frametrace.exe client-summary C:\Cases\case-001 --at "2026-01-15 14:30" --clock-offset 720 --minutes 30
+```
 
 ## Recommended Field Workflow
 
@@ -184,7 +205,7 @@ If the blackbox SD card was acquired as E01, inspect and import it first:
 
 For normal video-file review, mount the E01 or exported raw image read-only with a forensic mounter and run `scan-folder` on the mounted drive letter. For direct signature recovery from the image, run `carve-file` on the exported raw file.
 
-For file-system-aware triage without mounting, inspect the exported raw image with Sleuth Kit:
+For file-system-aware triage without mounting, inspect the image (raw or E01; Sleuth Kit is used when installed, otherwise the built-in FAT32/exFAT reader):
 
 ```powershell
 .\target\release\frametrace.exe inspect-image C:\Cases\case-001 C:\Cases\case-001\evidence\images\blackbox.raw

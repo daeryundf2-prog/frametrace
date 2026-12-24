@@ -87,6 +87,7 @@ async function newPage(browser, { width = 1366, height = 768, theme = 'light' } 
       case '/api/verify-audit': return json(S.audit);
       case '/api/verify-sources': return json(S.verifySources);
       case '/api/finalize': return json(S.finalize);
+      case '/api/client-summary': return json(S.summary);
       case '/api/advanced': return json({ ok: true, output: 'done', url: 'reports/x.json' });
       case '/api/open-folder': return json({ ok: true });
       default: return route.fulfill({ status: 404, body: '{}' });
@@ -609,6 +610,25 @@ await check('4b a stale "ready" never seals: fresh block at click time -> no POS
   await page.context().close();
 });
 
+await check('4c client summary: the clock difference is sent in minutes, a refusal stays in the dialog, the page is linked', async () => {
+  const page = await newPage(browser);
+  await openSheet(page);
+  S.summary = { ok: false, error: '시각을 입력하십시오' };
+  await page.click('#btnClientSummary');
+  await page.click('#dlgOk');
+  await page.waitForFunction(() => /시각을 입력하십시오/.test(document.getElementById('dlgNote').textContent));
+  await page.fill('#csAt', '2026-01-15T15:45');
+  await page.selectOption('#csSign', '-1');
+  await page.fill('#csHours', '12');
+  await page.fill('#csMins', '5');
+  S.summary = { ok: true, url: 'exports/client-summary-1.html' };
+  await page.click('#dlgOk');
+  await page.waitForSelector('#dlgBody a[href="/case/exports/client-summary-1.html"]');
+  const body = S.posts.filter((p) => p.path === '/api/client-summary').at(-1).body;
+  assert.deepEqual(body, { at: '2026-01-15T15:45', clock_offset: '-725', minutes: '30' });
+  await page.context().close();
+});
+
 await check('5 advanced: collapsed by default, holds data-adv x8, marks import, verify-sources/audit', async () => {
   const page = await newPage(browser);
   await openSheet(page);
@@ -622,7 +642,7 @@ await check('5 advanced: collapsed by default, holds data-adv x8, marks import, 
   assert.equal(await page.$eval('[data-adv="deepfake"]', (b) => b.disabled), true, 'deepfake greyed when the tool is missing');
   // outside the <details> there is no tool button (a count row's 보기 only opens the viewer's filter)
   assert.equal(await page.$$eval('#hFinalizeSheet button', (bs) => bs.filter((b) => !b.closest('#finalAdvanced') && !b.dataset.chip).map((b) => b.id).sort().join(',')),
-    'btnFinalRecheck,btnFinalRetrySave,btnFinalize,hFinalizeClose');
+    'btnClientSummary,btnFinalRecheck,btnFinalRetrySave,btnFinalize,hFinalizeClose');
   // verify-sources: one POST, the honest partial verdict lands in the checklist
   await page.click('#finalAdvanced > summary');
   await page.click('#btnVerifySources');

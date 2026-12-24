@@ -281,10 +281,11 @@ pub(crate) fn probe_env_outcome() -> (String, bool) {
             .collect::<serde_json::Map<String, serde_json::Value>>(),
         "probe_timed_out": timed_out,
         "probe_timeout_secs": crate::util::version_probe_timeout_secs(),
-        "workflows": {"media": media, "e01": ewf, "filesystem": tsk},
+        // E01 images are read by the built-in reader.
+        "workflows": {"media": media, "e01": true, "filesystem": tsk},
         "hints": {
             "media": "첫 화면의 FFmpeg [설치](또는 frametrace tools install ffmpeg)로 설치하거나, ffmpeg/ffprobe를 PATH 또는 tools/bin에 두십시오.",
-            "e01": "libewf는 자동 설치되지 않습니다 — ewfinfo/ewfverify/ewfexport와 DLL을 tools/libewf 폴더에 두거나 PATH에 설치하십시오.",
+            "e01": "E01은 도구 없이 읽습니다 — libewf(ewfinfo/ewfverify/ewfexport)는 E01을 raw로 전체 추출할 때만 필요하며, tools/libewf 폴더에 두거나 PATH에 설치하십시오.",
             "filesystem": "Sleuth Kit은 자동 설치되지 않습니다 — mmls/fls/icat과 DLL을 tools/sleuthkit 폴더에 두거나 PATH에 설치하십시오 (32비트 DLL을 FFmpeg의 tools/bin에 두지 마십시오).",
             "probe_timeout": "버전 확인이 시간 안에 끝나지 않은 도구는 '없음'이 아니라 '확인 시간 초과'입니다 — 백신 검사 등으로 첫 실행이 느릴 수 있습니다. 잠시 후 다시 확인하거나 FRAMETRACE_TOOL_PROBE_TIMEOUT(초)을 늘리십시오.",
         }
@@ -369,7 +370,10 @@ pub(crate) fn browse_json(raw: &str, want_files: bool) -> String {
         let magic = has_ewf_signature_file(&path);
         return serde_json::json!({
             "ok": true, "exists": true, "is_file": true, "is_dir": false,
-            "kind": source_kind(true, &display, magic),
+            "kind": match source_kind(true, &display, magic) {
+                "other" if is_volume_image(&path) || is_sleuth_kit_image(&path) => "image",
+                kind => kind,
+            },
             "e01_magic": magic,
             "path": display,
             "name": path
@@ -399,7 +403,8 @@ pub(crate) fn browse_json(raw: &str, want_files: bool) -> String {
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-        let shown = is_dir || (want_files && is_e01_first_segment(&name));
+        let shown =
+            is_dir || (want_files && (is_e01_first_segment(&name) || is_raw_image_name(&name)));
         if !shown {
             continue;
         }
@@ -492,6 +497,35 @@ pub(crate) fn source_kind(is_file: bool, name: &str, ewf_magic: bool) -> &'stati
     } else {
         "other"
     }
+}
+
+/// Whether the file is a raw image of a disk or volume the built-in reader
+/// opens: a FAT32 / exFAT boot sector, or a partition table naming one.
+pub(crate) fn is_volume_image(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| signature_probe_allowed(&meta))
+        && std::fs::File::open(path)
+            .ok()
+            .and_then(|mut file| crate::fatfs::find_volumes(&mut file).ok())
+            .is_some_and(|found| !found.is_empty())
+}
+
+/// Whether Sleuth Kit may read the file: it is installed, and the first
+/// sector is an NTFS boot sector or ends like a partition table.
+fn is_sleuth_kit_image(path: &Path) -> bool {
+    let mut head = [0u8; 512];
+    std::fs::metadata(path).is_ok_and(|meta| signature_probe_allowed(&meta))
+        && std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut head))
+            .is_ok()
+        && head[510..] == [0x55, 0xAA]
+        && tool_available("fls", "")
+}
+
+/// Names raw images usually have, for the file picker.
+fn is_raw_image_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["dd", "raw", "img", "bin"].contains(&extension.to_ascii_lowercase().as_str())
+    })
 }
 
 /// EWF file signatures: EWF1 `EVF\t\r\n\xff\0` (E01) / `LVF…` (L01) and

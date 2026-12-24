@@ -412,6 +412,21 @@ pub enum Commands {
     /// them out: grade deleted entries (overwrite check) and carve the
     /// unallocated space; each candidate is read when first played/exported
     ScanDeleted { case_dir: PathBuf },
+    /// Write a one-page summary in everyday words for the client: what is
+    /// left of the recordings around one moment and what overwrote the rest
+    ClientSummary {
+        case_dir: PathBuf,
+        /// The real time in question, e.g. "2026-01-15 14:30"
+        #[arg(long)]
+        at: String,
+        /// Real time minus the device's clock in minutes (a clock 12 hours
+        /// slow: 720)
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        clock_offset: i64,
+        /// Minutes to look before and after
+        #[arg(long, default_value_t = 30)]
+        minutes: i64,
+    },
     /// Find the deleted videos of the memory card the case was made from and
     /// read them out into the case (Windows; the card must be plugged in)
     RecoverCard {
@@ -1110,6 +1125,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         ),
         Commands::IndexImageFiles { case_dir } => index_image_files(&case_dir),
         Commands::ScanDeleted { case_dir } => scan_deleted(&case_dir),
+        Commands::ClientSummary {
+            case_dir,
+            at,
+            clock_offset,
+            minutes,
+        } => client_summary(&case_dir, &at, clock_offset, minutes),
         Commands::RecoverCard { case_dir, admin } => recover_card(&case_dir, admin),
         Commands::OpenVolume {
             letter,

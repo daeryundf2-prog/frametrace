@@ -1592,6 +1592,7 @@ pub(crate) fn route(request: &Request, state: &SharedState) -> Vec<u8> {
         ("POST", "/api/finalize") => json(api_finalize(request, state)),
         ("POST", "/api/recover-deleted") => json(api_recover_deleted(request, state)),
         ("POST", "/api/export-selected") => json(api_export_selected(request, state)),
+        ("POST", "/api/client-summary") => json(jobs::api_client_summary(request, state)),
         ("POST", "/api/verify-audit") => json(api_verify_audit(state)),
         ("POST", "/api/cancel") => json(api_cancel(state)),
         ("POST", "/api/shutdown") => json(api_shutdown(state)),

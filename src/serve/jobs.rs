@@ -45,9 +45,18 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
             ))
         );
     }
-    if matches!(input_kind, InputKind::E01 | InputKind::E01Direct) {
+    // An image is read in place. Only the full export of an E01 to raw needs
+    // libewf; without it the image is read in place, too, and the log says so.
+    let image = input_kind != InputKind::Folder;
+    let raw_image = image
+        && !crate::ewf::is_ewf(&source_path)
+        && !super::system::is_e01_first_segment(&source_text);
+    let mut image_note = None;
+    let input_kind = if raw_image {
+        InputKind::E01Direct
+    } else if input_kind == InputKind::E01 {
         match super::system::tool_probe("ewfinfo", "-V") {
-            super::system::ToolProbe::Present => {}
+            super::system::ToolProbe::Present => InputKind::E01,
             // R6: a slow first start is not "not installed".
             super::system::ToolProbe::TimedOut => {
                 return api_err(&format!(
@@ -55,9 +64,16 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
                     crate::util::version_probe_timeout_secs()
                 ));
             }
-            _ => return "{\"ok\":false,\"error\":\"E01 처리에는 libewf 도구(ewfinfo/ewfverify/ewfexport)가 필요합니다. 도구를 설치한 뒤 다시 시도하십시오.\"}".to_string(),
+            _ => {
+                image_note = Some(
+                    "libewf 도구가 없어 raw로 추출하지 않고 E01을 바로 읽습니다 — 분석 결과는 같습니다.",
+                );
+                InputKind::E01Direct
+            }
         }
-    }
+    } else {
+        input_kind
+    };
     let with_hash = body_value(&request.body, "with_hash").as_deref() == Some("true");
     let with_ffprobe = body_value(&request.body, "with_ffprobe").as_deref() == Some("true");
     let with_deepfake = body_value(&request.body, "with_deepfake").as_deref() == Some("true");
@@ -89,7 +105,7 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
         with_deepfake,
         with_audio,
         skip_e01_verify,
-        e01_direct,
+        e01_direct: input_kind == InputKind::E01Direct,
     };
     // Stats the source (canonicalize): done before the state lock.
     let volume_root = input_kind == InputKind::Folder && source_is_volume_root(&source_path);
@@ -121,6 +137,9 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
             volume_root && card_letter.is_none(),
             case_dir_warning,
         );
+        if let Some(note) = image_note {
+            guard.logs.push(note.to_string());
+        }
         if card_letter.is_some() {
             guard.logs.push(format!(
                 "메모리카드 전체({})를 검토 범위로 엽니다.",
@@ -139,10 +158,11 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
     let case_of_card = case_dir.clone();
     let image_case =
         matches!(input_kind, InputKind::E01 | InputKind::E01Direct).then(|| case_dir.clone());
-    // Direct triage reads the E01 in place, so its hash check (ewfverify,
-    // done by import-e01 in the export pipeline) follows in the background.
-    let verify_e01 =
-        (input_kind == InputKind::E01Direct && !skip_e01_verify).then(|| source_path.clone());
+    // Direct triage reads the E01 in place, so its hash check (done by
+    // import-e01 in the export pipeline) follows in the background. A raw
+    // image stores no hash to compare with.
+    let verify_e01 = (input_kind == InputKind::E01Direct && !raw_image && !skip_e01_verify)
+        .then(|| source_path.clone());
     let spawned = thread::Builder::new()
         .name("ft-pipeline".into())
         .spawn(move || {
@@ -525,21 +545,26 @@ pub(crate) fn run_e01_pipeline_with(state: SharedState, job: PipelineJob, exe: &
     }
 
     if job.e01_direct {
-        // Triage mode: a single inspect-e01 --filesystem run does ewfinfo
-        // metadata plus mmls/fls straight off the segment set — no raw
-        // export, so even a ~1 TB image is reviewable in minutes.
+        // Triage mode: one run reads the image's metadata and lists its
+        // files straight off the image — no raw export, so even a ~1 TB image is reviewable in minutes.
         set_step(&state, 1, StepStatus::Running);
-        match run_inspection_step(
-            &exe,
+        let ewf = crate::ewf::is_ewf(&job.source_path)
+            || super::system::is_e01_first_segment(&source_text);
+        let args: &[String] = if ewf {
             &[
                 "inspect-e01".into(),
                 case_text.clone(),
                 source_text.clone(),
                 "--filesystem".into(),
-            ],
-            &state,
-            2,
-        ) {
+            ]
+        } else {
+            &[
+                "inspect-image".into(),
+                case_text.clone(),
+                source_text.clone(),
+            ]
+        };
+        match run_inspection_step(&exe, args, &state, 2) {
             Ok(output) => {
                 log(&state, output);
                 set_step(&state, 1, StepStatus::Done);
@@ -1740,7 +1765,7 @@ pub(crate) fn recover_deleted_then_verify(
             case_text,
             e01.to_string_lossy().to_string(),
         ],
-        start_log: "E01 해시 검증 중(ewfverify) — 이미지 전체를 읽어 수집 당시 해시와 비교합니다. 그동안 뷰어를 계속 쓸 수 있습니다.",
+        start_log: "E01 해시 검증 중 — 이미지 전체를 읽어 수집 당시 해시와 비교합니다. 그동안 뷰어를 계속 쓸 수 있습니다.",
         failed_warning: "E01 해시 검증 실패 — 이미지가 수집 당시와 다를 수 있습니다. 검증 로그(evidence/logs/e01-verify-*.txt)를 확인하십시오",
     });
     start_case_job(
@@ -1759,6 +1784,36 @@ pub(crate) fn recover_deleted_then_verify(
             then,
         },
     )
+}
+
+/// `POST /api/client-summary` `{at, clock_offset, minutes}`: writes the
+/// one-page summary for the client ([`crate::client_summary`]) and answers
+/// `{ok, url}` with its place under `/case/`.
+pub(crate) fn api_client_summary(request: &Request, state: &SharedState) -> String {
+    let Some(case_dir) = state_lock(state).case_dir.clone() else {
+        return api_err("먼저 케이스를 열거나 분석을 실행하십시오.");
+    };
+    let number = |name: &str, default: i64| match body_value(&request.body, name) {
+        None => Ok(default),
+        Some(text) => text
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| "숫자를 확인하십시오".to_string()),
+    };
+    let written = number("clock_offset", 0)
+        .and_then(|offset| Ok((offset, number("minutes", 30)?)))
+        .and_then(|(offset, minutes)| {
+            let at = body_value(&request.body, "at").unwrap_or_default();
+            crate::client_summary::Moment::parse(&at, offset, minutes)
+        })
+        .and_then(|moment| crate::client_summary::write(&case_dir, &moment));
+    match written {
+        Ok(path) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            serde_json::json!({"ok": true, "url": format!("exports/{name}")}).to_string()
+        }
+        Err(err) => api_err(&err),
+    }
 }
 
 /// The card in drive `letter`, as the case remembers it.

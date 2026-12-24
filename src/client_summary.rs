@@ -1,0 +1,532 @@
+//! A summary for the client: what is left of the recordings around one
+//! moment, in everyday words.
+//!
+//! It states only what the case records: which recordings are there, which
+//! were deleted, and which later ones took their place. It never says what a
+//! video shows; somebody has to watch it.
+
+use crate::recovery_scan::RecoveryCandidate;
+use crate::rectime::{display_stamp, parse_name_time};
+use std::path::{Path, PathBuf};
+
+/// Rows of one kind this close together become one line of the table.
+const JOIN_S: i64 = 180;
+/// Overwriting recordings further apart than this were separate drives.
+const SESSION_S: i64 = 30 * 60;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Moment {
+    /// The time in question, as it really was (naive seconds).
+    pub at: i64,
+    /// Real time minus the device's clock, in minutes.
+    pub clock_offset_min: i64,
+    /// How far to look before and after.
+    pub minutes: i64,
+}
+
+impl Moment {
+    /// `2026-01-15 14:30` (or with a `T`, or with seconds).
+    pub fn parse(at: &str, clock_offset_min: i64, minutes: i64) -> Result<Self, String> {
+        let text = at.trim().replace('T', " ");
+        let text = if text.matches(':').count() == 1 {
+            format!("{text}:00")
+        } else {
+            text
+        };
+        let time = parse_name_time(&text)
+            .filter(|time| time.has_time)
+            .ok_or("시각을 2026-01-15 14:30처럼 입력하십시오")?;
+        if !(1..=24 * 60).contains(&minutes) {
+            return Err("앞뒤 범위는 1분에서 1440분 사이로 입력하십시오".into());
+        }
+        if clock_offset_min.abs() > 366 * 24 * 60 {
+            return Err("시계 차이가 너무 큽니다".into());
+        }
+        Ok(Moment {
+            at: time.secs_naive,
+            clock_offset_min,
+            minutes,
+        })
+    }
+
+    fn real(&self, device: i64) -> i64 {
+        device + self.clock_offset_min * 60
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum State {
+    Kept,
+    Whole,
+    Partly,
+    Overwritten,
+    /// Its place is in use, but not provably by a later recording.
+    Taken,
+    Unclear,
+    Piece,
+}
+
+impl State {
+    fn text(self) -> &'static str {
+        match self {
+            State::Kept => "영상이 남아 있습니다.",
+            State::Whole => {
+                "지워졌지만 저장된 자리는 아직 다른 영상이 쓰지 않았습니다. 재생해서 확인해야 합니다."
+            }
+            State::Partly => "지워졌고, 저장된 자리의 일부만 남아 있습니다.",
+            State::Overwritten => "지워졌고, 저장된 자리를 나중에 녹화된 영상이 쓰고 있습니다.",
+            State::Taken => "지워졌고, 저장된 자리를 다른 파일이 쓰고 있습니다.",
+            State::Unclear => "지워졌고, 남아 있는지 알 수 없습니다.",
+            State::Piece => "이 무렵의 것으로 추정되는 짧은 영상 조각이 남아 있습니다.",
+        }
+    }
+}
+
+/// One recording of the time in question (device clock).
+#[derive(Debug, Clone)]
+struct Recording {
+    start: i64,
+    /// What the camera recorded it as, by the folder it is in.
+    kind: &'static str,
+    state: State,
+    /// Start times of the recordings now or later in its place.
+    replaced: Vec<i64>,
+}
+
+/// Dashcams keep one folder per kind of recording.
+fn kind_of(path: &str) -> &'static str {
+    let folder = path
+        .rsplit(['/', '\\'])
+        .nth(1)
+        .unwrap_or_default()
+        .to_lowercase();
+    let named = |names: &[&str]| names.iter().any(|name| folder.contains(name));
+    if named(&["event", "evt", "충격"]) {
+        "충격 감지 녹화"
+    } else if named(&["park", "주차"]) {
+        "주차 녹화"
+    } else if named(&["motion", "모션"]) {
+        "움직임 감지 녹화"
+    } else if named(&["normal", "cont", "drive", "상시", "주행"]) {
+        "상시 녹화"
+    } else {
+        "녹화"
+    }
+}
+
+fn name_time(path: &str) -> Option<i64> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    parse_name_time(name)
+        .filter(|time| time.has_time)
+        .map(|time| time.secs_naive)
+}
+
+/// The live recordings, and how many of them tell no time by their name.
+fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize), String> {
+    let path = case_dir.join("db/videos.jsonl");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let (mut found, mut untimed) = (Vec::new(), 0);
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let row: serde_json::Value = serde_json::from_str(line)
+            .map_err(|err| format!("invalid row in {}: {err}", path.display()))?;
+        let Some(source) = row["source_path"].as_str() else {
+            continue;
+        };
+        if let Some(start) = name_time(source) {
+            found.push(Recording {
+                start,
+                kind: kind_of(source),
+                state: State::Kept,
+                replaced: Vec::new(),
+            });
+        } else {
+            untimed += 1;
+        }
+    }
+    Ok((found, untimed))
+}
+
+fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
+    let own = row.card_path.as_deref().filter(|_| {
+        row.source == crate::recovery_scan::SOURCE_FAT_ENTRY || row.source == "deleted-entry"
+    });
+    // Footage without an entry of its own: the last file recorded there.
+    let path = own.or_else(|| row.former_files.first().map(|f| f.card_path.as_str()))?;
+    Some(Recording {
+        start: name_time(path)?,
+        kind: kind_of(path),
+        state: match (own, row.grade.as_str()) {
+            (None, _) => State::Piece,
+            (_, "intact") => State::Whole,
+            (_, "partial") => State::Partly,
+            (_, "overwritten") if row.replaced_by.iter().any(|file| file.live) => {
+                State::Overwritten
+            }
+            (_, "overwritten") => State::Taken,
+            _ => State::Unclear,
+        },
+        replaced: row
+            .replaced_by
+            .iter()
+            .filter_map(|file| name_time(&file.card_path))
+            .collect(),
+    })
+}
+
+/// `1월 15일 14:17` or, on the day already named, `14:17`.
+fn spoken(seconds: i64, day: Option<&str>) -> String {
+    let stamp = display_stamp(seconds);
+    let (date, time) = (&stamp[..10], &stamp[11..16]);
+    if day == Some(date) {
+        time.to_string()
+    } else {
+        let number = |text: &str| text.trim_start_matches('0').to_string();
+        format!(
+            "{}월 {}일 {time}",
+            number(&date[5..7]),
+            number(&date[8..10])
+        )
+    }
+}
+
+fn span(from: i64, to: i64) -> String {
+    let start = spoken(from, None);
+    if to.div_euclid(60) == from.div_euclid(60) {
+        start
+    } else {
+        format!("{start}~{}", spoken(to, Some(&display_stamp(from)[..10])))
+    }
+}
+
+/// Times grouped into the drives they belong to.
+fn sessions(mut times: Vec<i64>) -> Vec<(i64, i64)> {
+    times.sort_unstable();
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for time in times {
+        match out.last_mut() {
+            Some((_, end)) if time - *end <= SESSION_S => *end = time,
+            _ => out.push((time, time)),
+        }
+    }
+    out
+}
+
+struct Line {
+    from: i64,
+    to: i64,
+    kind: &'static str,
+    state: State,
+    count: usize,
+    replaced: Vec<i64>,
+}
+
+fn lines(recordings: &[Recording]) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    let groups: std::collections::BTreeSet<_> =
+        recordings.iter().map(|r| (r.state, r.kind)).collect();
+    for (state, kind) in groups {
+        let first = out.len();
+        for recording in recordings
+            .iter()
+            .filter(|r| (r.state, r.kind) == (state, kind))
+        {
+            match out[first..].last_mut() {
+                Some(line) if recording.start - line.to <= JOIN_S => {
+                    line.to = recording.start;
+                    line.count += 1;
+                    line.replaced.extend(&recording.replaced);
+                }
+                _ => out.push(Line {
+                    from: recording.start,
+                    to: recording.start,
+                    kind,
+                    state,
+                    count: 1,
+                    replaced: recording.replaced.clone(),
+                }),
+            }
+        }
+    }
+    out.sort_by_key(|line| (line.from, line.state));
+    out
+}
+
+/// The summary page of the case around the moment.
+pub fn render(case_dir: &Path, moment: &Moment) -> Result<String, String> {
+    let device_at = moment.at - moment.clock_offset_min * 60;
+    let (from, to) = (
+        device_at - moment.minutes * 60,
+        device_at + moment.minutes * 60,
+    );
+    let deleted = crate::recovery_scan::latest_candidates(case_dir);
+    let (mut found, untimed_live) = live_recordings(case_dir)?;
+    let timed_live = found.len();
+    found.extend(deleted.iter().filter_map(deleted_recording));
+    let untimed_deleted = deleted.len() - (found.len() - timed_live);
+    found.retain(|recording| (from..=to).contains(&recording.start));
+    found.sort_by_key(|recording| recording.start);
+    let unplaced = Unplaced {
+        live: untimed_live,
+        deleted: untimed_deleted,
+        not_searched: !crate::recovery_scan::scanned(case_dir),
+    };
+    Ok(page(moment, &found, &unplaced))
+}
+
+/// What the summary cannot place in time, and says so.
+#[derive(Default)]
+struct Unplaced {
+    live: usize,
+    deleted: usize,
+    not_searched: bool,
+}
+
+fn page(moment: &Moment, found: &[Recording], unplaced: &Unplaced) -> String {
+    let count = |states: &[State]| found.iter().filter(|r| states.contains(&r.state)).count();
+    let kept = count(&[State::Kept]);
+    let overwritten = count(&[State::Overwritten]);
+    let open = count(&[State::Whole, State::Partly, State::Taken, State::Unclear]);
+    let pieces = count(&[State::Piece]);
+    let real = |device: i64| moment.real(device);
+    let (first, last) = (
+        moment.at - moment.minutes * 60,
+        moment.at + moment.minutes * 60,
+    );
+
+    let mut points = Vec::new();
+    points.push(if kept > 0 {
+        format!("이 시간대에 시작된 녹화 중 <b>{kept}개가 남아 있습니다.</b>")
+    } else {
+        "이 시간대에 시작된 것으로 확인되는 녹화 중 <b>온전히 남아 있는 것은 없습니다.</b>"
+            .to_string()
+    });
+    if unplaced.live > 0 {
+        points.push(format!(
+            "이 밖에 <b>파일 이름에 녹화 시각이 없는 영상이 {}개 남아 있습니다.</b> 이 시간대의 것인지는 열어 보아야 알 수 있습니다.",
+            unplaced.live
+        ));
+    }
+    if overwritten > 0 {
+        points.push(format!(
+            "<b>{overwritten}개는 지워졌고, 그 자리에 나중에 녹화된 영상이 저장되었습니다.</b> 덮어써진 부분은 이 저장장치에서 되살릴 수 없습니다."
+        ));
+    }
+    if open > 0 {
+        points.push(format!(
+            "지워졌지만 전부 또는 일부가 남아 있을 수 있는 영상이 {open}개 있습니다."
+        ));
+    }
+    if pieces > 0 {
+        points.push(format!(
+            "지워진 영상의 짧은 조각이 {pieces}개 남아 있습니다."
+        ));
+    }
+    if unplaced.deleted > 0 {
+        points.push(format!(
+            "지워진 영상이나 조각 중 언제 녹화된 것인지 알 수 없는 것이 {}개 있습니다.",
+            unplaced.deleted
+        ));
+    }
+    if unplaced.not_searched {
+        points.push("지워진 영상은 아직 찾아보지 않았습니다.".to_string());
+    }
+    points.push(
+        "영상에 무엇이 찍혔는지는 이 요약에 담지 않았습니다. 남아 있는 영상을 직접 확인해야 합니다."
+            .to_string(),
+    );
+
+    let clock = match moment.clock_offset_min {
+        0 => "블랙박스에 표시된 시각을 그대로 적었습니다. 블랙박스 시계가 실제 시각과 맞는지는 휴대전화 기록이나 CCTV로 확인해야 합니다.".to_string(),
+        offset => {
+            let (hours, minutes) = (offset.abs() / 60, offset.abs() % 60);
+            let mut size = Vec::new();
+            if hours > 0 {
+                size.push(format!("{hours}시간"));
+            }
+            if minutes > 0 {
+                size.push(format!("{minutes}분"));
+            }
+            format!(
+                "블랙박스 시계가 실제보다 <b>{} {} 것으로 보고</b> 실제 시각을 계산했습니다. 휴대전화 기록이나 CCTV와 맞춰 보아야 정확한 시각을 알 수 있습니다.",
+                size.join(" "),
+                if offset > 0 { "느린" } else { "빠른" }
+            )
+        }
+    };
+
+    let mut rows = String::new();
+    for line in lines(found) {
+        let later = sessions(line.replaced.iter().map(|t| real(*t)).collect());
+        let later = match later[..] {
+            // A long list helps nobody.
+            [(first, _), _, _, .., (_, last)] => format!(
+                "{}부터 {} 사이에 여러 번",
+                spoken(first, None),
+                spoken(last, None)
+            ),
+            _ => later
+                .iter()
+                .map(|(from, to)| span(*from, *to))
+                .collect::<Vec<_>>()
+                .join(" → "),
+        };
+        let state = if later.is_empty() {
+            line.state.text().to_string()
+        } else {
+            format!(
+                "{} <span class=\"later\">그 자리에 저장된 영상의 녹화 시각: {}</span>",
+                line.state.text(),
+                later
+            )
+        };
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{} {}개</td><td>{state}</td></tr>\n",
+            span(real(line.from), real(line.to)),
+            span(line.from, line.to),
+            line.kind,
+            line.count
+        ));
+    }
+    let table = if rows.is_empty() {
+        "<p>이 시간대의 녹화 기록을 찾지 못했습니다.</p>".to_string()
+    } else {
+        format!(
+            "<table><thead><tr><th>실제 시각{}</th><th>블랙박스 표시</th><th>녹화</th><th>상태</th></tr></thead><tbody>\n{rows}</tbody></table>",
+            if moment.clock_offset_min == 0 {
+                ""
+            } else {
+                " (추정)"
+            }
+        )
+    };
+    let how = if overwritten > 0 {
+        "<h2>왜 지워졌나요?</h2><p>블랙박스는 보통 저장장치가 가득 차면 오래된 영상부터 지우고 그 자리에 새 영상을 저장합니다. 위 표의 ‘그 자리에 저장된 영상’은 저장장치에 남은 기록에서 찾은 것으로, 오래전 기록은 빠져 있을 수 있습니다.</p>"
+    } else {
+        ""
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>영상 확인 요약</title>
+<style>
+body {{ font: 16px/1.7 "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; color: #111; background: #fff; max-width: 820px; margin: 0 auto; padding: 40px 24px; word-break: keep-all; }}
+h1 {{ font-size: 26px; text-align: center; margin: 0 0 8px; }}
+h2 {{ font-size: 19px; margin: 32px 0 8px; }}
+.when {{ text-align: center; color: #333; margin: 0 0 24px; }}
+li {{ margin: 6px 0; }}
+table {{ width: 100%; border-collapse: collapse; font-size: 15px; }}
+th, td {{ border: 1px solid #999; padding: 8px 10px; text-align: left; vertical-align: top; }}
+th {{ background: #eef1f5; }}
+td:nth-child(-n+3), th {{ white-space: nowrap; }}
+.later {{ display: block; color: #333; font-size: 14px; }}
+tr {{ break-inside: avoid; }}
+@media (max-width: 600px) {{ td:nth-child(-n+3), th {{ white-space: normal; }} }}
+@media print {{ body {{ padding: 0; max-width: none; }} }}
+</style></head><body>
+<h1>영상 확인 요약</h1>
+<p class="when">확인한 시간대: {}</p>
+<h2>결론</h2>
+<ul>
+{}</ul>
+<h2>시각을 읽는 방법</h2>
+<p>{clock}</p>
+<h2>시간대별 영상 상태</h2>
+{table}
+{how}
+<h2>더 확인할 자료</h2>
+<ul>
+<li><b>도로와 주변 상가의 CCTV</b> — 보관 기간이 짧으니 빨리 보존을 요청해야 합니다.</li>
+<li><b>주변 차량의 블랙박스와 목격자가 가진 자료</b></li>
+<li><b>이 저장장치를 전에 맡긴 곳이 있다면 그곳에서 만든 복사본</b></li>
+</ul>
+</body></html>
+"#,
+        span(first, last),
+        points
+            .iter()
+            .map(|point| format!("<li>{point}</li>\n"))
+            .collect::<String>()
+    )
+}
+
+/// Writes the summary into the case's `exports` folder.
+pub fn write(case_dir: &Path, moment: &Moment) -> Result<PathBuf, String> {
+    let html = render(case_dir, moment)?;
+    let stamp = crate::rectime::compact_stamp(moment.at);
+    let path = crate::util::unique_path(
+        &case_dir
+            .join("exports")
+            .join(format!("client-summary-{stamp}.html")),
+    );
+    crate::util::write_text(&path, &html)
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(text: &str) -> i64 {
+        parse_name_time(text).unwrap().secs_naive
+    }
+
+    #[test]
+    fn times_are_the_real_ones_and_overwriting_is_told_by_drive() {
+        let moment = Moment::parse("2026-01-15 14:30", 720, 30).unwrap();
+        let gone = |start: &str, by: &[&str]| Recording {
+            start: secs(start),
+            kind: kind_of("normal/a.avi"),
+            state: State::Overwritten,
+            replaced: by.iter().map(|t| secs(t)).collect(),
+        };
+        let found = [
+            Recording {
+                start: secs("2026-01-15 02:11:20"),
+                kind: kind_of("D:\\EVENT\\a.avi"),
+                state: State::Kept,
+                replaced: Vec::new(),
+            },
+            gone(
+                "2026-01-15 02:40:05",
+                &["2026-01-15 05:20:10", "2026-01-15 21:50:15"],
+            ),
+            gone(
+                "2026-01-15 02:41:04",
+                &["2026-01-15 05:21:09", "2026-01-15 21:51:15"],
+            ),
+        ];
+        let html = page(&moment, &found, &Unplaced::default());
+        assert!(html.contains("1월 15일 14:00~15:00"), "{html}");
+        assert!(html.contains("<b>1개가 남아 있습니다.</b>"));
+        assert!(html.contains("<b>2개는 지워졌고"));
+        assert!(html.contains("<b>12시간 느린 것으로 보고</b>"));
+        // One line for both, the night's clock turned into the next morning.
+        assert!(html.contains("<td>1월 15일 14:40~14:41</td>"));
+        assert!(html.contains("상시 녹화 2개") && html.contains("충격 감지 녹화 1개"));
+        assert!(html.contains("1월 15일 17:20~17:21 → 1월 16일 09:50~09:51"));
+    }
+
+    #[test]
+    fn an_empty_window_and_an_unsearched_card_are_said_so() {
+        let moment = Moment::parse("2026-01-15T14:30", 0, 10).unwrap();
+        let html = page(
+            &moment,
+            &[],
+            &Unplaced {
+                live: 2,
+                deleted: 0,
+                not_searched: true,
+            },
+        );
+        assert!(html.contains("녹화 기록을 찾지 못했습니다"));
+        assert!(html.contains("아직 찾아보지 않았습니다"));
+        assert!(html.contains("녹화 시각이 없는 영상이 2개 남아 있습니다"));
+        assert!(!html.contains("추정"));
+        for bad in ["", "어제 3시", "2026-01-15"] {
+            assert!(Moment::parse(bad, 0, 10).is_err(), "{bad}");
+        }
+        assert!(Moment::parse("2026-01-15 14:30", 0, 0).is_err());
+    }
+}

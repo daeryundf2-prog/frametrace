@@ -2139,6 +2139,9 @@ pub(crate) fn is_generated_page(case_dir: &Path, canonical: &Path) -> bool {
         Some("reports") => {
             parts.len() >= 2 && !parts[1..].iter().any(|part| part.starts_with("package_"))
         }
+        // Opened in the browser, without script like every page the
+        // manifest does not list.
+        Some("exports") => parts.len() == 2 && parts[1].starts_with("client-summary-"),
         _ => false,
     }
 }
