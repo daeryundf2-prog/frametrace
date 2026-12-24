@@ -347,7 +347,7 @@ fn printable(id: &[u8]) -> bool {
 }
 
 /// `00dc`/`01wb`… stream chunks, `ix00` OpenDML indexes, `JUNK`, `LIST`.
-fn is_movi_id(id: &[u8]) -> bool {
+pub(crate) fn is_movi_id(id: &[u8]) -> bool {
     let stream = id[0].is_ascii_digit()
         && id[1].is_ascii_digit()
         && matches!(&id[2..4], b"dc" | b"db" | b"wb" | b"tx" | b"st" | b"pc");
@@ -574,13 +574,15 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
     let movi_fourcc = movi_list + 8;
     let mut index = Vec::with_capacity(chunks.len() * 16);
     // Per stream: the other camera's first frame is a key frame too.
-    let mut per_stream = std::collections::BTreeMap::<usize, u32>::new();
+    let mut per_stream = std::collections::BTreeMap::<usize, StreamTotal>::new();
     let mut first_video = true;
     for &(at, size) in &chunks {
         let id = &data[at..at + 4];
-        *per_stream
+        let total = per_stream
             .entry(usize::from(id[0] - b'0') * 10 + usize::from(id[1].saturating_sub(b'0')))
-            .or_default() += 1;
+            .or_default();
+        total.chunks += 1;
+        total.bytes += size as u64;
         let body = &data[at + 8..at + 8 + size];
         let key = if is_video(at) {
             let key = first_video || avi_keyframe(body, hevc);
@@ -651,9 +653,17 @@ fn avi_video_handler(hdrl: &[u8]) -> Option<String> {
         })
 }
 
-/// avih: total frames + AVIF_HASINDEX; every stream's strh: its own chunk
-/// count, by stream number (a front + rear recording has two video streams).
-fn patch_avi_header(hdrl: &mut [u8], frames: &std::collections::BTreeMap<usize, u32>) {
+/// What was kept of one AVI stream.
+#[derive(Default, Clone, Copy)]
+struct StreamTotal {
+    chunks: u32,
+    bytes: u64,
+}
+
+/// avih: total frames + AVIF_HASINDEX; every stream's strh: its own length,
+/// by stream number (a front + rear recording has two video streams). Sound
+/// of a fixed sample size counts samples, everything else chunks.
+fn patch_avi_header(hdrl: &mut [u8], totals: &std::collections::BTreeMap<usize, StreamTotal>) {
     let mut longest = 0u32;
     let chunks = avi_header_chunks(hdrl);
     let mut streams: Vec<(usize, usize)> = chunks
@@ -662,11 +672,18 @@ fn patch_avi_header(hdrl: &mut [u8], frames: &std::collections::BTreeMap<usize, 
         .map(|(_, at, size)| (*at, *size))
         .collect();
     streams.sort_unstable();
-    for (stream, (at, _)) in streams.into_iter().enumerate() {
-        let count = frames.get(&stream).copied().unwrap_or(0);
-        if matches!(&hdrl[at..at + 4], b"vids" | b"txts") {
-            put_le32(hdrl, at + 32, count);
-        }
+    for (stream, (at, size)) in streams.into_iter().enumerate() {
+        let total = totals.get(&stream).copied().unwrap_or_default();
+        let sample = (size >= 48)
+            .then(|| le32(hdrl, at + 44))
+            .flatten()
+            .unwrap_or(0);
+        let count = if &hdrl[at..at + 4] == b"auds" && sample > 0 {
+            u32::try_from(total.bytes / u64::from(sample)).unwrap_or(u32::MAX)
+        } else {
+            total.chunks
+        };
+        put_le32(hdrl, at + 32, count);
         if &hdrl[at..at + 4] == b"vids" {
             longest = longest.max(count);
         }
