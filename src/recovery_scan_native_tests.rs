@@ -272,12 +272,12 @@ fn without_an_inspection_the_registered_image_and_its_partition_table_are_used()
 }
 
 #[test]
-fn e01_and_non_fat_images_are_refused_with_the_reason() {
+fn damaged_e01_and_non_fat_images_are_refused_with_the_reason() {
     let mut e01 = b"EVF\x09\x0d\x0a\xff\x00".to_vec();
     e01.resize(4096, 0);
     let case = case_with_image("e01", &e01, 0, true);
     let err = scan_deleted_with(&case, None, Backend::Native).unwrap_err();
-    assert!(err.contains("E01"), "{err}");
+    assert!(err.contains("expected segment 1"), "{err}");
     let _ = fs::remove_dir_all(&case);
 
     let case = case_with_image("ntfs", &mp4_bytes(99, 8192), 0, true);
@@ -327,4 +327,147 @@ fn directory_remnants_in_free_space_are_rows_with_an_unknown_path() {
     );
     assert_eq!(read_out(&case, found).unwrap(), b);
     let _ = fs::remove_dir_all(&case);
+}
+
+/// The scan of an E01 finds and reads what the scan of its raw media does.
+#[test]
+fn an_e01_gives_the_same_candidates_as_its_raw_image() {
+    let scenario = fat32_scenario();
+    let raw = case_with_image("e01-raw", &scenario.image, 0, true);
+    scan_deleted_with(&raw, None, Backend::Native).unwrap();
+    let wanted = latest_candidates(&raw);
+
+    let case = case_with_image("e01-set", b"", 0, true);
+    let first = crate::ewf::tests::write_e01(&case, &scenario.image, 5);
+    assert!(case.join("card.E02").is_file(), "a set of segments");
+    let first = crate::util::canonicalize_display(&first).unwrap();
+    fs::write(
+        case.join("db/filesystem/tsk-inspection-1.json"),
+        serde_json::json!({"image_path": first, "partition_offset": 0}).to_string(),
+    )
+    .unwrap();
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let ids = |rows: &[RecoveryCandidate]| -> Vec<(String, String)> {
+        rows.iter()
+            .map(|row| (row.id.clone(), row.grade.clone()))
+            .collect()
+    };
+    assert_eq!(ids(&rows), ids(&wanted));
+    for row in wanted.iter().filter(|row| row.grade == "intact") {
+        let same = rows.iter().find(|other| other.id == row.id).unwrap();
+        assert!(read_out(&case, same).unwrap() == read_out(&raw, row).unwrap());
+    }
+    let _ = fs::remove_dir_all(&case);
+    let _ = fs::remove_dir_all(&raw);
+}
+
+/// A recording of a dashcam that writes every file at one size: odd chunks
+/// without padding, the sizes claim the whole file, only the index tells
+/// where the recording ends. `slack` lies behind it as it was.
+fn preallocated_avi(fill: u8, frames: usize, slack: &[u8]) -> Vec<u8> {
+    let mut out = slack.to_vec();
+    let total = out.len();
+    let index_at = total - 64 * 1024;
+    let movi = 12 + 8 + 4 + 64;
+    let mut head = b"RIFF".to_vec();
+    head.extend(((total - 8) as u32).to_le_bytes());
+    head.extend(b"AVI LIST");
+    head.extend(68u32.to_le_bytes());
+    head.extend(b"hdrlJUNK");
+    head.extend(56u32.to_le_bytes());
+    head.resize(movi, 0);
+    head.extend(b"LIST");
+    head.extend(((index_at - movi - 8) as u32).to_le_bytes());
+    head.extend(b"movi");
+    let mut index = Vec::new();
+    for i in 0..frames {
+        let size = 3001 + i % 7;
+        index.extend(b"00dc");
+        index.extend(16u32.to_le_bytes());
+        index.extend(((head.len() - movi - 8) as u32).to_le_bytes());
+        index.extend((size as u32).to_le_bytes());
+        head.extend(b"00dc");
+        head.extend((size as u32).to_le_bytes());
+        head.extend(std::iter::repeat_n(fill, size));
+    }
+    out[..head.len()].copy_from_slice(&head);
+    let mut tail = b"idx1".to_vec();
+    tail.extend((index.len() as u32).to_le_bytes());
+    tail.extend(index);
+    tail.resize(total - index_at, 0);
+    out[index_at..].copy_from_slice(&tail);
+    out
+}
+
+/// Sets an entry's modification time to 10:<minute> of one day.
+fn modified_at(fat: &mut Fat32Builder, file: &crate::fatfs::tests::FileRef, minute: u16) {
+    let entry = &mut fat.entries_mut(file.dir)[file.index];
+    entry[22..24].copy_from_slice(&((10 << 11) | (minute << 5)).to_le_bytes());
+    entry[24..26].copy_from_slice(&(((2026u16 - 1980) << 9) | (3 << 5) | 4).to_le_bytes());
+}
+
+#[test]
+fn footage_behind_a_live_recording_is_found_and_the_overwriting_is_named() {
+    let size = 4 * 1024 * 1024;
+    let old = preallocated_avi(0x11, 1200, &vec![0u8; size]);
+    let new = preallocated_avi(0x22, 300, &old);
+    let mut fat = Fat32Builder::new(8, 70_000);
+    // The other half of the card: its deleted entry keeps the high word.
+    fat.skip_to(66_000);
+    let high = fat.add_file(2, "HIGH.AVI", &mp4_bytes(1, 9_000));
+    fat.skip_to(1_000);
+    let first = fat.add_file(2, "OLD.AVI", &old);
+    modified_at(&mut fat, &first, 5);
+    let clusters = first.clusters.clone();
+    fat.delete(&first, false);
+    fat.delete(&high, false);
+    let taken = fat.place(clusters[0], clusters.len());
+    let second = fat.add_file_in(2, "NEW.AVI", &new, taken);
+    modified_at(&mut fat, &second, 30);
+    let image = fat.build();
+    let case = case_with_image("tails", &image, 0, true);
+    let summary = scan_deleted_with(&case, None, Backend::Native).unwrap();
+    assert_eq!((summary.tail_files, summary.tail_candidates), (1, 1));
+
+    let rows = latest_candidates(&case);
+    let gone = candidate(&rows, "OLD.AVI");
+    assert_eq!(gone.grade, "overwritten");
+    assert_eq!(gone.replaced_by.len(), 1);
+    assert_eq!(gone.replaced_by[0].card_path, "NEW.AVI");
+    assert!(gone.replaced_by[0].live);
+    assert_eq!(gone.replaced_by[0].units, gone.total_units);
+
+    let found = rows.iter().find(|row| row.stream == STREAM_TAILS).unwrap();
+    assert_eq!(found.card_path.as_deref(), Some("NEW.AVI"));
+    assert_eq!(found.former_files[0].card_path, "OLD.AVI");
+    // 300 of the 1200 old frames were overwritten.
+    assert_eq!(found.video_frames, Some(900));
+    let (start, bytes) = found.byte_runs[0];
+    let run = &image[start as usize..(start + bytes) as usize];
+    assert!(run.starts_with(b"00dc") && run.ends_with(&[0x11; 3001]));
+    let _ = fs::remove_dir_all(&case);
+}
+
+/// A size field left from before the recording was finished: the recording's
+/// own frames are never offered as older footage, and nothing twice.
+#[test]
+fn a_stale_size_field_does_not_make_the_recording_its_own_past() {
+    let size = 1024 * 1024;
+    let mut avi = preallocated_avi(0x22, 100, &vec![0x5A; size]);
+    let honest = unused_spans("avi", size as u64, &|at, len| {
+        let end = (at + len).min(size as u64) as usize;
+        avi.get(at as usize..end).map(<[u8]>::to_vec)
+    });
+    assert_eq!(honest.len(), 1, "{honest:?}");
+    avi[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    let spans = unused_spans("avi", size as u64, &|at, len| {
+        let end = (at + len).min(size as u64) as usize;
+        avi.get(at as usize..end).map(<[u8]>::to_vec)
+    });
+    assert_eq!(spans[0], honest[0]);
+    assert!(
+        spans.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+        "{spans:?}"
+    );
 }

@@ -232,7 +232,13 @@ impl Fat32Builder {
         self.add_file_in(dir, name, data, clusters)
     }
 
-    fn add_file_in(&mut self, dir: u32, name: &str, data: &[u8], clusters: Vec<u32>) -> FileRef {
+    pub(crate) fn add_file_in(
+        &mut self,
+        dir: u32,
+        name: &str,
+        data: &[u8],
+        clusters: Vec<u32>,
+    ) -> FileRef {
         self.write_data(&clusters, data);
         let first = clusters.first().copied().unwrap_or(0);
         let (index, extra) = self.add_entry(dir, name, 0x20, first, data.len() as u32);
@@ -727,7 +733,7 @@ fn check_scenario(scenario: &Scenario, kind: FsKind, time: &str) {
     assert!(volume.limits().is_empty(), "{:?}", volume.limits());
     let scan = scan_all(&mut volume);
     assert!(scan.limits.is_empty(), "{:?}", scan.limits);
-    assert_eq!(scan.live_files, 2, "the live video and notes.txt");
+    assert_eq!(scan.live.len(), 2, "the live video and notes.txt");
     let names: Vec<&str> = scan.entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names.len(), 3, "{names:?}");
     assert!(!names.contains(&"LIVE_VIDEO.MP4"));
@@ -939,7 +945,7 @@ fn cyclic_fat_chains_terminate() {
     assert_eq!(scan.directories, 1, "root and LOOP share one looped chain");
     // The loop puts LOOP's entries after the root's end marker: V.MP4 is
     // reported once, as a stale entry, and the walk ends.
-    assert_eq!(scan.live_files, 0);
+    assert!(scan.live.is_empty());
     assert_eq!(scan.entries.len(), 1);
     assert!(scan.entries[0].stale && scan.entries[0].name == "V.MP4");
     // exFAT: a deleted directory chained onto itself.
@@ -956,7 +962,7 @@ fn cyclic_fat_chains_terminate() {
     assert_eq!(scan.entries.len(), 1);
     assert!(scan.entries[0].lost_parent && !scan.entries[0].deleted);
     assert_eq!(scan.entries[0].folder, "LOOP");
-    assert_eq!(scan.live_files, 0);
+    assert!(scan.live.is_empty());
 }
 
 #[test]

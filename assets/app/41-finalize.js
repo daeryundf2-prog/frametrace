@@ -876,6 +876,34 @@ function finResultHtml() {
     (r && r.manifest_sha256 ? `<li><span class="muted">manifest.sha256의 SHA-256</span> <code class="mono num">${esc(r.manifest_sha256)}</code></li>` : "") +
     (r ? `<li><span class="muted">검토자(입력값 기록)</span> ${esc(r.examiner || "-")}</li>` : "") + `</ul>`;
 }
+// One page in everyday words for the client: what is left of the recordings
+// around one moment, and what overwrote the rest.
+async function finClientSummary() {
+  let url = "";
+  const made = await askDialog({
+    title: "의뢰인용 요약",
+    html: `<p><label for="csAt">사고 시각 (실제 시각)</label><br><input type="datetime-local" id="csAt"></p>` +
+      `<p><label for="csHours">블랙박스 시계</label><br><select id="csSign" aria-label="시계 차이 방향"><option value="0">실제와 같음</option><option value="1">실제보다 느림</option><option value="-1">실제보다 빠름</option></select> ` +
+      `<input type="number" id="csHours" min="0" max="8784" value="0" style="width:5em"> 시간 <input type="number" id="csMins" min="0" max="59" value="0" style="width:4em" aria-label="분"> 분</p>` +
+      `<p><label for="csRange">앞뒤 범위</label> <input type="number" id="csRange" min="1" max="1440" value="30" style="width:5em"> 분</p>`,
+    okLabel: "만들기", focus: "csAt",
+    onOk: async () => {
+      const n = id => Math.max(0, Math.floor(Number($(id).value) || 0));
+      const res = await jpost("/api/client-summary", {
+        at: $("csAt").value,
+        clock_offset: String(Number($("csSign").value) * (n("csHours") * 60 + n("csMins"))),
+        minutes: String(n("csRange")),
+      });
+      if (!res.ok) { $("dlgNote").textContent = res.error || "만들지 못했습니다"; return false; }
+      url = res.url;
+    },
+  });
+  if (made && url) await askDialog({
+    title: "의뢰인용 요약을 만들었습니다",
+    html: `<p><a href="/case/${esc(url)}" target="_blank" rel="noopener"><b>요약 열기</b>${finIcon("i-external")}</a></p><p>케이스 폴더의 <code>${esc(url)}</code>에 저장했습니다. 보내기 전에 내용을 확인하십시오.</p>`,
+    okLabel: "닫기", cancelLabel: null,
+  });
+}
 function finBuild() {
   const mount = finMount();
   if (!mount || FIN.built) return !!mount;
@@ -894,6 +922,7 @@ function finBuild() {
     `<div class="h-fin-actions"><button type="button" id="btnFinalRetrySave" hidden>저장 다시 시도</button>` +
     `<button type="button" class="quiet" id="btnFinalRecheck">${finIcon("i-refresh")}다시 확인</button></div>` +
     `<div id="finalLinks" class="h-fin-result"></div>` +
+    `<div class="h-fin-actions"><button type="button" id="btnClientSummary" title="사고 시각 앞뒤의 영상이 남아 있는지, 무엇이 덮어썼는지를 쉬운 말로 정리합니다">의뢰인용 요약 만들기</button></div>` +
     `<details id="finalAdvanced" class="h-fin-adv"><summary>고급</summary><div class="h-fin-adv-body">` +
     `<h3 class="h-fin-h">검증</h3><div class="h-fin-grid">` +
     `<button type="button" id="btnVerifySources" title="색인된 모든 원본을 지금 다시 해시해 기록된 SHA-256과 비교합니다 (evidence/logs/hash-verify.jsonl, 보관 이력서 5절)">원본 재검증 (SHA-256)</button>` +
@@ -1294,6 +1323,7 @@ async function finOnClick(e) {
     case "btnFinalRetrySave": return finRetrySave();
     case "btnFinalAttribute": return finAttribute();
     case "btnVerifySources": return finVerifySources();
+    case "btnClientSummary": return finClientSummary();
     case "btnVerifyAudit": return finVerifyAudit();
     case "btnAudioMeasure": return finAudioMeasure();
     case "btnImportMarks": return finEl("marksFile").click();

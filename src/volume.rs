@@ -125,17 +125,125 @@ impl<R: Read + Seek> Seek for BlockReader<R> {
     }
 }
 
+/// A memory card Windows sees but gives no drive letter: it is offline (a
+/// policy that protects evidence media) or letters are not assigned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnmountedCard {
+    /// Windows' disk number.
+    pub disk: u32,
+    pub total_bytes: u64,
+    pub offline: bool,
+    pub read_only: bool,
+}
+
+/// The unmounted cards. Only asks Windows about its disks: nothing on a
+/// card is read, and no disk is opened for reading or writing.
+#[cfg(windows)]
+pub fn unmounted_cards() -> Vec<UnmountedCard> {
+    const STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
+    const STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00A0;
+    const DISK_GET_DISK_ATTRIBUTES: u32 = 0x0007_00F0;
+    const FILE_DEVICE_DISK: u32 = 7;
+    const BUS_SD: u32 = 12;
+    const BUS_MMC: u32 = 13;
+    const MAX_DISKS: u32 = 64;
+
+    let ask = |name: &str, code: u32, input: &[u8], answer: usize| -> Option<Vec<u8>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        let device = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(3)
+            .open(name)
+            .ok()?;
+        let mut out = vec![0u8; 1024];
+        let mut got = 0u32;
+        unsafe {
+            windows::Win32::System::IO::DeviceIoControl(
+                windows::Win32::Foundation::HANDLE(device.as_raw_handle()),
+                code,
+                (!input.is_empty()).then_some(input.as_ptr().cast()),
+                input.len() as u32,
+                Some(out.as_mut_ptr().cast()),
+                out.len() as u32,
+                Some(&mut got),
+                None,
+            )
+        }
+        .ok()?;
+        (got as usize >= answer).then_some(out)
+    };
+    let number = |bytes: &[u8], at: usize| {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+    };
+    // Local disks only: a network drive that is gone would hold this up.
+    let mounted: Vec<u32> = ('A'..='Z')
+        .filter(|letter| is_local_disk(*letter))
+        .filter_map(|letter| {
+            let answer = ask(
+                &format!(r"\\.\{letter}:"),
+                STORAGE_GET_DEVICE_NUMBER,
+                &[],
+                12,
+            )?;
+            (number(&answer, 0) == FILE_DEVICE_DISK).then(|| number(&answer, 4))
+        })
+        .collect();
+    (0..MAX_DISKS)
+        .filter(|disk| !mounted.contains(disk))
+        .filter_map(|disk| {
+            let name = format!(r"\\.\PhysicalDrive{disk}");
+            let device = ask(&name, STORAGE_QUERY_PROPERTY, &[0; 12], 32)?;
+            let removable = device[10] != 0 || [BUS_SD, BUS_MMC].contains(&number(&device, 28));
+            if !removable {
+                return None;
+            }
+            // Fails for the empty slot of a reader.
+            let geometry = ask(&name, DISK_GET_DRIVE_GEOMETRY_EX, &[], 32)?;
+            let total_bytes = u64::from_le_bytes(geometry[24..32].try_into().expect("8 bytes"));
+            let attributes =
+                ask(&name, DISK_GET_DISK_ATTRIBUTES, &[], 16).map_or(0, |a| number(&a, 8));
+            (total_bytes > 0).then_some(UnmountedCard {
+                disk,
+                total_bytes,
+                offline: attributes & 1 != 0,
+                read_only: attributes & 2 != 0,
+            })
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+pub fn unmounted_cards() -> Vec<UnmountedCard> {
+    Vec::new()
+}
+
 /// Whether `letter` is a removable drive (a memory card, a USB stick).
 #[cfg(windows)]
 pub fn is_removable(letter: char) -> bool {
+    drive_type(letter) == DRIVE_REMOVABLE
+}
+
+#[cfg(windows)]
+const DRIVE_REMOVABLE: u32 = 2;
+
+/// Whether `letter` is a disk of this computer, not a network or CD drive.
+#[cfg(windows)]
+fn is_local_disk(letter: char) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    [DRIVE_REMOVABLE, DRIVE_FIXED].contains(&drive_type(letter))
+}
+
+/// `GetDriveTypeW`; 0 (unknown) for anything but a letter.
+#[cfg(windows)]
+fn drive_type(letter: char) -> u32 {
     use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-    /// `DRIVE_REMOVABLE`.
-    const REMOVABLE: u32 = 2;
     if !letter.is_ascii_alphabetic() {
-        return false;
+        return 0;
     }
     let root = wide(&format!("{letter}:\\"));
-    (unsafe { GetDriveTypeW(windows::core::PCWSTR(root.as_ptr())) }) == REMOVABLE
+    unsafe { GetDriveTypeW(windows::core::PCWSTR(root.as_ptr())) }
 }
 
 /// What Windows says about a mounted volume.

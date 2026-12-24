@@ -46,17 +46,30 @@ static CARD_COUNTS: Mutex<Option<CardCounts>> = Mutex::new(None);
 
 /// `GET /api/cards` → `{ok, cards: [{id, root, label, total_bytes,
 /// video_files, complete}]}`. A card still being counted is left out;
-/// `complete: false` = at least that many. The device is never read while
+/// `complete: false` = at least that many. `unmounted` lists the cards
+/// Windows shows without a drive letter
+/// (`[{disk, total_bytes, offline, read_only}]`). The device is never read while
 /// the lock is held: a failing card must not hold up the other requests.
 pub(crate) fn api_cards() -> String {
     let volumes: Vec<RemovableVolume> = removable_volumes()
         .into_iter()
         .filter(|volume| !holds_frametrace(&volume.root))
         .collect();
-    let (body, uncounted) = {
+    let (mut body, uncounted) = {
         let mut counts = CARD_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
         cards_json(&volumes, counts.get_or_insert_default())
     };
+    body["unmounted"] = crate::volume::unmounted_cards()
+        .iter()
+        .map(|card| {
+            serde_json::json!({
+                "disk": card.disk,
+                "total_bytes": card.total_bytes,
+                "offline": card.offline,
+                "read_only": card.read_only,
+            })
+        })
+        .collect();
     for volume in uncounted {
         thread::spawn(move || {
             let count = Recordings::on(Path::new(&volume.root), WALK_MAX_ENTRIES, WALK_MAX_TIME);

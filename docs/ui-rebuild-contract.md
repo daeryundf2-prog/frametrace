@@ -1119,3 +1119,11 @@ const FTStore = {
 - **작업 시트**: 로그는 `#jobsLog`로 접혀 있고 새 실패가 생기면 열린다.
 - **결과물 시트**: 방금 만든 결과가 있으면 `#finalLinks`가 판정(`#finalVerdict`) 바로 다음에 온다.
 - 내보내는 독립 뷰어(evidence_viewer.html)도 같은 화면이다. 담기는 자료와 문구는 바뀌지 않는다.
+
+## 32. 이미지 입력·보호된 카드·의뢰인용 요약 (2026-12-24)
+
+- `/api/browse`의 파일 `kind`: `e01` | `image`(FAT32·exFAT 부트 섹터나 그 볼륨이 있는 파티션 표가 있는 파일) | `other`. `image`는 화면에서 "디스크 이미지"로 표시하고 `POST /api/start`에는 `input_kind: "e01"`로 보낸다(서버가 파일 머리를 보고 가른다).
+- `/api/env.workflows.e01`은 항상 `true`(내장 리더). raw 추출을 골랐는데 libewf가 없으면 서버가 바로 읽기로 바꾸고 로그에 적는다. `#e01Need`는 없앴다.
+- `GET /api/cards`의 `unmounted: [{disk, total_bytes, offline, read_only}]`: Windows가 드라이브 문자를 주지 않은 카드. `#cardBox`의 안내 행과 [이미지 파일 고르기]로 보인다. 자동 시작 대상이 아니다.
+- `POST /api/client-summary` `{at, clock_offset, minutes}` → `{ok, url}`(`/case/` 아래 `exports/client-summary-*.html`). 결과물 시트의 `#btnClientSummary`.
+- 후보 행의 `replaced_by`·`former_files`(`{card_path, modified, units, live}`)는 `note` 끝에도 문장으로 들어간다.

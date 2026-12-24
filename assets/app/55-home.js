@@ -15,10 +15,10 @@ function showStartErr(msg) {
 const E01_PATH_RE = /\.(e01|ex01|l01|s01|lx01)$/i;
 const KIND_MSG = {
   missing: "경로를 찾을 수 없습니다 — 드라이브 문자와 경로를 확인하십시오.",
-  other: "지원하지 않는 입력입니다 — E01 이미지 파일(.E01 · .Ex01)이나 블랙박스 폴더·드라이브를 넣으십시오.",
+  other: "지원하지 않는 입력입니다 — 블랙박스 폴더·드라이브나 이미지 파일(E01, FAT32·exFAT의 raw)을 넣으십시오.",
 };
 let kindCache = { src: "", det: null };
-// Resolves {kind, message}: kind = folder | e01 | missing | other |
+// Resolves {kind, message}: kind = folder | e01 | image | missing | other |
 // unknown (server unreachable — the extension decides, the server
 // validates on start).
 async function detectSourceKind(src) {
@@ -48,12 +48,12 @@ function applyDetection(src, det) {
   const kind = det && det.kind || "";
   detectedKind = kind === "unknown" ? "" : kind;
   const chip = $("kindChip");
-  const label = kind === "folder" ? "폴더" : kind === "e01" ? "E01 이미지" : "";
+  const label = kind === "folder" ? "폴더" : kind === "e01" ? "E01 이미지" : kind === "image" ? "디스크 이미지" : "";
   if (chip) {
     chip.hidden = !label;
     chip.textContent = label;
-    chip.className = "kindchip" + (kind === "e01" ? " e01" : "");
-    chip.title = label ? `자동 판별: ${label} — ${kind === "e01" ? "E01 이미지 분석 절차로 진행합니다" : "폴더·드라이브 분석 절차로 진행합니다"}` : "";
+    chip.className = "kindchip" + (kind === "folder" ? "" : " e01");
+    chip.title = label ? `자동 판별: ${label} — ${kind === "folder" ? "폴더·드라이브 분석 절차로 진행합니다" : "이미지 분석 절차로 진행합니다"}` : "";
   }
   const status = $("sourceStatus");
   if (status) {
@@ -61,8 +61,8 @@ function applyDetection(src, det) {
     else setStatus(status, "", "");
   }
   if (kind === "e01" || kind === "folder") setInputKind(kind);
+  else if (kind === "image") setInputKind("e01");
   else if (kind === "unknown") setInputKind(det.guess);
-  syncE01Need();
   if (kind === "missing" || kind === "other") {
     const box = $("preflight");
     if (box) box.hidden = true;

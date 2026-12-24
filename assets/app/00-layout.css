@@ -144,7 +144,7 @@ a.h-mi:focus-visible, button.h-mi:focus-visible { outline-offset: -2px; }
 .hc-list[hidden] { display: none; }
 .hc-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding: 8px 12px; border: 1px solid var(--accent); border-radius: var(--radius); background: var(--accent-soft); }
 .hc-main { flex: 1 1 260px; min-width: 0; display: flex; flex-wrap: wrap; gap: 0 8px; align-items: baseline; }
-.hc-meta { color: var(--text); font-size: var(--fs-sm); }
+.hc-meta, .hc-why { color: var(--text); font-size: var(--fs-sm); }
 .hc-acts { display: flex; gap: 6px; }
 .hc-acts button { min-height: 36px; }
 .srcline { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; }

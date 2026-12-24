@@ -121,13 +121,24 @@ pub struct Entry {
     pub checksum_ok: bool,
 }
 
+impl Entry {
+    /// Folder and name, `/`-separated.
+    pub fn card_path(&self) -> String {
+        if self.folder.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}/{}", self.folder, self.name)
+        }
+    }
+}
+
 /// What a scan found.
 #[derive(Debug, Default, Clone)]
 pub struct Scan {
     /// Deleted / stale / orphan file entries (no directories).
     pub entries: Vec<Entry>,
-    /// Live file entries seen in the tree (not returned).
-    pub live_files: usize,
+    /// Live file entries of the tree.
+    pub live: Vec<Entry>,
     /// Directories walked (live and deleted, from the root).
     pub directories: usize,
     /// Directory clusters found in free space.
@@ -940,6 +951,10 @@ impl<R: Read + Seek> Volume<R> {
         &self.reader
     }
 
+    pub fn reader_mut(&mut self) -> &mut R {
+        &mut self.reader
+    }
+
     /// Reader offset of the volume's first byte.
     pub fn base(&self) -> u64 {
         self.base
@@ -1441,18 +1456,20 @@ impl<R: Read + Seek> Volume<R> {
                     });
                     continue;
                 }
-                if !(entry.deleted || entry.stale || lost) {
-                    scan.live_files += 1;
-                    continue;
-                }
+                let live = !(entry.deleted || entry.stale || lost);
                 if entry.stale && !entry.checksum_ok {
                     continue;
                 }
-                if scan.entries.len() >= MAX_ENTRIES {
+                let list = if live {
+                    &mut scan.live
+                } else {
+                    &mut scan.entries
+                };
+                if list.len() >= MAX_ENTRIES {
                     state.entry_limited = true;
                     return Ok(());
                 }
-                scan.entries.push(Entry {
+                list.push(Entry {
                     name: entry.name,
                     folder: folder.clone(),
                     orphan_cluster: orphan,
@@ -1478,16 +1495,7 @@ impl<R: Read + Seek> Volume<R> {
         Ok(())
     }
 
-    /// Walks the directory tree from the root (live and deleted folders),
-    /// then every free cluster not reached by it for directory remnants
-    /// (formatted card, deleted folders whose entries are gone).
-    /// `progress(done, total)` counts clusters examined. `free` is handed
-    /// the free space in ascending order as `(reader offset, bytes)`.
-    pub fn scan(
-        &mut self,
-        progress: &mut dyn FnMut(u64, u64),
-        free: &mut dyn FnMut(u64, &[u8]),
-    ) -> Res<Scan> {
+    fn walk_tree(&mut self) -> Res<(WalkState, Scan)> {
         let mut scan = Scan::default();
         let mut state = WalkState::default();
         let root = self.root_cluster;
@@ -1500,6 +1508,73 @@ impl<R: Read + Seek> Volume<R> {
             lost: false,
         });
         self.walk(&mut state, &mut scan)?;
+        Ok((state, scan))
+    }
+
+    /// The files the directory tree names, without reading the free space.
+    pub fn list(&mut self) -> Res<Scan> {
+        let (state, mut scan) = self.walk_tree()?;
+        self.note_limits(&state, &mut scan);
+        Ok(scan)
+    }
+
+    /// Where a live file's bytes are, by its FAT chain (exFAT NoFatChain:
+    /// one run), in file order. They sum to less than its size when the
+    /// chain ends early or exFAT states that less was written: what lies
+    /// behind that is another file's.
+    pub fn file_runs(&mut self, entry: &Entry) -> Res<Vec<(u64, u64)>> {
+        let size = entry
+            .valid_data_length
+            .map_or(entry.size, |valid| valid.min(entry.size));
+        let total = size.div_ceil(self.cluster_bytes);
+        let clusters: Vec<u32> = if entry.no_fat_chain {
+            (0..total)
+                .map_while(|i| u32::try_from(u64::from(entry.first_cluster) + i).ok())
+                .collect()
+        } else {
+            self.chain(entry.first_cluster, total)?
+        };
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut left = size;
+        for cluster in clusters {
+            let Some(offset) = self.cluster_offset(cluster) else {
+                break;
+            };
+            let take = left.min(self.cluster_bytes);
+            left -= take;
+            match runs.last_mut() {
+                Some((start, bytes)) if *start + *bytes == offset => *bytes += take,
+                _ => runs.push((offset, take)),
+            }
+        }
+        Ok(runs)
+    }
+
+    fn note_limits(&self, state: &WalkState, scan: &mut Scan) {
+        if state.depth_limited {
+            scan.limits.push(format!(
+                "folders nested deeper than {MAX_DEPTH} were not walked"
+            ));
+        }
+        if state.entry_limited {
+            scan.limits.push(format!(
+                "the scan stopped at {MAX_ENTRIES} directory entries: later folders and free clusters were not examined"
+            ));
+        }
+        scan.limits.extend(self.limits.iter().cloned());
+    }
+
+    /// Walks the directory tree from the root (live and deleted folders),
+    /// then every free cluster not reached by it for directory remnants
+    /// (formatted card, deleted folders whose entries are gone).
+    /// `progress(done, total)` counts clusters examined. `free` is handed
+    /// the free space in ascending order as `(reader offset, bytes)`.
+    pub fn scan(
+        &mut self,
+        progress: &mut dyn FnMut(u64, u64),
+        free: &mut dyn FnMut(u64, &[u8]),
+    ) -> Res<Scan> {
+        let (mut state, mut scan) = self.walk_tree()?;
 
         // Free clusters the tree did not reach, in 4 MiB chunks.
         let total = self.cluster_count;
@@ -1564,22 +1639,12 @@ impl<R: Read + Seek> Volume<R> {
             progress(examined, total);
         }
         scan.free_clusters = self.free_clusters();
-        if state.depth_limited {
-            scan.limits.push(format!(
-                "folders nested deeper than {MAX_DEPTH} were not walked"
-            ));
-        }
-        if state.entry_limited {
-            scan.limits.push(format!(
-                "the scan stopped at {MAX_ENTRIES} directory entries: later folders and free clusters were not examined"
-            ));
-        }
+        self.note_limits(&state, &mut scan);
         if orphan_limited {
             scan.limits.push(format!(
                 "more than {MAX_ORPHAN_DIRS} directory remnants in free space: the rest were not examined"
             ));
         }
-        scan.limits.extend(self.limits.iter().cloned());
         Ok(scan)
     }
 

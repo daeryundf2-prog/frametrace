@@ -43,8 +43,26 @@ pub struct E01ImportResult {
     pub is_corrupted: bool,
 }
 
+/// The program `inspect-e01` reads the image's metadata with.
+pub fn inspecting_tool(options: &E01Options) -> &'static str {
+    if built_in_instead(&options.ewfinfo_bin, "ewfinfo") {
+        NATIVE_READER
+    } else {
+        "libewf ewfinfo"
+    }
+}
+
+/// Whether the built-in reader does the work of a libewf tool: the tool is
+/// not installed. One the caller named explicitly is never replaced.
+fn built_in_instead(binary: &str, tool: &str) -> bool {
+    binary == tool && resolve_tool_binary(binary, &[tool]).is_err()
+}
+
 pub fn inspect_e01(case_dir: &Path, e01_path: &Path, options: &E01Options) -> Result<bool, String> {
     let e01_path = canonical_e01_path(e01_path)?;
+    if built_in_instead(&options.ewfinfo_bin, "ewfinfo") {
+        return inspect_e01_native(case_dir, &e01_path);
+    }
     let inspected_unix = now_unix()?;
     // ewfinfo reads every segment header, so its runtime scales with
     // segment count — a 60-segment set already exceeds the 120s probe
@@ -85,6 +103,113 @@ pub fn inspect_e01(case_dir: &Path, e01_path: &Path, options: &E01Options) -> Re
     Ok(is_corrupted)
 }
 
+const NATIVE_READER: &str = "frametrace built-in E01 reader";
+
+fn stored_hash_lines(stored: &crate::ewf::StoredHashes) -> String {
+    let shown = |hash: &Option<String>| hash.clone().unwrap_or_else(|| "(없음)".to_string());
+    format!(
+        "stored MD5: {}\nstored SHA-1: {}\n",
+        shown(&stored.md5),
+        shown(&stored.sha1)
+    )
+}
+
+/// [`inspect_e01`] without libewf: the built-in reader opens every segment
+/// and records what the image states about itself.
+fn inspect_e01_native(case_dir: &Path, e01_path: &Path) -> Result<bool, String> {
+    let inspected_unix = now_unix()?;
+    let image = crate::ewf::EwfImage::open(e01_path)?;
+    let log_path = unique_path(
+        &case_dir
+            .join("evidence/logs")
+            .join(format!("e01-info-{inspected_unix}.txt")),
+    );
+    let segments: Vec<String> = image
+        .segment_paths()
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    write_text(
+        &log_path,
+        &format!(
+            "{NATIVE_READER}\nmedia size: {} bytes\n{}segments:\n{}\n",
+            image.media_bytes(),
+            stored_hash_lines(image.stored_hashes()),
+            segments.join("\n")
+        ),
+    )
+    .map_err(|err| format!("failed to write E01 info log: {err}"))?;
+    append_e01_audit(
+        case_dir,
+        &format!(
+            "{{\"schema_version\":1,\"event\":\"inspect-e01\",\"inspected_unix\":{inspected_unix},\"e01_path\":\"{}\",\"e01_sha256\":null,\"is_corrupted\":false,\"segments\":{},\"media_bytes\":{},\"ewfinfo_version\":\"{NATIVE_READER}\",\"ewfinfo_log_path\":\"{}\"}}",
+            json_escape(&e01_path.to_string_lossy()),
+            segments.len(),
+            image.media_bytes(),
+            json_escape(&log_path.to_string_lossy())
+        ),
+    )?;
+    Ok(false)
+}
+
+/// [`verify_e01`] without libewf. An image that stores no hash verifies
+/// nothing and is an error, not a pass.
+fn verify_e01_native(case_dir: &Path, e01_path: &Path) -> Result<PathBuf, String> {
+    let verified_unix = now_unix()?;
+    let log_path = unique_path(
+        &case_dir
+            .join("evidence/logs")
+            .join(format!("e01-verify-{verified_unix}.txt")),
+    );
+    let checked =
+        crate::ewf::EwfImage::open(e01_path).and_then(|mut image| image.verify(&mut |_, _| {}));
+    let outcome = match &checked {
+        Ok(found) => match found.matches() {
+            Some(true) => Ok(()),
+            Some(false) => Err(
+                "다시 계산한 해시가 이미지에 저장된 값과 다릅니다 — 이미지가 만들어진 뒤 바뀌었습니다"
+                    .to_string(),
+            ),
+            None if found.stored.damaged => {
+                Err("이미지에 저장된 해시 기록이 손상되어 대조할 수 없습니다".to_string())
+            }
+            None => Err("이미지에 저장된 해시가 없어 대조할 수 없습니다".to_string()),
+        },
+        Err(err) => Err(err.clone()),
+    };
+    let computed = checked.as_ref().ok().map(|found| {
+        format!(
+            "{}computed MD5: {}\ncomputed SHA-1: {}\ncomputed SHA-256: {}\n",
+            stored_hash_lines(&found.stored),
+            found.md5,
+            found.sha1,
+            found.sha256
+        )
+    });
+    write_text(
+        &log_path,
+        &format!(
+            "{NATIVE_READER}\n{}\n{}result: {}\n",
+            e01_path.display(),
+            computed.unwrap_or_default(),
+            outcome.as_ref().err().map_or("verified", String::as_str)
+        ),
+    )
+    .map_err(|err| format!("failed to write E01 verify log: {err}"))?;
+    append_e01_audit(
+        case_dir,
+        &format!(
+            "{{\"schema_version\":1,\"event\":\"verify-e01\",\"verified_unix\":{verified_unix},\"e01_path\":\"{}\",\"verified\":{},\"error\":{},\"media_sha256\":{},\"ewfverify_version\":\"{NATIVE_READER}\",\"ewfverify_log_path\":\"{}\"}}",
+            json_escape(&e01_path.to_string_lossy()),
+            outcome.is_ok(),
+            audit::optional_string(outcome.as_ref().err().map(String::as_str)),
+            audit::optional_string(checked.as_ref().ok().map(|found| found.sha256.as_str())),
+            json_escape(&log_path.to_string_lossy())
+        ),
+    )?;
+    outcome.map(|()| log_path)
+}
+
 /// Integrity check of an E01 analysed in place (direct triage exports no
 /// raw image, so `import_e01`'s ewfverify never runs): ewfverify recomputes
 /// the media hash and compares it with the one stored at acquisition. The
@@ -96,6 +221,9 @@ pub fn verify_e01(
     options: &E01Options,
 ) -> Result<PathBuf, String> {
     let e01_path = canonical_e01_path(e01_path)?;
+    if built_in_instead(&options.ewfverify_bin, "ewfverify") {
+        return verify_e01_native(case_dir, &e01_path);
+    }
     let verified_unix = now_unix()?;
     let log_path = unique_path(
         &case_dir

@@ -6,6 +6,7 @@
 // typed, picked or dropped there is never replaced.
 const HC_POLL_MS = 2000, HC_POLL_TIMEOUT_MS = 10000, HC_DELAY_S = 5, HC_KEEP = 50;
 let hcCards = [];
+let hcUnmounted = [];          // cards Windows shows without a drive letter
 let hcSeenAt = 0;              // when the server last told what is plugged in
 let hcAuto = null;             // the running countdown: { id, left, timer }
 const hcDismissed = new Set(); // cancelled or already tried in this page
@@ -62,6 +63,7 @@ async function hcPoll() {
       const res = await Promise.race([jgetSoft("/api/cards"), new Promise(resolve => setTimeout(resolve, HC_POLL_TIMEOUT_MS, null))]);
       if (res && res.ok && Array.isArray(res.cards)) {
         hcSeenAt = Date.now();
+        hcUnmounted = Array.isArray(res.unmounted) ? res.unmounted : [];
         hcSet(res.cards.filter(c => c && c.id && c.root));
       }
     }
@@ -101,20 +103,29 @@ function hcActs(card, result) {
   if (!result) return [["start", card.complete !== false && !Number(card.video_files) ? "삭제된 영상 찾기" : "이 카드 분석"]];
   return [["start", "새로 분석"], result.done ? ["open", "결과 열기"] : ["resume", "이어서 분석"]];
 }
+// Windows sees the card but keeps it closed: usual on a PC set up not to touch
+// evidence media. FrameTrace leaves that as it is and says what works.
+function hcUnmountedRow(card) {
+  const why = card.offline ? `Windows가 이 카드를 오프라인${card.read_only ? "·읽기 전용" : ""}으로 두고 있습니다`
+    : "드라이브 문자가 없습니다";
+  return `<li class="hc-row" data-unmounted="${Number(card.disk)}"><span class="hc-main"><b>메모리카드 ${esc(fmtBytes(card.total_bytes))} — 바로 열 수 없습니다</b>` +
+    `<span class="hc-why">${why}. 증거 카드라면 그대로 두고, 이미징 프로그램으로 만든 이미지 파일(E01·raw)을 넣으십시오.</span></span>` +
+    `<span class="hc-acts"><button type="button" data-hc="image">이미지 파일 고르기</button></span></li>`;
+}
 // The rows are rebuilt only when a card or its buttons change; the countdown
 // changes its text alone, so a press on [취소] always meets the same button.
 function hcRender() {
   const box = $("cardBox");
-  box.hidden = !hcCards.length;
+  box.hidden = !hcCards.length && !hcUnmounted.length;
   const known = hcResults();
   const rows = hcCards.map(card => [card, hcActs(card, known[card.id])]);
-  const shape = JSON.stringify(rows.map(([card, acts]) => [card.id, hcTitle(card), acts]));
+  const shape = JSON.stringify([rows.map(([card, acts]) => [card.id, hcTitle(card), acts]), hcUnmounted]);
   if (box.dataset.shape !== shape) {
     box.dataset.shape = shape;
     box.innerHTML = rows.map(([card, acts]) =>
       `<li class="hc-row"><span class="hc-main"><b>${esc(hcTitle(card))}</b><span class="hc-meta"></span></span><span class="hc-acts">` +
       acts.map(([act, label]) => `<button type="button" data-hc="${act}" data-id="${esc(card.id)}"${acts.length > 1 && label === "새로 분석" ? ' class="quiet"' : ""}>${label}</button>`).join("") +
-      `</span></li>`).join("");
+      `</span></li>`).join("") + hcUnmounted.map(hcUnmountedRow).join("");
   }
   box.querySelectorAll(".hc-meta").forEach((el, i) => {
     const text = hcMeta(rows[i][0], known[rows[i][0].id]);
@@ -140,6 +151,7 @@ async function hcStart(card, caseDir) {
 }
 $("cardBox").addEventListener("click", async e => {
   const btn = e.target.closest("[data-hc]");
+  if (btn && btn.dataset.hc === "image") { $("btnBrowseSource").click(); return; }
   const card = btn && hcCards.find(c => c.id === btn.dataset.id);
   if (!card) return;
   const act = btn.dataset.hc;

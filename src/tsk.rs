@@ -122,7 +122,7 @@ pub struct FlsEntry {
 }
 
 impl FlsEntry {
-    fn to_json(&self) -> String {
+    pub(crate) fn to_json(&self) -> String {
         format!(
             "{{\"raw_line\":\"{}\",\"file_type\":{},\"inode\":{},\"path\":{},\"deleted\":{},\"video_candidate\":{},\"size_bytes\":{}}}",
             json_escape(&self.raw_line),
@@ -445,20 +445,37 @@ pub fn inspect_image(
 /// version probe is a process launch of its own).
 pub struct RecoverContext {
     image_path: PathBuf,
-    icat_bin: String,
-    icat_version: String,
+    /// The resolved icat and its version. A file the built-in reader listed
+    /// needs none, so a missing icat is an error only where it is used.
+    icat: Result<(String, String), String>,
+    native: std::sync::OnceLock<Result<NativeFiles, String>>,
 }
+
+type NativeFiles = std::collections::HashMap<String, crate::native_image::NativeFile>;
 
 impl RecoverContext {
     pub fn new(image_path: &Path, icat_bin: &str) -> Result<Self, String> {
         let image_path = canonical_image_path(image_path)?;
-        let resolved = resolve_tool_binary(icat_bin, &["icat"])
-            .map_err(|err| format!("{err} (install Sleuth Kit and ensure icat is in PATH)"))?;
         Ok(Self {
             image_path,
-            icat_bin: resolved,
-            icat_version: tsk_command_version(icat_bin, &["icat"]),
+            icat: resolve_tool_binary(icat_bin, &["icat"])
+                .map(|resolved| (resolved, tsk_command_version(icat_bin, &["icat"])))
+                .map_err(|err| format!("{err} (install Sleuth Kit and ensure icat is in PATH)")),
+            native: std::sync::OnceLock::new(),
         })
+    }
+
+    fn native_file(
+        &self,
+        case_dir: &Path,
+        inode: &str,
+    ) -> Result<&crate::native_image::NativeFile, String> {
+        self.native
+            .get_or_init(|| crate::native_image::listed_files(case_dir))
+            .as_ref()
+            .map_err(Clone::clone)?
+            .get(inode)
+            .ok_or_else(|| format!("{inode} is not in the newest listing of the image"))
     }
 
     pub fn image_path(&self) -> &Path {
@@ -516,7 +533,26 @@ pub fn recover_inode_in(
         }
     }
 
-    let args = icat_args(&image_path, options);
+    // The bytes come from icat, or for a file of the built-in listing from
+    // the runs it recorded.
+    let native = crate::native_image::is_native_inode(&options.inode)
+        .then(|| context.native_file(case_dir, &options.inode))
+        .transpose()?;
+    let (icat_bin, tool_version) = match (&native, &context.icat) {
+        (Some(_), _) => ("", "built-in FAT32/exFAT reader"),
+        (None, Ok((bin, version))) => (bin.as_str(), version.as_str()),
+        (None, Err(err)) => return Err(err.clone()),
+    };
+    let (command_name, args) = match native {
+        Some(file) => (
+            "frametrace",
+            file.runs
+                .iter()
+                .map(|(offset, bytes)| format!("{offset}+{bytes}"))
+                .collect(),
+        ),
+        None => (options.icat_bin.as_str(), icat_args(&image_path, options)),
+    };
     // C2: icat streams into a pid-tagged `.part`; only a complete recovery
     // is published under the final name (a killed recovery leaves just the
     // `.part`, which the server sweeps).
@@ -529,71 +565,86 @@ pub fn recover_inode_in(
         .map_err(|err| format!("failed to create {}: {err}", part_path.display()))?;
     let final_path = output_path;
     let output_path = part_path.clone();
-    let mut command = Command::new(&context.icat_bin);
-    command
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = crate::util::hide_console(&mut command)
-        .spawn()
-        .map_err(|err| format!("failed to run {}: {err}", options.icat_bin))?;
-    let mut stderr_pipe = child.stderr.take().expect("piped icat stderr");
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buffer);
-        buffer
-    });
-    // One pass: the bytes are hashed and zero-checked while they are
-    // written (the old flow re-read every recovered file twice afterwards).
-    let stdout_pipe = child.stdout.take().expect("piped icat stdout");
-    let copier = std::thread::spawn(move || copy_hashing(stdout_pipe, output));
-    // A timeout must never leave the partial file looking like a
-    // successful recovery.
-    let status = match options.timeout_secs {
-        Some(secs) => match child
-            .wait_timeout(std::time::Duration::from_secs(secs))
-            .map_err(|err| format!("failed to wait for icat: {err}"))?
-        {
-            Some(status) => status,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = copier.join();
+    let copied = if let Some(file) = native {
+        let read = crate::ewf::open_image(&image_path).and_then(|image| {
+            let reader = crate::ewf::RunReader::new(image, file.runs.iter().copied(), &|_| {});
+            copy_hashing(reader, output)
+                .map_err(|err| format!("failed to read {}: {err}", options.inode))
+        });
+        match read {
+            Ok(copied) => copied,
+            Err(err) => {
                 let _ = fs::remove_file(&output_path);
-                return Err(format!(
-                    "icat did not finish within {secs}s and was terminated (retry with a larger --timeout)"
-                ));
+                return Err(err);
             }
-        },
-        None => child
-            .wait()
-            .map_err(|err| format!("failed to wait for icat: {err}"))?,
-    };
-    // icat has no children, so its stdout closes when it exits.
-    let copied = copier
-        .join()
-        .unwrap_or_else(|_| Err(std::io::Error::other("copy thread panicked")));
-    // C10: bounded — a grandchild holding the pipe must not hang us.
-    let stderr_bytes =
-        crate::join::join_reader_bounded(stderr_reader, crate::join::READER_JOIN_CAP)
-            .unwrap_or_default();
-    if !status.success() {
-        let _ = fs::remove_file(&output_path);
-        return Err(format!(
-            "icat failed for inode {} at offset {}: {}",
-            options.inode,
-            options.partition_offset,
-            String::from_utf8_lossy(&stderr_bytes).trim()
-        ));
-    }
-    let copied = match copied {
-        Ok(copied) => copied,
-        Err(err) => {
+        }
+    } else {
+        let mut command = Command::new(icat_bin);
+        command
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = crate::util::hide_console(&mut command)
+            .spawn()
+            .map_err(|err| format!("failed to run {}: {err}", options.icat_bin))?;
+        let mut stderr_pipe = child.stderr.take().expect("piped icat stderr");
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buffer);
+            buffer
+        });
+        // One pass: the bytes are hashed and zero-checked while they are
+        // written (the old flow re-read every recovered file twice afterwards).
+        let stdout_pipe = child.stdout.take().expect("piped icat stdout");
+        let copier = std::thread::spawn(move || copy_hashing(stdout_pipe, output));
+        // A timeout must never leave the partial file looking like a
+        // successful recovery.
+        let status = match options.timeout_secs {
+            Some(secs) => match child
+                .wait_timeout(std::time::Duration::from_secs(secs))
+                .map_err(|err| format!("failed to wait for icat: {err}"))?
+            {
+                Some(status) => status,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = copier.join();
+                    let _ = fs::remove_file(&output_path);
+                    return Err(format!(
+                        "icat did not finish within {secs}s and was terminated (retry with a larger --timeout)"
+                    ));
+                }
+            },
+            None => child
+                .wait()
+                .map_err(|err| format!("failed to wait for icat: {err}"))?,
+        };
+        // icat has no children, so its stdout closes when it exits.
+        let copied = copier
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("copy thread panicked")));
+        // C10: bounded — a grandchild holding the pipe must not hang us.
+        let stderr_bytes =
+            crate::join::join_reader_bounded(stderr_reader, crate::join::READER_JOIN_CAP)
+                .unwrap_or_default();
+        if !status.success() {
             let _ = fs::remove_file(&output_path);
             return Err(format!(
-                "failed to write recovered output {}: {err}",
-                output_path.display()
+                "icat failed for inode {} at offset {}: {}",
+                options.inode,
+                options.partition_offset,
+                String::from_utf8_lossy(&stderr_bytes).trim()
             ));
+        }
+        match copied {
+            Ok(copied) => copied,
+            Err(err) => {
+                let _ = fs::remove_file(&output_path);
+                return Err(format!(
+                    "failed to write recovered output {}: {err}",
+                    output_path.display()
+                ));
+            }
         }
     };
     let explicit_output = options.output_path.is_some();
@@ -642,6 +693,13 @@ pub fn recover_inode_in(
     let sha256 = copied.sha256;
     let validation_status = "candidate-unvalidated".to_string();
     let mut warnings = Vec::new();
+    if let Some(file) = native.filter(|file| file.stored() < file.size) {
+        warnings.push(format!(
+            "저장 위치 기록이 끊겨 {}바이트 중 {}바이트만 읽었습니다",
+            file.size,
+            file.stored()
+        ));
+    }
     // An all-zero recovery means the clusters are unallocated or were
     // TRIMmed — routine on SSD images — and must not be reported as
     // recovered content.
@@ -667,8 +725,8 @@ pub fn recover_inode_in(
             options.recover_deleted,
             options.include_slack,
             options.skip_sparse_holes,
-            json_escape(&context.icat_version),
-            json_escape(&options.icat_bin),
+            json_escape(tool_version),
+            json_escape(command_name),
             audit::json_string_array(&args),
             audit::json_string_array(&warnings)
         ),
@@ -735,20 +793,20 @@ fn copy_hashing(mut reader: impl std::io::Read, file: File) -> std::io::Result<C
     })
 }
 
-struct InspectSummaryInput<'a> {
-    image_path: &'a Path,
-    inspected_unix: u64,
-    partition_offset: u64,
-    partitions: &'a [MmlsPartition],
-    entries: &'a [FlsEntry],
-    fls_completed: bool,
-    warnings: &'a [String],
-    mmls_log_path: &'a Path,
-    fls_log_path: &'a Path,
-    entries_jsonl_path: &'a Path,
+pub(crate) struct InspectSummaryInput<'a> {
+    pub image_path: &'a Path,
+    pub inspected_unix: u64,
+    pub partition_offset: u64,
+    pub partitions: &'a [MmlsPartition],
+    pub entries: &'a [FlsEntry],
+    pub fls_completed: bool,
+    pub warnings: &'a [String],
+    pub mmls_log_path: &'a Path,
+    pub fls_log_path: &'a Path,
+    pub entries_jsonl_path: &'a Path,
 }
 
-fn inspect_summary_json(input: &InspectSummaryInput<'_>) -> String {
+pub(crate) fn inspect_summary_json(input: &InspectSummaryInput<'_>) -> String {
     let partitions_json = input
         .partitions
         .iter()

@@ -21,6 +21,10 @@ use crate::video_repair::{AvccProbe, INBAND_PEEK, VideoConfig, inband_config};
 
 /// Video frames a run needs before it is reported (~1 s at 30 fps).
 pub const MIN_VIDEO_FRAMES: u64 = 30;
+/// The same for AVI chunks: each one names the place of the next, so a
+/// short chain is footage already. Between the files of a dashcam often
+/// less than a second is left.
+const MIN_AVI_FRAMES: u64 = 10;
 /// Bytes a chain may take to reach them; they are held in memory until then.
 const MAX_UNPROVEN_BYTES: u64 = 128 * 1024 * 1024;
 /// Largest AVI chunk accepted (a 4K I-frame stays well below).
@@ -52,6 +56,17 @@ pub struct FrameRun {
     pub video_frames: u64,
     /// NAL runs: recognised with an H.265 configuration.
     pub hevc: bool,
+}
+
+impl FrameRun {
+    /// Long enough to be footage.
+    fn proven(&self) -> bool {
+        self.video_frames
+            >= match self.kind {
+                RunKind::AviChunks => MIN_AVI_FRAMES,
+                RunKind::AvccNals => MIN_VIDEO_FRAMES,
+            }
+    }
 }
 
 impl FrameRun {
@@ -207,11 +222,7 @@ const GAP_UNIT_FLOOR: u64 = 512 * 1024;
 /// to be footage may have started on a false match, so its own bytes are
 /// searched again.
 fn search_from(run: &FrameRun, at: u64) -> u64 {
-    if run.video_frames >= MIN_VIDEO_FRAMES {
-        at
-    } else {
-        run.start + 1
-    }
+    if run.proven() { at } else { run.start + 1 }
 }
 
 impl Tracker {
@@ -367,11 +378,7 @@ impl FrameScanner {
                 Mode::Search(pos) => *pos,
                 // A run too short to be footage is searched again from its
                 // start when it breaks (see `search_from`).
-                Mode::Follow { run, .. } | Mode::Gap { run, .. }
-                    if run.video_frames < MIN_VIDEO_FRAMES =>
-                {
-                    run.start
-                }
+                Mode::Follow { run, .. } | Mode::Gap { run, .. } if !run.proven() => run.start,
                 Mode::Follow { next, .. } => *next,
                 // A failed gap restarts the search at `from`.
                 Mode::Gap { from, .. } => *from,
@@ -419,8 +426,7 @@ impl FrameScanner {
                 match &self.trackers[index].mode {
                     // No footage in that much data: a chain of look-alikes.
                     Mode::Follow { next, run }
-                        if run.video_frames < MIN_VIDEO_FRAMES
-                            && *next - run.start > MAX_UNPROVEN_BYTES =>
+                        if !run.proven() && *next - run.start > MAX_UNPROVEN_BYTES =>
                     {
                         self.trackers[index].mode = Mode::Search(*next);
                     }
@@ -591,7 +597,7 @@ impl FrameScanner {
         }
     }
     fn close(&mut self, run: FrameRun) {
-        if run.video_frames >= MIN_VIDEO_FRAMES {
+        if run.proven() {
             self.runs.push(run);
         }
     }
