@@ -68,6 +68,22 @@ const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) 
   const same = [['BlackVue/20260909_083000_NF.mp4', 'BlackVue/20260909_083000_NR.mp4'], ['DCIM/FRONT/FRONT_1.MP4', 'DCIM/REAR/REAR_1.MP4'], ['c/전방/1200.mp4', 'c/후방/1200.mp4'], ['a/1200_F.mp4', 'a/1200_R.mp4']];
   const apart = [['BlackVue/20260909_083000_NF.mp4', 'BlackVue/20260909_083000_ER.mp4'], ['day1/1200_F.mp4', 'day2/1200_R.mp4'], ['a/1200_F.mp4', 'a/1201_R.mp4']];
   check('u. front and rear of one moment pair, others do not', same.every(([a, b]) => key(a) === key(b)) && apart.every(([a, b]) => key(a) !== key(b)), JSON.stringify([...same, ...apart].map(([a, b]) => [key(a), key(b)])));
+  // Older footage found inside a newer recording: that recording's name, time,
+  // kind and camera are not the footage's.
+  const made = vm.createContext({
+    t: (k) => k, tf: (k, v) => `${k} ${v.file || v.at}`, fmtBytes: String, fileUrl: String, normalizePath: String,
+    absolutizeArtifactPath: String, extOfPath: () => 'avi', recoveryReadByKey: new Map(), validationsByPath: new Map(),
+    untrustedValidationsByPath: new Map(), validationFlagsByPath: new Map(), recordStatusOf: () => ({ status: '' }),
+  });
+  vm.runInContext(src30.slice(src30.indexOf('const TIME_PATTERNS'), src30.indexOf('function channelLabel')) +
+    src30.slice(src30.indexOf('function isDeletedEntry'), src30.indexOf('// A playable derived copy')) + src82, made);
+  const row = { id: 'tframes:1', source: 'allocated-tails', stream: 'allocated-tails', grade: 'frames', name: 'tframes_1.avi', preview_path: 'tframes_1.avi', card_path: 'event/20261222_180000_F.avi' };
+  const claims = (r) => { const rec = made.recoveryRecord(r); return [made.recordingTimeFor(rec), made.recTypeFor(rec), made.channelCodeOf(rec), made.wallStart(rec), rec.originalPath]; };
+  const former = { ...row, former_files: [{ card_path: 'normal/20261222_143000_R.avi' }] };
+  check('u. footage inside a newer file takes no time, kind or camera from a name', [row, former].every((r) => claims(r).every((v) => !v)), JSON.stringify([claims(row), claims(former)]));
+  check('u. its probable former file is named', made.recoveryName(former) === 'rec.name.former 20261222_143000_R.avi' && made.recoveryName(row) === 'rec.name.tail 20261222_180000_F.avi', made.recoveryName(former));
+  const entry = made.recoveryRecord({ ...row, source: 'fat-entry', stream: 'fat', card_path: 'normal/20261222_143000_R.avi', name: '20261222_143000_R.avi' });
+  check('u. a deleted file with its entry keeps them', made.channelCodeOf(entry) === 'R' && made.wallStart(entry) !== null);
   check('u. a date that does not exist breaks nothing', context.incidentCandidates().every((i) => Number.isFinite(i.start)));
 }
 

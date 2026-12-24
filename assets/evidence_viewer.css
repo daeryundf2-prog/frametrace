@@ -164,6 +164,9 @@ html:root .ft-viewer .count-pills { display: flex; align-items: center; gap: 4px
 :where(.ft-viewer) .media-stage video { background: #0b0f0d; max-width: 100%; }
 :where(.ft-viewer) .media-stage .fallback { color: #c8d5d0; font-size: 13px; padding: 12px; text-align: center; }
 :where(.ft-viewer) .media-stage .fallback a { color: #8fd3c4; }
+/* Over the player it is about, its controls still usable. */
+:where(.ft-viewer) .media-stage > video, :where(.ft-viewer) .media-stage > .media-error { grid-area: 1 / 1; }
+:where(.ft-viewer) .media-error { z-index: 1; pointer-events: none; max-width: 80%; padding: 8px 14px; border-radius: 6px; background: #0b0f0d; color: #fff; font-size: 13px; text-align: center; }
 :where(.ft-viewer) .media-toolbar button.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 700; }
 :where(.ft-viewer) .dual-stage { display: flex; gap: 6px; width: 100%; height: 100%; min-height: 0; }
 :where(.ft-viewer) .dual-pane { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; background: #000; position: relative; }
