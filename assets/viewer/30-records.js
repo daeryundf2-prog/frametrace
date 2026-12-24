@@ -41,7 +41,10 @@ function parseTimeFromName(name) {
   return null;
 }
 
+// Footage found without a directory entry of its own (record.fragment) has no
+// recorded name, time or camera: a name it carries is another file's.
 function recordingTimeFor(record) {
+  if (record.fragment) return null;
   for (const candidate of [record.originalPath, record.name, record.path]) {
     const parsed = parseTimeFromName(candidate);
     if (parsed) return parsed;
@@ -54,6 +57,7 @@ function recordingTimeFor(record) {
 }
 
 function recTypeFor(record) {
+  if (record.fragment) return "";
   const text = `${record.originalPath || ""} ${record.originalPath ? "" : record.name || ""}`.toLowerCase();
   if (/(event|충격|사고|impact)/.test(text)) return "event";
   if (/(parking|주차)/.test(text)) return "parking";
@@ -68,6 +72,7 @@ function recTypeLabel(recType) {
 // BlackVue: 20260909_083000_NF — recording mode, then the camera.
 const BLACKVUE_SUFFIX = /_\d{6}_[a-z]([FRI])(?=$| )/i;
 function channelCodeOf(record) {
+  if (record.fragment) return null;
   // NFC: a name copied from a Mac spells Hangul in separate letters.
   // Without the extension: .flv is no front, .rm no rear camera.
   const name = [record.originalPath, record.name].map(value => String(value || "").replace(/\.[^./\\]*$/, "")).join(" ").normalize("NFC");
@@ -1130,7 +1135,11 @@ function isDeletedEntry(row) { return row.source === "deleted-entry" || row.sour
 function recoveryName(row) {
   if (isDeletedEntry(row)) return row.name || row.card_path || row.id;
   const kind = t(row.grade === "frames" ? "rec.name.frames" : "rec.name.carved");
-  if (row.stream === "allocated-tails" && row.card_path) return tf("rec.name.tail", { file: row.card_path, kind });
+  const base = path => String(path).split("/").pop();
+  // What directory entries say was recorded there last: an estimate.
+  const former = Array.isArray(row.former_files) && row.former_files[0]?.card_path;
+  if (former) return tf("rec.name.former", { file: base(former), kind });
+  if (row.stream === "allocated-tails" && row.card_path) return tf("rec.name.tail", { file: base(row.card_path) });
   const offset = Number(row.image_offset);
   return Number.isFinite(offset) ? tf("rec.name.at", { kind, at: fmtBytes(offset) }) : (row.name || row.id);
 }
@@ -1164,7 +1173,8 @@ function recoveryRecord(row) {
     note: [row.note || "-"].concat(read && read.event === "repair-video" && Array.isArray(read.notes) ? read.notes : []).join(" · "),
     offset: row.image_offset,
     inode: row.inode || undefined,
-    originalPath: row.card_path || "",
+    originalPath: entry ? row.card_path || "" : "",
+    fragment: !entry,
     indexStatus: read ? "active" : "recovery-pending",
     modifiedUnix: null,
     recoveryGrade: row.grade,
@@ -1435,7 +1445,7 @@ function dirPathOfRecord(record) {
 }
 
 records.forEach(record => {
-  record.originalPath = record.originalPath || originalPathFor(record);
+  if (!record.fragment) record.originalPath = record.originalPath || originalPathFor(record);
   record.dirPath = dirPathOfRecord(record);
   const rec = recordingTimeFor(record);
   record.recTime = rec ? rec.ts : null;

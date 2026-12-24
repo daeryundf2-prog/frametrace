@@ -122,6 +122,15 @@ function renderDetails() {
     els.mediaStage.querySelectorAll("video").forEach(v => {
       v.playbackRate = state.layout.rate || 1;
       v.addEventListener("loadedmetadata", applyVideoScale);
+      // A grey player says nothing: name the failure over it.
+      v.addEventListener("error", () => {
+        const note = document.createElement("div");
+        note.className = "media-error";
+        note.setAttribute("role", "status");
+        note.textContent = t("media.playError");
+        note.title = v.error?.message || "";
+        v.parentElement?.append(note);
+      }, { once: true });
     });
     mediaRenderedFor = mediaKey;
     // The other pane follows. With the popup player open this stage is
