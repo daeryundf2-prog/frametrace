@@ -213,7 +213,7 @@ try {
   await page.click('#btnJobClose');
 
   // ---- 3. carve → done, with a mark saved during the job -------------------
-  writeRaw(raw, 40);
+  writeRaw(raw, 80);
   // FTViewer 'records' events carry the index generation the viewer loaded.
   await page.evaluate(() => { window.__e2eRecords = []; window.FTViewer.on('records', (e) => window.__e2eRecords.push(e.detail)); });
   const markId = await page.evaluate(() => document.querySelector('#recordGrid .card[data-id^="vid_"]')?.dataset.id);
@@ -223,11 +223,13 @@ try {
   await page.waitForSelector('#dlgBackdrop:not([hidden]) #dlgOk');
   await page.click('#dlgOk');
   await until(async () => /진행 중/.test(await page.textContent('#jobTitle')), 10000);
-  // Mark one record important from the viewer while the job holds busy.
-  await page.evaluate((id) => {
+  // Mark one record important from the viewer while the job holds busy, and
+  // save it at once: the autosave waits longer than a fast carve runs.
+  await page.evaluate(([id, save]) => {
     document.querySelector(`#recordGrid .card[data-id="${id}"]`).click();
     document.getElementById('btnMarkImportant').click();
-  }, markId);
+    document.getElementById(save).click();
+  }, [markId, 'btnApplyMarks']);
   const savedDuring = await until(() => importMarks.slice(marksBefore).find((r) => r.body && r.body.ok), 20000);
   const stAtSave = await getJson('/api/status');
   check('mark saved during the job is accepted (durable queue)', savedDuring && (savedDuring.body.deferred || savedDuring.body.applied),
