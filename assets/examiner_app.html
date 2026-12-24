@@ -63,7 +63,7 @@
     <div class="h-pop" id="hToolsPop" role="group" aria-label="외부 도구 · 감사 로그" data-keys="off" hidden>
       <div class="h-pop-title">외부 도구 · 감사 로그</div>
       <div class="h-env" id="hEnv"></div>
-      <p class="h-pop-note">없는 도구가 있어도 폴더 분석은 동작합니다. E01에는 libewf, 삭제 파일 조사에는 Sleuth Kit이 필요합니다.</p>
+      <p class="h-pop-note">없는 도구가 있어도 폴더 분석은 동작합니다. NTFS 이미지를 조사하려면 Sleuth Kit이 필요합니다.</p>
     </div>
   </div>
   <div class="h-popwrap">
@@ -87,6 +87,11 @@
   <span class="h-grow" id="serverBannerMsg">frametrace-app이 실행 중인지 확인하십시오. 화면과 판독 내용은 그대로 유지되고, 연결되면 자동으로 이어집니다.</span>
   <button type="button" id="btnServerRetry">지금 다시 시도</button>
 </div>
+<div class="h-cardbar" id="cardAdminBar" role="status" hidden>
+  <span class="h-grow">카드에서 <b>삭제된 영상</b>도 찾으려면 Windows 관리자 승인이 필요합니다. 카드는 읽기만 합니다.</span>
+  <button type="button" id="btnCardAdmin">승인하고 찾기</button>
+  <button type="button" class="quiet" id="btnCardAdminLater">나중에</button>
+</div>
 <main class="h-main" id="main" tabindex="-1">
   <!-- Empty state: exactly two blocks. Everything else (case folder,
        analysis mode, checks) stays behind the collapsed '옵션'. -->
@@ -96,11 +101,12 @@
       <section class="sblock h-card" id="blkEvidence" data-region="blkEvidence" aria-labelledby="blkEvidenceTitle">
         <div class="sbhead">
           <h3 id="blkEvidenceTitle">증거 넣기</h3>
-          <p class="sbdesc" id="blkEvidenceDesc">E01 이미지 파일이나 블랙박스 폴더·드라이브 경로를 넣으면 종류를 알아서 판별해 분석합니다.</p>
+          <p class="sbdesc" id="blkEvidenceDesc">메모리카드를 꽂거나, 폴더·E01 파일을 끌어다 놓거나, 경로를 붙여넣으십시오. 종류는 알아서 판별합니다.</p>
         </div>
+        <ul class="hc-list" id="cardBox" aria-label="연결된 메모리카드" hidden></ul>
         <label class="sr-only" for="sourcePath" id="sourceLabel">증거 경로 — E01 이미지 파일 또는 폴더·드라이브</label>
         <div class="pathrow">
-          <input type="text" id="sourcePath" list="recentSources" autocomplete="off" spellcheck="false" placeholder="E:\BLACKBOX 또는 D:\증거\disk.E01" aria-describedby="blkEvidenceDesc sourceStatus evTips" autofocus>
+          <input type="text" id="sourcePath" list="recentSources" autocomplete="off" spellcheck="false" placeholder="E:\BLACKBOX 또는 D:\증거\disk.E01" aria-describedby="blkEvidenceDesc sourceStatus" autofocus>
           <button type="button" id="btnBrowseSource" title="폴더 또는 E01 이미지 파일을 목록에서 고릅니다"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg>파일·폴더 찾아보기…</button>
           <button type="button" class="primary lg" id="btnStart">분석 시작</button>
         </div>
@@ -110,13 +116,11 @@
           <span class="pathstatus" id="sourceStatus" aria-live="polite"></span>
           <span class="muted starthint" id="startHint" aria-live="polite"></span>
         </div>
-        <p class="ev-tips" id="evTips">경로를 붙여넣거나 파일을 이 카드에 끌어다 놓으십시오. 탐색기에서 파일을 <kbd>Shift</kbd>+우클릭 → ‘경로로 복사’ 후 <kbd>Ctrl</kbd>+<kbd>V</kbd> 하면 가장 빠릅니다 (따옴표는 자동으로 지웁니다).</p>
         <div class="ev-recent" id="evRecent" hidden>
           <span class="ev-recent-k" id="evRecentTitle">최근 증거</span>
           <ul class="ev-recent-list" id="evRecentList" aria-labelledby="evRecentTitle"></ul>
         </div>
         <div class="ev-dropveil" id="evDropVeil" aria-hidden="true"><svg class="ic" aria-hidden="true"><use href="#i-file-image"/></svg>여기에 놓으십시오</div>
-        <small class="need" id="e01Need" hidden>libewf 미설치 — E01을 분석하려면 tools/libewf 폴더 또는 PATH에 ewf* 도구가 필요합니다 (상단 ‘도구’ 참고)</small>
         <div class="preflight" id="preflight" aria-live="polite" hidden></div>
         <div class="resumebox" id="resumeBox" hidden>
           <span id="resumeText"></span>
@@ -164,9 +168,9 @@
             </div>
             </div>
             <div class="checks" id="verifyRow" style="display:none;">
-              <p class="case-hint">E01은 추출 없이 바로 분석해 뷰어를 엽니다. 영상은 재생·추출할 때만 이미지에서 읽습니다.</p>
-              <label><input type="checkbox" id="skipE01Verify"> E01 해시 검증 생략 (기본: 뷰어를 연 뒤 백그라운드에서 ewfverify로 검증 — 최종 증거용은 생략 비권장)</label>
-              <label><input type="checkbox" id="rawE01"> 원본 이미지를 raw로 먼저 전체 추출 (예전 방식 — 이미지 크기만큼 시간·디스크가 듭니다)</label>
+              <p class="case-hint">이미지는 추출 없이 바로 분석해 뷰어를 엽니다. 영상은 재생·추출할 때만 이미지에서 읽습니다.</p>
+              <label><input type="checkbox" id="skipE01Verify"> E01 해시 검증 생략 (기본: 뷰어를 연 뒤 백그라운드에서 검증 — 최종 증거용은 생략 비권장)</label>
+              <label><input type="checkbox" id="rawE01"> 원본 이미지를 raw로 먼저 전체 추출 (libewf 도구가 필요하고, 이미지 크기만큼 시간·디스크가 듭니다)</label>
             </div>
           </div>
         </details>
@@ -175,20 +179,21 @@
       <section class="sblock h-card" id="blkRecent" data-region="blkRecent" aria-labelledby="blkRecentTitle">
         <div class="sbhead">
           <h3 id="blkRecentTitle">이전 프로젝트</h3>
-          <p class="sbdesc">분석한 케이스는 케이스 폴더에 저장되어 있어 바로 이어서 검토할 수 있습니다.</p>
         </div>
         <ul class="recentlist" id="recentCaseRow" aria-labelledby="blkRecentTitle" hidden></ul>
         <p class="recentempty" id="recentEmpty">아직 연 프로젝트가 없습니다.</p>
         <div class="sbfoot">
-          <button type="button" class="primary" id="btnOpenOther" title="케이스 폴더를 골라 바로 엽니다"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg>다른 케이스 폴더 열기…</button>
+          <button type="button" id="btnOpenOther" title="케이스 폴더를 골라 바로 엽니다"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg>다른 케이스 폴더 열기…</button>
         </div>
       </section>
 
       <!-- §28: guided tool installs (56-tools.js) — shown only when a tool
            is missing and the server has GET /api/tools. Not a block. -->
       <section class="h-tools" id="hToolsPanel" aria-labelledby="hToolsPanelTitle" hidden>
-        <h3 class="h-tools-title" id="hToolsPanelTitle">도구</h3>
-        <ul class="h-tools-list" id="hToolsList" aria-labelledby="hToolsPanelTitle"></ul>
+        <details id="hToolsMore">
+          <summary><svg class="ic h-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="h-tools-title" id="hToolsPanelTitle">도구</span> <span class="h-tools-sum" id="hToolsSummary"></span></summary>
+          <ul class="h-tools-list" id="hToolsList" aria-labelledby="hToolsPanelTitle"></ul>
+        </details>
       </section>
 
       <p class="h-startfoot">로컬 전용 · 원본 증거는 읽기 전용으로만 접근합니다</p>

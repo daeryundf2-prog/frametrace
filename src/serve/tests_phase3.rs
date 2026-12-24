@@ -531,6 +531,47 @@ fn double_slash_is_unc_only_with_windows_semantics() {
 // ---- P1: default case folder ----
 
 #[test]
+fn a_new_case_is_named_after_its_evidence() {
+    use super::jobs::case_folder_name;
+    let name = |source: &str| case_folder_name(Path::new(source), "2026-12-22 201036");
+    assert_eq!(name("/media/BLACKBOX"), "BLACKBOX 2026-12-22 201036");
+    assert_eq!(name("/media/사건 (전방)"), "사건 (전방) 2026-12-22 201036");
+    assert_eq!(name("/media/con.a%b&c"), "con_a_b_c 2026-12-22 201036");
+    assert_eq!(name("/media/..%"), "case 2026-12-22 201036");
+    assert_eq!(
+        name(&format!("/m/{}", "가".repeat(200))).chars().count(),
+        58
+    );
+    if cfg!(windows) {
+        assert_eq!(name(r"E:\"), "드라이브 E 2026-12-22 201036");
+        assert_eq!(name(r"E:\."), "드라이브 E 2026-12-22 201036");
+    }
+    for source in ["/media/BLACKBOX", "/media/con.a%b&c", "/media/..%"] {
+        assert!(super::fs_tools::validate_folder_name(&name(source)).is_ok());
+    }
+}
+
+#[test]
+fn the_local_stamp_is_the_present_time() {
+    // `YYYY-MM-DD HHMMSS`; no zone is further than 14 h from UTC.
+    let stamp = crate::util::local_stamp();
+    let digits: Vec<i64> = stamp
+        .split(['-', ' '])
+        .map(|part| part.parse().unwrap())
+        .collect();
+    let [year, month, day, clock] = digits[..] else {
+        panic!("{stamp}");
+    };
+    let local = crate::rectime::days_from_civil(year, month as u32, day as u32) * 86_400
+        + clock / 10_000 * 3_600
+        + clock / 100 % 100 * 60
+        + clock % 100;
+    let utc = crate::util::now_unix().unwrap() as i64;
+    assert!((local - utc).abs() <= 14 * 3_600 + 5, "{stamp}");
+    assert_eq!(stamp.len(), 17);
+}
+
+#[test]
 fn default_case_root_table() {
     use super::jobs::{default_case_root, temp_case_dir_warning};
     let temp = PathBuf::from("tmp-root");

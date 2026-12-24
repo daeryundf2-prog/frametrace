@@ -58,6 +58,10 @@
 /* ---- filter bar: one 40px row (wraps only when the frame is too narrow) ---- */
 :where(.ft-viewer) .topbar { display: flex; align-items: center; gap: 6px; padding: 4px 8px; min-height: 40px; background: var(--surface); border-bottom: 1px solid var(--line); flex-wrap: wrap; min-width: 0; position: relative; z-index: 35; }
 :where(.ft-viewer) .topbar input[type="search"] { flex: 1 1 220px; min-width: 220px; }
+:where(.ft-viewer) .query-hint { position: absolute; top: calc(100% + 4px); left: 48px; z-index: 40; padding: 4px 10px; background: var(--surface); color: var(--text); border: 1px solid var(--accent); border-radius: 6px; box-shadow: var(--shadow); font-size: 13px; }
+:where(.ft-viewer) .query-hint[hidden] { display: none; }
+:where(.ft-viewer) #playheadClock { flex: none; margin-left: auto; font-size: 13px; white-space: nowrap; }
+:where(.ft-viewer) #playheadClock[hidden] { display: none; }
 :where(.ft-viewer) .topbar > select { flex: 0 1 auto; width: auto; max-width: 150px; min-width: 104px; text-overflow: ellipsis; }
 html:root .ft-viewer .count-pills { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
 /* Pressed = filter on: inverted fill + thicker ring (not colour alone). */
@@ -129,7 +133,7 @@ html:root .ft-viewer .count-pills { display: flex; align-items: center; gap: 4px
 /* Grid | 6px splitter | media column at the --media-w token (480 / 640 px
    from 1600px, docs/ui-rebuild-contract.md §6.1); never more than half of
    the work area on narrow frames. A dragged split overrides this inline. */
-:where(.ft-viewer) .main { display: grid; grid-template-columns: minmax(0, 1fr) 6px min(var(--media-w), 50%); padding: 8px; min-height: 0; min-width: 0; }
+:where(.ft-viewer) .main { display: grid; grid-template-columns: min(360px, 40%) 6px minmax(0, 1fr); min-height: 0; min-width: 0; }
 /* 24px hit area (WCAG 2.5.8) inside the 6px layout track: the negative
    margins keep the layout unchanged while the visible line stays thin. */
 :where(.ft-viewer) .vsplitter { cursor: col-resize; display: grid; place-items: center; width: 24px; margin-inline: -9px; position: relative; z-index: 2; border-radius: 4px; }
@@ -148,22 +152,21 @@ html:root .ft-viewer .count-pills { display: flex; align-items: center; gap: 4px
 :where(.ft-viewer) .pager #dflSummary, :where(.ft-viewer) .pager #triageStatus { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
 :where(.ft-viewer) .pager-spacer { flex: 1 1 auto; }
 
-:where(.ft-viewer) .media { display: flex; flex-direction: column; gap: 0; min-height: 0; min-width: 0; }
-:where(.ft-viewer) .hsplitter { flex: 0 0 auto; height: 24px; margin-block: -7px; position: relative; z-index: 2; cursor: row-resize; display: grid; place-items: center; border-radius: 4px; }
-:where(.ft-viewer) .hsplitter::before { content: ""; width: 44px; height: 3px; border-radius: 2px; background: var(--border-strong); }
-:where(.ft-viewer) .hsplitter:hover::before, :where(.ft-viewer) .hsplitter.dragging::before, :where(.ft-viewer) .hsplitter:focus-visible::before { background: var(--accent); }
-/* Title / stage / toolbar: the stage is 16:9 of the media column (270px at
-   480, 360px at 640 — §6.1) unless the examiner dragged #hsplitter (inline
-   height on #mediaStage); the toolbar row sizes to its content, so it is
-   never clipped by a fixed row height. The details tabs take the rest. */
-:where(.ft-viewer) .player { background: var(--dark); border-radius: 8px; display: grid; grid-template-rows: auto auto auto; overflow: hidden; flex: 0 0 auto; }
+:where(.ft-viewer) .media { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; min-width: 0; }
+:where(.ft-viewer).details-open:not(.theater) .media { grid-template-columns: minmax(0, 1fr) 340px; }
+/* The player takes what the list leaves: title, video, toolbar, note. The
+   details open beside it. */
+:where(.ft-viewer) .player { background: var(--dark); display: grid; grid-template-rows: auto minmax(0, 1fr) auto auto; overflow: hidden; min-height: 0; min-width: 0; }
 :where(.ft-viewer) .media-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 32px; padding: 0 12px; color: #eaf3ef; background: #16231f; font-size: 13px; min-width: 0; }
 :where(.ft-viewer) .media-title h2 { font-size: 13px; font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-:where(.ft-viewer) .media-stage { overflow: auto; display: grid; place-items: center; min-height: 0; aspect-ratio: 16 / 9; }
+:where(.ft-viewer) .media-stage { overflow: auto; display: grid; place-items: center; min-height: 0; }
 :where(.ft-viewer) .media-stage:focus-visible { outline-offset: -3px; }
 :where(.ft-viewer) .media-stage video { background: #0b0f0d; max-width: 100%; }
 :where(.ft-viewer) .media-stage .fallback { color: #c8d5d0; font-size: 13px; padding: 12px; text-align: center; }
 :where(.ft-viewer) .media-stage .fallback a { color: #8fd3c4; }
+/* Over the player it is about, its controls still usable. */
+:where(.ft-viewer) .media-stage > video, :where(.ft-viewer) .media-stage > .media-error { grid-area: 1 / 1; }
+:where(.ft-viewer) .media-error { z-index: 1; pointer-events: none; max-width: 80%; padding: 8px 14px; border-radius: 6px; background: #0b0f0d; color: #fff; font-size: 13px; text-align: center; }
 :where(.ft-viewer) .media-toolbar button.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 700; }
 :where(.ft-viewer) .dual-stage { display: flex; gap: 6px; width: 100%; height: 100%; min-height: 0; }
 :where(.ft-viewer) .dual-pane { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; background: #000; position: relative; }
@@ -189,7 +192,8 @@ html:root .ft-viewer .count-pills { display: flex; align-items: center; gap: 4px
 :where(.ft-viewer) .media-toolbar button.primary:hover { filter: brightness(1.1); }
 :where(.ft-viewer) .media-toolbar input[type="range"] { width: 130px; }
 /* ---- details: tabs under the player ---- */
-:where(.ft-viewer) .mini-info { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; flex: 1 1 auto; min-height: 140px; display: flex; flex-direction: column; }
+:where(.ft-viewer) .mini-info { background: var(--panel); border-left: 1px solid var(--line); overflow: hidden; min-height: 0; display: none; flex-direction: column; }
+:where(.ft-viewer).details-open .mini-info { display: flex; }
 :where(.ft-viewer) .details-head { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; padding: 6px 12px; min-width: 0; }
 :where(.ft-viewer) .details-head .panel-title { padding: 0; border: 0; }
 :where(.ft-viewer) #detailBadges { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 0; }
@@ -210,11 +214,9 @@ html:root .ft-viewer .count-pills { display: flex; align-items: center; gap: 4px
 :where(.ft-viewer) .validation-list { padding: 8px 10px; display: grid; gap: 6px; font-size: 13px; line-height: 1.5; }
 :where(.ft-viewer) .validation-item { border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--surface); }
 
-:where(.ft-viewer).theater .main { grid-template-columns: minmax(0, 1fr); }
+:where(.ft-viewer).theater .main, :where(.ft-viewer).theater .media { grid-template-columns: minmax(0, 1fr); }
 :where(.ft-viewer).theater .browse { display: none; }
-:where(.ft-viewer).theater .mini-info, :where(.ft-viewer).theater .hsplitter { display: none; }
-:where(.ft-viewer).theater .player { height: auto !important; flex: 1 1 auto; }
-:where(.ft-viewer).theater .media-stage { aspect-ratio: auto; height: auto !important; }
+:where(.ft-viewer).theater .mini-info { display: none !important; }
 
 /* ---- thumbnail grid ----
    Fixed row height per density (--card-h) keeps the virtual grid's row math
@@ -306,7 +308,6 @@ html:root .ft-viewer .count-pills { display: flex; align-items: center; gap: 4px
 :where(.ft-viewer) [hidden] { display: none !important; }
 
 /* ---- modes ---- */
-:where(.ft-viewer).theater .player { grid-template-rows: auto minmax(0, 1fr) auto; }
 :where(.ft-viewer) :fullscreen .media, :where(.ft-viewer) ::backdrop { background: #0b0f0d; }
 
 :where(.ft-viewer) .tag-chip { display: inline-block; border-radius: 4px; padding: 1px 6px; font-size: var(--fs-xs); font-weight: 800; background: #1c5d8f; color: #fff; margin-right: 3px; }
@@ -366,7 +367,7 @@ html[data-theme="dark"] :where(.ft-viewer) button:disabled { color: var(--disabl
 html[data-theme="dark"] :where(.ft-viewer) input, html[data-theme="dark"] :where(.ft-viewer) select { background: #161d1a; border-color: #3a4f48; }
 html[data-theme="dark"] :where(.ft-viewer) mark { background: #6b5a1e; color: #ffe9a8; }
 html[data-theme="dark"] :where(.ft-viewer) .rail-chip, :where(.ft-viewer) .chip-toggle { background: #232c28; border-color: #3a4f48; }
-html[data-theme="dark"] :where(.ft-viewer) .vsplitter::before, html[data-theme="dark"] :where(.ft-viewer) .hsplitter::before { background: #3a4f48; }
+html[data-theme="dark"] :where(.ft-viewer) .vsplitter::before { background: #3a4f48; }
 html[data-theme="dark"] :where(.ft-viewer) .tree-item:hover { background: #222b27; }
 html[data-theme="dark"] :where(.ft-viewer) .tree-item.active { background: #1d332d; }
 html[data-theme="dark"] :where(.ft-viewer) .validation-item { background: #232c28; }

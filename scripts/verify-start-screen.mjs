@@ -82,6 +82,22 @@ const fakeE01 = join(imgDir, 'disk.E01');
 writeFileSync(fakeE01, evf);
 const renamedImage = join(imgDir, 'export.img');
 writeFileSync(renamedImage, evf);
+// The boot sector of a small FAT32 volume: enough to be recognised.
+const rawImage = join(imgDir, 'card.dd');
+const boot = Buffer.alloc(1024 * 1024);
+boot.set([0xeb, 0x58, 0x90], 0);
+boot.write('MSDOS5.0', 3, 'latin1');
+boot.writeUInt16LE(512, 11); // bytes per sector
+boot[13] = 8; // sectors per cluster
+boot.writeUInt16LE(32, 14); // reserved sectors
+boot[16] = 2; // FATs
+boot[21] = 0xf8;
+boot.writeUInt32LE(2048, 32); // sectors
+boot.writeUInt32LE(16, 36); // sectors per FAT
+boot.writeUInt32LE(2, 44); // root cluster
+boot.write('FAT32   ', 82, 'latin1');
+boot.set([0x55, 0xaa], 510);
+writeFileSync(rawImage, boot);
 const notEvidence = join(imgDir, 'notes.txt');
 writeFileSync(notEvidence, 'just text\n');
 
@@ -140,7 +156,7 @@ function checkLayout(label, g, expectRecentPrimary) {
   check(`${label}: two blocks stacked without overlap`, b1.visible && b2.visible && b1.bottom <= b2.top, JSON.stringify(g.blocks.map((b) => [Math.round(b.top), Math.round(b.bottom)])));
   check(`${label}: centered column <= 760px`, Math.abs((b1.left + b1.right) / 2 - g.vw / 2) < 2 && b1.w <= 761, `${Math.round(b1.left)}..${Math.round(b1.right)} of ${g.vw}`);
   check(`${label}: every visible control >= 24px`, g.small.length === 0, g.small.join(', '));
-  check(`${label}: exactly one primary per block`, g.primaryPerBlock.every((n) => n === 1), JSON.stringify(g.primaryPerBlock));
+  check(`${label}: one primary for the evidence, one for the recent cases if there are any`, JSON.stringify(g.primaryPerBlock) === JSON.stringify([1, expectRecentPrimary ? 1 : 0]), JSON.stringify(g.primaryPerBlock));
 }
 
 // Cards of the review grid in the host — the hosted viewer fragment, or
@@ -169,7 +185,6 @@ try {
   page.on('pageerror', (e) => pageErrors.push('shell: ' + e));
   page.on('console', (m) => { if (m.type() === 'error' && !/favicon|Failed to load resource/.test(m.text())) pageErrors.push('console: ' + m.text()); });
   const env = await getJson('/api/env');
-  const haveEwf = !!(env.workflows && env.workflows.e01);
   const haveFfprobe = !!(env.tools && env.tools.ffprobe);
 
   // ---- a. empty state ---------------------------------------------------------
@@ -178,7 +193,7 @@ try {
   await until(() => page.locator('#recentEmpty').isVisible(), 5000);
   const titles = await page.locator('#inputCard .sblock h3').allTextContents();
   check('a. exactly two blocks: 증거 넣기 · 이전 프로젝트', JSON.stringify(titles) === JSON.stringify(['증거 넣기', '이전 프로젝트']), JSON.stringify(titles));
-  check('a. each block has a one-line explanation', (await page.locator('#inputCard .sblock .sbdesc').count()) === 2);
+  check('a. one line says what to put in, the list explains itself', (await page.locator('#inputCard .sblock .sbdesc').count()) === 1);
   check('a. empty state says "아직 연 프로젝트가 없습니다"', (await page.locator('#recentEmpty').textContent()).includes('아직 연 프로젝트가 없습니다') && await page.locator('#recentCaseRow').isHidden());
   const removed = await page.evaluate(() => ['stageNav', 'crumbs', 'onboard', 'blkViewer', 'btnViewerOpen', 's1', 'resultCard', 'reviewFrame'].filter((id) => document.getElementById(id)));
   check('a. no step rail, breadcrumb, onboarding or 뷰어 보기 block in the page', removed.length === 0, removed.join(','));
@@ -252,11 +267,13 @@ try {
   const chipE01 = await until(async () => { const t = (await page.locator('#kindChip').textContent()).trim(); return (await page.locator('#kindChip').isVisible()) && t === 'E01 이미지' && t; }, 5000);
   check('d. .E01 path → chip "E01 이미지"', chipE01 === 'E01 이미지', chipE01 || '');
   check('d. E01 flow chosen (input kind e01, E01 options shown)', await page.evaluate(() => document.querySelector("input[name='inputKind']:checked").value === 'e01' && document.getElementById('verifyRow').style.display !== 'none'));
-  check('d. missing libewf is explained next to the chip (only when missing)', (await page.locator('#e01Need').isVisible()) === !haveEwf);
   await page.fill('#sourcePath', renamedImage);
   const chipMagic = await until(async () => (await page.locator('#kindChip').isVisible()) && (await page.locator('#kindChip').textContent()).trim() === 'E01 이미지', 5000);
   check('d. a renamed image with the EVF header → "E01 이미지" (server magic check)', !!chipMagic);
   await shot(page, 'start-e01-detected');
+  await page.fill('#sourcePath', rawImage);
+  const chipRaw = await until(async () => (await page.locator('#kindChip').isVisible()) && (await page.locator('#kindChip').textContent()).trim() === '디스크 이미지', 5000);
+  check('d. a raw image of a FAT32 volume → "디스크 이미지", image flow', !!chipRaw && await page.evaluate(() => inputKind()) === 'e01');
 
   // ---- b. folder → analysis → review -----------------------------------------
   await page.fill('#sourcePath', srcDir);
@@ -347,12 +364,10 @@ try {
   const e01Body = JSON.parse((await e01Req).postData() || '{}');
   const e01Res = await (await e01Resp).json();
   check('d2. starting a .E01 sends input_kind=e01', e01Body.input_kind === 'e01' && e01Body.source_path === fakeE01, JSON.stringify(e01Body).slice(0, 160));
-  if (!e01Res.ok) {
-    const txt = await until(async () => (await page.locator('#startErr.show').isVisible()) && page.locator('#startErr').textContent(), 5000);
-    check('d2. libewf missing → clear error on the start screen', /libewf/.test(txt || ''), txt || '');
-  } else {
+  check('d2. an E01 starts without libewf', e01Res.ok === true, JSON.stringify(e01Res).slice(0, 200));
+  if (e01Res.ok) {
     const failed = await until(async () => { const st = await getJson('/api/status'); return (st.phase === 'error' || (st.error && !st.busy)) ? st : null; }, 120000, 500);
-    check('d2. the E01 pipeline ran (E01 step names)', !!failed && (failed.step_names || []).some((n) => /E01/.test(n)), JSON.stringify(failed && failed.step_names));
+    check('d2. the image pipeline ran (its step names)', !!failed && (failed.step_names || []).some((n) => /이미지|E01/.test(n)), JSON.stringify(failed && failed.step_names));
     const shown = await until(async () => {
       const failedStep = await page.locator('#track li.failed').count();
       const err = (await page.locator('#startErr').textContent()) || '';

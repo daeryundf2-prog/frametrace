@@ -283,6 +283,34 @@ pub(crate) fn is_remote_or_device_text(text: &str, windows: bool) -> bool {
     is_remote_or_device_path(text, windows) && !is_verbatim_local_drive(text)
 }
 
+/// This computer's local time as `YYYY-MM-DD HHMMSS` (for folder names).
+pub fn local_stamp() -> String {
+    #[cfg(windows)]
+    {
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        format!(
+            "{:04}-{:02}-{:02} {:02}{:02}{:02}",
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+        )
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn localtime_r(time: *const i64, parts: *mut [i32; 6]) -> *const [i32; 6];
+        }
+        // `struct tm` starts with sec, min, hour, mday, mon, year on every
+        // unix; the buffer has room for its other fields (56 bytes).
+        #[repr(C, align(8))]
+        struct Tm([i32; 6], [u8; 104]);
+        let now = now_unix().unwrap_or(0) as i64;
+        let mut tm = Tm([0; 6], [0; 104]);
+        unsafe { localtime_r(&now, (&raw mut tm).cast()) };
+        let [sec, min, hour, day, month, year] = tm.0;
+        let (year, month) = (year + 1900, month + 1);
+        format!("{year:04}-{month:02}-{day:02} {hour:02}{min:02}{sec:02}")
+    }
+}
+
 pub fn now_unix() -> Result<u64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

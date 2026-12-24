@@ -513,7 +513,7 @@ async function gatherFinalizeChecks() {
   // the examiner's latest marks is a silent loss.
   const drafts = caseId ? unsavedDraftCount(caseId) : null;
   unsavedMarksChecks({
-    pendingMarks: st ? Number(st.pending_marks) || 0 : null,
+    pendingMarks: st && st.pending_marks !== null ? Number(st.pending_marks) || 0 : null,
     saveState: finViewerSaveState(),
     drafts,
     markConflicts: st && st.mark_conflicts ? Number(st.mark_conflicts.count) || 0 : 0,
@@ -525,9 +525,9 @@ async function gatherFinalizeChecks() {
   if (marks) {
     const real = marks.filter(m => m && m.status && m.status !== "noted");
     const waiting = real.filter(m => m.status === "needs_verification").length;
-    if (waiting) add("warn", `검증 대기 ${waiting}건`, "보고서에 '검증 대기'로 표시되며 확정 소견이 아닙니다.");
+    if (waiting) add("warn", `검증 대기 ${waiting}건`, "보고서에 '검증 대기'로 표시되며 확정 소견이 아닙니다.", undefined, { chip: "mark:needs_verification" });
     const impNoNote = real.filter(m => m.status === "important" && !String(m.note || "").trim()).length;
-    if (impNoNote) add("warn", `메모 없는 '중요' 마크 ${impNoNote}건`, "중요 판단의 근거를 메모로 남기는 것을 권장합니다.");
+    if (impNoNote) add("warn", `메모 없는 '중요' 마크 ${impNoNote}건`, "중요 판단의 근거를 메모로 남기는 것을 권장합니다.", undefined, { chip: "mark:important:nonote" });
     // Counted from the case DB (records-meta), never guessed. A report must
     // not go out with marks nobody is answerable for: block, with a
     // one-click fix that records the name typed above on exactly these.
@@ -542,11 +542,11 @@ async function gatherFinalizeChecks() {
     const total = summary.total || 0;
     const failed = (summary.byStatus && summary.byStatus["validation-failed"]) || 0;
     const cand = (summary.byKind && summary.byKind.candidate) || 0;
-    if (failed) add("warn", `검증 실패 항목 ${failed}건`, "보고서에 검증 실패로 표시됩니다.");
+    if (failed) add("warn", `검증 실패 항목 ${failed}건`, "보고서에 검증 실패로 표시됩니다.", undefined, { chip: "status:validation-failed" });
     if (cand) add("warn", `복구 전 후보 ${cand}건`, "검증되지 않은 후보는 보고서에서 확정 복구로 주장되지 않습니다.");
     const unmarked = Math.max(0, total - (summary.marked || 0));
     add(unmarked ? "warn" : "ok", unmarked ? `미검토 ${unmarked}건 (전체 ${total}건)` : `전체 ${total}건 모두 검토됨`,
-      unmarked ? "마크가 없는 항목은 보고서에 '검토 안 됨'으로 남습니다." : "");
+      unmarked ? "마크가 없는 항목은 보고서에 '검토 안 됨'으로 남습니다." : "", undefined, unmarked ? { chip: "mark:none" } : undefined);
   }
   // Source re-verification: only what actually ran is claimed.
   if (FIN.verify) {
@@ -584,7 +584,7 @@ function finRowHtml(c) {
   const lv = FIN_LEVEL[c.level] || FIN_LEVEL.info;
   const fix = c.attribute
     ? `<button type="button" id="btnFinalAttribute"${FIN.attributing ? ' disabled aria-busy="true"' : ""}>현재 이름으로 귀속</button>`
-    : "";
+    : c.chip ? `<button type="button" data-chip="${esc(c.chip)}" aria-label="${esc(c.text)} — 해당 영상 보기" title="건수는 케이스에 저장된 마크 기준입니다">보기</button>` : "";
   return `<li class="h-check h-check-${esc(c.level)}" data-level="${esc(c.level)}"${c.tip ? ` title="${esc(c.tip)}"` : ""}>${finIcon(lv.icon)}` +
     `<span class="h-check-text"><span class="sr-only">${lv.word}: </span>${esc(c.text)}` +
     (c.sub ? `<small>${esc(c.sub)}</small>` : "") + finCheckItemsHtml(c) + fix + `</span></li>`;
@@ -876,6 +876,34 @@ function finResultHtml() {
     (r && r.manifest_sha256 ? `<li><span class="muted">manifest.sha256의 SHA-256</span> <code class="mono num">${esc(r.manifest_sha256)}</code></li>` : "") +
     (r ? `<li><span class="muted">검토자(입력값 기록)</span> ${esc(r.examiner || "-")}</li>` : "") + `</ul>`;
 }
+// One page in everyday words for the client: what is left of the recordings
+// around one moment, and what overwrote the rest.
+async function finClientSummary() {
+  let url = "";
+  const made = await askDialog({
+    title: "의뢰인용 요약",
+    html: `<p><label for="csAt">사고 시각 (실제 시각)</label><br><input type="datetime-local" id="csAt"></p>` +
+      `<p><label for="csHours">블랙박스 시계</label><br><select id="csSign" aria-label="시계 차이 방향"><option value="0">실제와 같음</option><option value="1">실제보다 느림</option><option value="-1">실제보다 빠름</option></select> ` +
+      `<input type="number" id="csHours" min="0" max="8784" value="0" style="width:5em"> 시간 <input type="number" id="csMins" min="0" max="59" value="0" style="width:4em" aria-label="분"> 분</p>` +
+      `<p><label for="csRange">앞뒤 범위</label> <input type="number" id="csRange" min="1" max="1440" value="30" style="width:5em"> 분</p>`,
+    okLabel: "만들기", focus: "csAt",
+    onOk: async () => {
+      const n = id => Math.max(0, Math.floor(Number($(id).value) || 0));
+      const res = await jpost("/api/client-summary", {
+        at: $("csAt").value,
+        clock_offset: String(Number($("csSign").value) * (n("csHours") * 60 + n("csMins"))),
+        minutes: String(n("csRange")),
+      });
+      if (!res.ok) { $("dlgNote").textContent = res.error || "만들지 못했습니다"; return false; }
+      url = res.url;
+    },
+  });
+  if (made && url) await askDialog({
+    title: "의뢰인용 요약을 만들었습니다",
+    html: `<p><a href="/case/${esc(url)}" target="_blank" rel="noopener"><b>요약 열기</b>${finIcon("i-external")}</a></p><p>케이스 폴더의 <code>${esc(url)}</code>에 저장했습니다. 보내기 전에 내용을 확인하십시오.</p>`,
+    okLabel: "닫기", cancelLabel: null,
+  });
+}
 function finBuild() {
   const mount = finMount();
   if (!mount || FIN.built) return !!mount;
@@ -894,6 +922,7 @@ function finBuild() {
     `<div class="h-fin-actions"><button type="button" id="btnFinalRetrySave" hidden>저장 다시 시도</button>` +
     `<button type="button" class="quiet" id="btnFinalRecheck">${finIcon("i-refresh")}다시 확인</button></div>` +
     `<div id="finalLinks" class="h-fin-result"></div>` +
+    `<div class="h-fin-actions"><button type="button" id="btnClientSummary" title="사고 시각 앞뒤의 영상이 남아 있는지, 무엇이 덮어썼는지를 쉬운 말로 정리합니다">의뢰인용 요약 만들기</button></div>` +
     `<details id="finalAdvanced" class="h-fin-adv"><summary>고급</summary><div class="h-fin-adv-body">` +
     `<h3 class="h-fin-h">검증</h3><div class="h-fin-grid">` +
     `<button type="button" id="btnVerifySources" title="색인된 모든 원본을 지금 다시 해시해 기록된 SHA-256과 비교합니다 (evidence/logs/hash-verify.jsonl, 보관 이력서 5절)">원본 재검증 (SHA-256)</button>` +
@@ -1007,7 +1036,14 @@ function finPaint() {
   btn.setAttribute("aria-describedby", "finalVerdict");
   if (FIN.busy) btn.setAttribute("aria-busy", "true"); else btn.removeAttribute("aria-busy");
   finEl("btnFinalRecheck").disabled = FIN.busy || FIN.loading;
-  finSetHtml(finEl("finalLinks"), finResultHtml());
+  const result = finResultHtml();
+  finSetHtml(finEl("finalLinks"), result);
+  // What was just made comes first: the examiner is here to open it. An
+  // earlier result stays below the checks that say what changed since.
+  const made = verdict.classList.contains("done") && !!result;
+  if (made !== (verdict.nextElementSibling === finEl("finalLinks"))) {
+    if (made) verdict.after(finEl("finalLinks")); else finEl("finalAdvanced").before(finEl("finalLinks"));
+  }
   const mount = finMount();
   if (FIN.busy) mount.setAttribute("aria-busy", "true"); else mount.removeAttribute("aria-busy");
 }
@@ -1109,6 +1145,7 @@ async function finLateBlocker() {
   if (first) return first;
   const st = await jgetSoft("/api/status");
   if (!st || st.ok === false || st.malformed) return "서버 상태를 확인할 수 없습니다.";
+  if (st.pending_marks === null) return "서버의 마크 저장 대기열을 확인할 수 없습니다.";
   if (Number(st.pending_marks) > 0) return `저장 대기 마크 ${Number(st.pending_marks)}건이 아직 케이스에 반영되지 않았습니다.`;
   if (st.mark_conflicts && st.mark_conflicts.error) return `저장 충돌이 있는지 확인할 수 없습니다 — ${st.mark_conflicts.error}`;
   if (st.mark_conflicts && Number(st.mark_conflicts.count) > 0) return `해결하지 않은 저장 충돌 ${Number(st.mark_conflicts.count)}건이 있습니다.`;
@@ -1286,11 +1323,18 @@ async function finOnClick(e) {
     case "btnFinalRetrySave": return finRetrySave();
     case "btnFinalAttribute": return finAttribute();
     case "btnVerifySources": return finVerifySources();
+    case "btnClientSummary": return finClientSummary();
     case "btnVerifyAudit": return finVerifyAudit();
     case "btnAudioMeasure": return finAudioMeasure();
     case "btnImportMarks": return finEl("marksFile").click();
     // The shell closes the sheet (delegated click, 97-shell.js).
     case "hFinalizeClose": if (typeof hCloseSheet !== "function") finClose(); return;
+  }
+  if (t.dataset && t.dataset.chip) {
+    if (!FTViewer.showFilter(t.dataset.chip)) { toast("검토 화면이 아직 준비되지 않았습니다 — 잠시 뒤 다시 누르십시오.", "warn"); return; }
+    if (typeof hCloseSheet === "function") hCloseSheet("finalize", false); else finClose();
+    FTViewer.focus();
+    return;
   }
   if (t.dataset && t.dataset.adv) return finAdvanced(t);
 }

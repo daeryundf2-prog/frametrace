@@ -229,7 +229,7 @@ pub(crate) fn rebuild_frames(
             report.method = "h264-frames-rebuild";
             report.notes.insert(
                 0,
-                "헤더(ftyp·moov) 없이 남은 H.264/H.265 프레임을 참조 영상의 코덱 설정으로 다시 묶었습니다".to_string(),
+                "헤더(ftyp·moov) 없이 남은 H.264/H.265 프레임을 다시 묶었습니다".to_string(),
             );
             report
         }
@@ -347,10 +347,10 @@ fn printable(id: &[u8]) -> bool {
 }
 
 /// `00dc`/`01wb`… stream chunks, `ix00` OpenDML indexes, `JUNK`, `LIST`.
-fn is_movi_id(id: &[u8]) -> bool {
+pub(crate) fn is_movi_id(id: &[u8]) -> bool {
     let stream = id[0].is_ascii_digit()
         && id[1].is_ascii_digit()
-        && matches!(&id[2..4], b"dc" | b"db" | b"wb" | b"tx" | b"pc");
+        && matches!(&id[2..4], b"dc" | b"db" | b"wb" | b"tx" | b"st" | b"pc");
     let index = &id[..2] == b"ix" && id[2].is_ascii_digit() && id[3].is_ascii_digit();
     stream || index || id == b"JUNK" || id == b"LIST"
 }
@@ -396,6 +396,17 @@ impl AviStats {
 
 fn leading_note(frames: u64) -> String {
     format!("첫 키프레임 앞의 {frames}프레임은 참조 화면이 없어 디코딩할 수 없으므로 뺐습니다")
+}
+
+/// Where the chunk after the one of `size` at `pos` starts. The format pads
+/// odd chunks to even length, but some dashcams do not: without the padding
+/// when a movi chunk follows directly.
+fn next_movi_chunk(data: &[u8], pos: usize, size: usize) -> usize {
+    let end = pos + 8 + size;
+    if size & 1 == 1 && !data.get(end..end + 4).is_some_and(is_movi_id) {
+        return end + 1;
+    }
+    end
 }
 
 /// Where an AVI's intact chunk chain ends in `buf`, a prefix of the file
@@ -447,11 +458,17 @@ pub(crate) fn avi_data_end(buf: &[u8], complete: bool) -> Option<usize> {
                 continue;
             }
         }
-        let next = pos + 8 + size + (size & 1);
-        if next > buf.len() {
+        if pos + 8 + size + (size & 1) > buf.len() {
             return complete.then_some(pos);
         }
-        pos = next;
+        if inside && !complete && pos + 8 + size + 4 > buf.len() {
+            return None; // too early to tell whether a padding byte follows
+        }
+        pos = if inside {
+            next_movi_chunk(buf, pos, size)
+        } else {
+            pos + 8 + size + (size & 1)
+        };
     }
 }
 
@@ -519,7 +536,7 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
         if id[0].is_ascii_digit() {
             chunks.push((p, size));
         }
-        p += 8 + size + (size & 1);
+        p = next_movi_chunk(data, p, size);
     }
     if stats.broken_at.is_none() && p < movi_end {
         stats.broken_at = Some(p as u64);
@@ -556,9 +573,16 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
     out.extend_from_slice(b"LIST\0\0\0\0movi");
     let movi_fourcc = movi_list + 8;
     let mut index = Vec::with_capacity(chunks.len() * 16);
+    // Per stream: the other camera's first frame is a key frame too.
+    let mut per_stream = std::collections::BTreeMap::<usize, StreamTotal>::new();
     let mut first_video = true;
     for &(at, size) in &chunks {
         let id = &data[at..at + 4];
+        let total = per_stream
+            .entry(usize::from(id[0] - b'0') * 10 + usize::from(id[1].saturating_sub(b'0')))
+            .or_default();
+        total.chunks += 1;
+        total.bytes += size as u64;
         let body = &data[at + 8..at + 8 + size];
         let key = if is_video(at) {
             let key = first_video || avi_keyframe(body, hevc);
@@ -588,10 +612,7 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
     out.extend_from_slice(&index);
     let riff_size = (out.len() - 8) as u32;
     put_le32(&mut out, 4, riff_size);
-    patch_avi_header(
-        &mut out[hdrl_at..hdrl_at + hdrl_len],
-        stats.video_frames as u32,
-    );
+    patch_avi_header(&mut out[hdrl_at..hdrl_at + hdrl_len], &per_stream);
     Ok((out, stats))
 }
 
@@ -632,15 +653,46 @@ fn avi_video_handler(hdrl: &[u8]) -> Option<String> {
         })
 }
 
-/// avih: total frames + AVIF_HASINDEX; the video strh: its length.
-fn patch_avi_header(hdrl: &mut [u8], video_frames: u32) {
-    for (id, at, size) in avi_header_chunks(hdrl) {
+/// What was kept of one AVI stream.
+#[derive(Default, Clone, Copy)]
+struct StreamTotal {
+    chunks: u32,
+    bytes: u64,
+}
+
+/// avih: total frames + AVIF_HASINDEX; every stream's strh: its own length,
+/// by stream number (a front + rear recording has two video streams). Sound
+/// of a fixed sample size counts samples, everything else chunks.
+fn patch_avi_header(hdrl: &mut [u8], totals: &std::collections::BTreeMap<usize, StreamTotal>) {
+    let mut longest = 0u32;
+    let chunks = avi_header_chunks(hdrl);
+    let mut streams: Vec<(usize, usize)> = chunks
+        .iter()
+        .filter(|(id, _, size)| id == b"strh" && *size >= 36)
+        .map(|(_, at, size)| (*at, *size))
+        .collect();
+    streams.sort_unstable();
+    for (stream, (at, size)) in streams.into_iter().enumerate() {
+        let total = totals.get(&stream).copied().unwrap_or_default();
+        let sample = (size >= 48)
+            .then(|| le32(hdrl, at + 44))
+            .flatten()
+            .unwrap_or(0);
+        let count = if &hdrl[at..at + 4] == b"auds" && sample > 0 {
+            u32::try_from(total.bytes / u64::from(sample)).unwrap_or(u32::MAX)
+        } else {
+            total.chunks
+        };
+        put_le32(hdrl, at + 32, count);
+        if &hdrl[at..at + 4] == b"vids" {
+            longest = longest.max(count);
+        }
+    }
+    for (id, at, size) in chunks {
         if &id == b"avih" && size >= 20 {
             let flags = le32(hdrl, at + 12).unwrap_or(0) | 0x10;
             put_le32(hdrl, at + 12, flags);
-            put_le32(hdrl, at + 16, video_frames);
-        } else if &id == b"strh" && size >= 36 && &hdrl[at..at + 4] == b"vids" {
-            put_le32(hdrl, at + 32, video_frames);
+            put_le32(hdrl, at + 16, longest);
         }
     }
 }
@@ -748,6 +800,55 @@ pub(crate) fn reference_config(case_dir: &Path) -> Option<(VideoConfig, PathBuf)
         })
 }
 
+/// Longest parameter set taken from a stream.
+const MAX_INBAND_SET: usize = 255;
+/// Bytes [`inband_config`] may need from a position to judge it.
+pub(crate) const INBAND_PEEK: usize = 1024;
+
+/// The codec configuration a length-prefixed stream carries itself when
+/// `data` starts with its parameter sets (SPS + PPS, H.265: VPS + SPS +
+/// PPS), as cameras repeat them before key frames. Its frame rate is not
+/// known from there: 30 is assumed.
+pub(crate) fn inband_config(data: &[u8]) -> Option<VideoConfig> {
+    // Cheap rejection first: this runs at every byte of a scan.
+    if data.len() < 6 || data[0] != 0 || data[1] != 0 || data[2] != 0 {
+        return None;
+    }
+    let hevc = data[4] == 0x40 && data[5] == 0x01;
+    if !hevc && !matches!(data[4], 0x27 | 0x47 | 0x67) {
+        return None;
+    }
+    let mut parameter_sets = Vec::new();
+    let mut at = 0;
+    for kind in if hevc { &[32u8, 33, 34][..] } else { &[7, 8] } {
+        let len = be32(data, at)? as usize;
+        if !(3..=MAX_INBAND_SET).contains(&len) {
+            return None;
+        }
+        let set = data.get(at + 4..at + 4 + len)?;
+        let found = if hevc {
+            (set[0] >> 1) & 0x3F
+        } else {
+            set[0] & 0x1F
+        };
+        if found != *kind || !nal_header_ok(hevc, set) {
+            return None;
+        }
+        parameter_sets.push(set.to_vec());
+        at += 4 + len;
+    }
+    if !hevc {
+        frame_num_coding(&parameter_sets[0])?;
+    }
+    // A plausible unit follows.
+    nal_header_ok(hevc, data.get(at + 4..at + 6)?).then_some(VideoConfig {
+        hevc,
+        length_size: 4,
+        parameter_sets,
+        fps: 30.0,
+    })
+}
+
 /// An H.264 configuration for tests: 4-byte lengths, PPS id 0.
 #[cfg(test)]
 pub(crate) fn test_config() -> VideoConfig {
@@ -782,6 +883,23 @@ impl AvccProbe {
             pps: pps_ids(config),
             frame_num: config_frame_num(config),
         }
+    }
+
+    pub(crate) fn is_hevc(&self) -> bool {
+        self.hevc
+    }
+
+    /// First offset in `data` where a unit may start: a length up to 16 MiB
+    /// that is not 0, and a clear forbidden bit.
+    pub(crate) fn find_start(&self, data: &[u8]) -> Option<usize> {
+        if self.n != 4 {
+            return (!data.is_empty()).then_some(0);
+        }
+        data.windows(5).position(|head| {
+            head[0] <= 1
+                && head[4] & 0x80 == 0
+                && (head[0] == 1 || head[1] | head[2] | head[3] != 0)
+        })
     }
 
     /// `frame_num` of the slice unit at `head` (H.264 only).
@@ -1455,8 +1573,9 @@ fn repair_mp4(
     // Configurations to try: the file's own moov (tables broken, config
     // intact), then healthy videos of the case.
     let mut configs: Vec<(VideoConfig, Option<(PathBuf, String)>)> = Vec::new();
-    if own_moov && let Some(own) = video_config(data) {
-        configs.push((own, None));
+    let own = own_moov.then(|| video_config(data)).flatten();
+    if let Some(own) = &own {
+        configs.push((own.clone(), None));
     }
     for reference in reference_candidates(case_dir, source) {
         if configs.len() > MAX_REFERENCES {
@@ -1470,6 +1589,19 @@ fn repair_mp4(
             let sha = crate::sha256::digest_bytes(&bytes);
             configs.push((config, Some((reference, sha))));
         }
+    }
+    // The parameter sets inside the stream are its own; another camera's may
+    // decode it wrongly. A reference that has the same ones also knows the
+    // frame rate, which the stream alone does not tell.
+    if let Some(inband) = (start..end).find_map(|at| inband_config(&data[at..end])) {
+        let same = configs
+            .iter()
+            .position(|(known, _)| known.parameter_sets == inband.parameter_sets);
+        let best = match same {
+            Some(at) => configs.remove(at),
+            None => (inband, None),
+        };
+        configs.insert(usize::from(own.is_some() && same != Some(0)), best);
     }
     if configs.is_empty() {
         return Err(
@@ -1562,6 +1694,10 @@ fn repair_mp4(
             path.file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default()
+        )),
+        None if own.as_ref() != Some(&config) => notes.push(format!(
+            "코덱 설정(SPS/PPS)은 영상 데이터 안에서 가져왔습니다 — 프레임레이트를 알 수 없어 {:.0}fps로 가정했으므로 재생 속도와 길이는 실제와 다를 수 있습니다",
+            config.fps
         )),
         None => notes.push(format!(
             "코덱 설정과 프레임레이트({:.2}fps)는 파일 자체의 moov에서 가져왔습니다",
@@ -1660,6 +1796,54 @@ mod tests {
         let broken = broken_avi(4, true);
         assert_eq!(avi_data_end(&broken, false), Some(intact.len()));
         assert_eq!(avi_data_end(b"not an avi at all", false), Some(0));
+    }
+
+    /// The dashcam wrote no padding: nothing is cut off at the first odd
+    /// chunk, and the copy is padded as the format wants.
+    #[test]
+    fn a_two_camera_avi_is_not_shown_twice_as_long() {
+        let mut one = broken_avi(1, false);
+        let strl = one.windows(4).position(|w| w == b"strl").unwrap() - 8;
+        let len = 8 + le32(&one, strl + 4).unwrap() as usize;
+        let second = one[strl..strl + len].to_vec();
+        one.splice(strl + len..strl + len, second);
+        let hdrl = one.windows(4).position(|w| w == b"hdrl").unwrap() - 4;
+        let size = le32(&one, hdrl).unwrap() + len as u32;
+        put_le32(&mut one, hdrl, size);
+        let movi = one.windows(4).position(|w| w == b"movi").unwrap() + 4;
+        one.truncate(movi);
+        for _ in 0..6 {
+            one.extend(chunk(b"00dc", &[0xFF, 0xD8, 1, 2]));
+            one.extend(chunk(b"01dc", &[0xFF, 0xD8, 3, 4]));
+        }
+        let (fixed, stats) = repair_avi(&one).unwrap();
+        assert_eq!(stats.video_frames, 12);
+        let avih = fixed.windows(4).position(|w| w == b"avih").unwrap();
+        assert_eq!(le32(&fixed, avih + 8 + 16), Some(6));
+        let lengths: Vec<_> = (0..fixed.len() - 4)
+            .filter(|at| &fixed[*at..*at + 4] == b"strh")
+            .map(|at| le32(&fixed, at + 8 + 32).unwrap())
+            .collect();
+        assert_eq!(lengths, [6, 6]);
+    }
+
+    #[test]
+    fn an_avi_without_padding_is_read_and_rebuilt_whole() {
+        let padded = broken_avi(5, false);
+        let movi = padded.windows(4).position(|w| w == b"movi").unwrap() + 4;
+        let mut source = padded[..movi].to_vec();
+        let (mut at, mut odd) = (movi, 0);
+        while at + 8 <= padded.len() && is_movi_id(&padded[at..at + 4]) {
+            let size = le32(&padded, at + 4).unwrap() as usize;
+            source.extend(&padded[at..at + 8 + size]);
+            odd += size & 1;
+            at += 8 + size + (size & 1);
+        }
+        assert!(odd > 0, "the fixture has odd chunks");
+        assert_eq!(avi_data_end(&source, true), Some(source.len()));
+        let (fixed, stats) = repair_avi(&source).unwrap();
+        assert_eq!((stats.video_frames, stats.audio_chunks), (5, 5));
+        assert_eq!(repair_avi(&padded).unwrap().0, fixed);
     }
 
     #[test]

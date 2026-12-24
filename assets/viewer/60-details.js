@@ -1,4 +1,7 @@
 let mediaRenderedFor = null;
+// Set by the keyboard triage keys (80-review.js): the record they move to
+// starts playing. A click on a card only shows it.
+let playNextStage = false;
 let telemetryDrawnFor = null;
 let telemetryDrawnKey = "";
 
@@ -58,6 +61,11 @@ function renderDetails() {
     if (telePane) telePane.hidden = true;
     mediaRenderedFor = null;
     telemetryDrawnFor = null;
+    playNextStage = false;
+    renderPlayheadClock();
+    // Both edit the record shown before.
+    ftRoot.querySelector(".tag-editor-wrap")?.remove();
+    document.getElementById("noteRow").innerHTML = "";
     return;
   }
   els.mediaTitle.textContent = record.originalName || record.name || record.id;
@@ -114,9 +122,25 @@ function renderDetails() {
     els.mediaStage.querySelectorAll("video").forEach(v => {
       v.playbackRate = state.layout.rate || 1;
       v.addEventListener("loadedmetadata", applyVideoScale);
+      // A grey player says nothing: name the failure over it.
+      v.addEventListener("error", () => {
+        const note = document.createElement("div");
+        note.className = "media-error";
+        note.setAttribute("role", "status");
+        note.textContent = t("media.playError");
+        note.title = v.error?.message || "";
+        v.parentElement?.append(note);
+      }, { once: true });
     });
     mediaRenderedFor = mediaKey;
+    // The other pane follows. With the popup player open this stage is
+    // hidden and the popup plays the record.
+    if (playNextStage && !FTViewer.isPoppedOut()) playableVideo()?.play().catch(() => {});
+    const clocked = currentVideo();
+    if (clocked) clocked.ontimeupdate = clocked.onseeked = renderPlayheadClock;
   }
+  playNextStage = false;
+  renderPlayheadClock();
   applyVideoScale();
   updateRangeLabel();
   const mark = markOf(record);
@@ -183,19 +207,32 @@ function renderDetails() {
   // replace existing tag editor if any
   const oldEditor = ftRoot.querySelector(".tag-editor-wrap");
   if (oldEditor) oldEditor.remove();
-  // The review annotation (tags + note) sits in the 요약 tab, the default
-  // one, so marking/tagging never needs a tab switch.
+  // Tags sit in the 요약 tab, the default one; the note is always in reach,
+  // right under the video.
   const metaEl = els.summaryList;
   metaEl.insertAdjacentHTML("afterend", `<div class="tag-editor-wrap">${tagEditorHtml}
-    <textarea id="evidenceNote" class="note-input" rows="2" placeholder="${t("note.placeholder")}" aria-label="${escapeHtml(t("note.placeholder"))}"${locked ? ` readonly aria-readonly="true" title="${escapeHtml(t(lockKey("save.readonlyEdit")))}"` : ""}>${escapeHtml(state.notes[record.id] || "")}</textarea>
   </div>`);
-  document.getElementById("evidenceNote").addEventListener("input", e => {
-    if (refuseLockedEdit()) { e.target.value = state.notes[record.id] || ""; return; } // R5 U1
-    const value = e.target.value;
-    if (value.trim()) state.notes[record.id] = value;
-    else state.notes[record.id] = "";
-    touchAnnotation(record.id);
-  });
+  // The field stays the same element while its record does: a render during
+  // typing would take the caret and a half-composed syllable, and the next
+  // key would be a shortcut.
+  const noteRow = document.getElementById("noteRow");
+  const noteKey = JSON.stringify([record.id, locked && lockKey("save.readonlyEdit"), state.locale]);
+  const noteText = state.notes[record.id] || "";
+  const noteField = document.getElementById("evidenceNote");
+  if (noteField && noteRow.dataset.key === noteKey) {
+    // Different only when another window changed it.
+    if ((noteField.value.trim() ? noteField.value : "") !== noteText) noteField.value = noteText;
+  } else {
+    noteRow.dataset.key = noteKey;
+    noteRow.innerHTML = `<textarea id="evidenceNote" class="note-input" rows="1" placeholder="${t("note.placeholder")}" aria-label="${escapeHtml(t("note.placeholder"))}"${locked ? ` readonly aria-readonly="true" title="${escapeHtml(t(lockKey("save.readonlyEdit")))}"` : ""}>${escapeHtml(noteText)}</textarea>`;
+    document.getElementById("evidenceNote").addEventListener("input", e => {
+      if (refuseLockedEdit()) { e.target.value = state.notes[record.id] || ""; return; } // R5 U1
+      const value = e.target.value;
+      if (value.trim()) state.notes[record.id] = value;
+      else state.notes[record.id] = "";
+      touchAnnotation(record.id);
+    });
+  }
   ftRoot.querySelectorAll(".tag-btn").forEach(btn => {
     btn.addEventListener("click", () => {
       toggleTag(record.id, btn.dataset.presetTag);
@@ -620,6 +657,11 @@ function renderActiveFilters() {
     `<button type="button" class="quiet af-chip" data-af="${key}" aria-label="${escapeHtml(tf("layout.clearFilter", { label }))}" title="${escapeHtml(tf("layout.clearFilter", { label }))}"><span>${escapeHtml(label)}</span><span class="af-x" aria-hidden="true">${ftIcon("x")}</span></button>`);
   if (list.length > 1) chips.push(`<button type="button" class="quiet" data-af="all">${escapeHtml(t("layout.clearAll"))}</button>`);
   host.innerHTML = chips.join("");
+}
+
+function clearAllFilters() {
+  state.dirFilter = "";
+  clearActiveFilter("all");
 }
 
 function clearActiveFilter(key) {

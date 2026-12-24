@@ -6,6 +6,7 @@ function moveActive(step) {
   const nextId = filtered[next].id;
   const nextPage = Math.floor(next / state.pageSize) + 1;
   const pageChanged = nextPage !== state.currentPage;
+  playNextStage = nextId !== state.activeId;
   state.activeId = nextId;
   if (pageChanged) {
     state.currentPage = nextPage;
@@ -20,6 +21,17 @@ function moveActive(step) {
   if (card) { card.classList.add("active"); card.tabIndex = 0; }
   card?.scrollIntoView({ block: "nearest" });
   renderDetails();
+}
+
+// m: straight to the note of the active record (Esc returns to its card).
+function editNote() {
+  if (refuseLockedEdit()) return;
+  if (!selectedRecord()) { toast(t("toast.pickEvidence")); return; }
+  const note = document.getElementById("evidenceNote");
+  if (!note || !note.offsetParent || getComputedStyle(note).visibility === "hidden") { toast(t("note.hidden")); return; }
+  note.scrollIntoView({ block: "center" });
+  note.focus({ preventScroll: true });
+  note.setSelectionRange(note.value.length, note.value.length);
 }
 
 function toggleActiveSelection() {
@@ -506,6 +518,7 @@ function markActive(status) {
     if (indexInList(after, before[i].id) >= 0) { next = before[i]; break; }
   }
   state.activeId = next?.id || after[Math.min(index, after.length - 1)]?.id || null;
+  playNextStage = state.activeId !== id;
   state.currentPage = Math.max(1, Math.floor(indexInList(after, state.activeId) / state.pageSize) + 1);
   render();
 }
@@ -525,6 +538,7 @@ function moveToUnreviewed(step) {
     const index = (((base + step * offset) % total) + total) % total;
     const record = filtered[index];
     if (!isReviewed(record)) {
+      playNextStage = record.id !== state.activeId;
       focusRecordId(record.id);
       render();
       els.recordGrid.querySelector(`.card[data-id="${CSS.escape(state.activeId)}"]`)?.scrollIntoView({ block: "nearest" });
@@ -732,7 +746,11 @@ document.addEventListener("keydown", event => {
   // empty-state column — [data-keys="off"]) never feeds viewer shortcuts.
   if (el && el.closest && el.closest('[data-keys="off"]')) return;
   if (isTypingTarget(el)) {
-    if (event.key === "Escape") el.blur();
+    if (event.key === "Escape") {
+      el.blur();
+      // Back to the card, so the next 1/2/3 or j goes on from the note.
+      if (el.id === "evidenceNote") els.recordGrid.querySelector(".card.active")?.focus({ preventScroll: true });
+    }
     return;
   }
   if ((tag === "SELECT" || tag === "INPUT" || tag === "VIDEO") && NATIVE_NAV_KEYS.has(event.key)) return;
@@ -782,6 +800,12 @@ document.addEventListener("keydown", event => {
     case "]": rateStep(1); break;
     case "i": setRangePoint("in"); break;
     case "o": setRangePoint("out"); break;
+    case "m":
+      // On key-up: with the Korean IME on, the pressed key itself would
+      // otherwise be composed ("ㅡ") into the note that just got the focus.
+      event.preventDefault();
+      if (!event.repeat) document.addEventListener("keyup", editNote, { once: true, signal: ftSignal });
+      break;
     case "f": toggleFullscreen(); break;
     case "t": toggleTheater(); break;
     case "p": togglePip(); break;
@@ -806,11 +830,27 @@ document.addEventListener("keydown", event => {
 els.query.addEventListener("input", () => {
   clearTimeout(els.query._debounce);
   els.query._debounce = setTimeout(() => {
-    state.query = els.query.value.trim().toLowerCase();
+    // A time is no text to filter by: Enter goes to the video showing it.
+    const time = parseIncidentInput(els.query.value);
+    syncQueryHint();
+    state.query = time ? "" : els.query.value.trim().toLowerCase();
     state.currentPage = 1;
     render();
   }, 150);
 });
+els.query.addEventListener("keydown", event => {
+  if (event.key !== "Enter" || event.isComposing || !parseIncidentInput(els.query.value)) return;
+  event.preventDefault();
+  // A filter by the half-typed time may be active or pending.
+  clearTimeout(els.query._debounce);
+  if (state.query) { state.query = ""; render(); }
+  jumpToIncident(els.query.value);
+});
+function syncQueryHint() {
+  document.getElementById("queryHint").hidden = document.activeElement !== els.query || !parseIncidentInput(els.query.value);
+}
+els.query.addEventListener("focus", syncQueryHint);
+els.query.addEventListener("blur", syncQueryHint);
 els.kind.addEventListener("change", () => { state.kind = els.kind.value; state.currentPage = 1; render(); });
 els.status.addEventListener("change", () => { state.status = els.status.value; state.currentPage = 1; render(); });
 els.pageSize.addEventListener("change", () => {
@@ -962,26 +1002,34 @@ function updateRangeLabel() {
 // would make OUT <= IN is rejected and the existing range kept intact.
 function setRangePoint(which) {
   if (refuseLockedEdit()) return; // R5 U1
-  const video = currentVideo();
   const record = selectedRecord();
-  const now = video ? Number(video.currentTime) : NaN;
-  if (!video || !record || !Number.isFinite(now)) { toast(t("toast.pickEvidence")); return; }
-  const existing = state.ranges[record.id] || { in: null, out: null };
-  const range = { in: existing.in ?? null, out: existing.out ?? null };
-  if (which === "in") range.in = now; else range.out = now;
-  if (Number.isFinite(range.in) && Number.isFinite(range.out) && range.out <= range.in) {
-    toast(t("toast.outBeforeIn"));
-    return;
+  // Dual playback: the point is set on every pane's record, each at its own
+  // position (same order as the panes, 60-details.js).
+  const videos = [...els.mediaStage.querySelectorAll("video")];
+  const shown = record && videos.length > 1 ? [record, ...matesOf(record)] : [record];
+  const points = videos.length ? shown.map((item, i) => ({ item, now: Number(videos[i]?.currentTime) })) : [];
+  if (!record || !points.length || points.some(p => !Number.isFinite(p.now))) { toast(t("toast.pickEvidence")); return; }
+  for (const p of points) {
+    const existing = state.ranges[p.item.id] || {};
+    p.range = { in: existing.in ?? null, out: existing.out ?? null };
+    p.range[which === "in" ? "in" : "out"] = p.now;
+    if (Number.isFinite(p.range.in) && Number.isFinite(p.range.out) && p.range.out <= p.range.in) {
+      toast(points.length > 1 ? tf("range.paneConflict", { name: channelLabel(p.item.channelCode) }) : t("toast.outBeforeIn"));
+      return;
+    }
   }
-  journaled(t("journal.range"), [record.id], () => {
-    state.ranges[record.id] = range;
-    // Ranges persist server-side (FOR-01, R4 A1): the draft carries the
-    // range and the next save sends it explicitly.
-    touchAnnotation(record.id);
-  }, tf("range.label", {
+  const shownRange = range => tf("range.label", {
     in: Number.isFinite(range.in) ? `${range.in.toFixed(1)}s` : "—",
     out: Number.isFinite(range.out) ? `${range.out.toFixed(1)}s` : "—"
-  }));
+  });
+  journaled(t("journal.range"), points.map(p => p.item.id), () => {
+    for (const p of points) {
+      state.ranges[p.item.id] = p.range;
+      // Ranges persist server-side (FOR-01, R4 A1): the draft carries the
+      // range and the next save sends it explicitly.
+      touchAnnotation(p.item.id);
+    }
+  }, points.map(p => (points.length > 1 ? channelLabel(p.item.channelCode) + " " : "") + shownRange(p.range)).join(" · "));
   updateRangeLabel();
 }
 document.getElementById("btnSetIn").addEventListener("click", () => setRangePoint("in"));
@@ -1073,7 +1121,7 @@ function jobProgressText(job, kind) {
   return tf("join.prog", { sec });
 }
 // Persistent progress row (in the toast host) with a cancel button.
-function clipProgressUi(onCancel, kind) {
+function clipProgressUi(onCancel, kind, prefix = "") {
   const host = document.getElementById("toastHost");
   const item = document.createElement("div");
   item.className = "toast clip-progress" + (kind ? " job-" + kind : "");
@@ -1092,7 +1140,7 @@ function clipProgressUi(onCancel, kind) {
   if (host) host.appendChild(item);
   return {
     set(job) {
-      text.textContent = jobProgressText(job, kind || job.kind || "");
+      text.textContent = prefix + jobProgressText(job, kind || job.kind || "");
     },
     remove() { item.remove(); }
   };
@@ -1153,6 +1201,83 @@ async function cancelExportJob(job, failKey) {
   } catch (err) { toast(err && err.ftAuth ? err.message : t("toast.clipOffline")); }
 }
 
+// Starts one clip export and waits for it: the finished job, or one with
+// state "cancelled". A refusal or a failed job throws.
+async function runClipJob(body, { btn = null, prefix = "", onCancel = null } = {}) {
+  let data;
+  try {
+    data = await viewerPost("/api/export-clip", body);
+  } catch (err) {
+    if (err && err.ftAuth) throw err;
+    throw new Error(t("toast.clipOffline"));
+  }
+  if (!data.ok) throw new Error(data.error || "");
+  let job = data.job || null;
+  if (job && job.state === "running") {
+    if (data.deduped) toast(t("clip.joined"));
+    const ui = clipProgressUi(() => { if (onCancel) onCancel(); cancelExportJob(job, "toast.clipFail"); }, "", prefix);
+    try { job = await pollExportJob(job, btn, ui); } finally { ui.remove(); }
+  }
+  if (job && job.state === "failed") throw new Error(job.error || "export failed");
+  return { ...(job || {}), path: (job && job.path) || data.path || "", sha256: (job && job.sha256) || data.sha256 || "" };
+}
+
+// "구간 지정 영상 모두 내보내기": every record of the current filter with a
+// complete IN/OUT range, one after another, with one summary at the end.
+function rangedRecords() {
+  return filteredRecords().filter(record => {
+    const range = rangeOf(record);
+    return range && Number.isFinite(range.in) && Number.isFinite(range.out) && range.out > range.in;
+  });
+}
+function syncRangesButton() {
+  const btn = document.getElementById("btnExportRanges");
+  if (!btn || !joinServed || btn.dataset.busy === "1") return;
+  const n = rangedRecords().length;
+  btn.textContent = tf("export.ranges", { n });
+  btn.disabled = !n;
+  btn.dataset.i18nTitle = n ? "tip.ranges" : "ranges.none";
+  btn.title = t(btn.dataset.i18nTitle);
+}
+async function exportRanges(btn) {
+  const list = rangedRecords().map(record => ({ record, range: { ...rangeOf(record) } }));
+  if (!list.length) { toast(t("ranges.none")); return; }
+  const total = list.reduce((sum, item) => sum + item.range.out - item.range.in, 0);
+  const nameOf = record => record.originalName || record.name || record.id;
+  const ans = await askDialog({
+    title: t("ranges.title"),
+    message: tf("ranges.msg", { n: list.length, len: fmtDuration(total) }) + "\n\n" + list.map((item, i) => `${i + 1}. ${nameOf(item.record)}`).join("\n"),
+    fields: [{ name: "exhibit", label: t("ranges.exhibit"), value: "" }, { name: "first", label: t("ranges.first"), value: "1" }],
+    ok: t("clip.go")
+  });
+  if (!ans) return;
+  const exhibit = (ans.exhibit || "").trim();
+  const first = Number(ans.first);
+  if (exhibit && !(Number.isInteger(first) && first >= 1)) { toast(t("ranges.badFirst")); return; }
+  await withBusy(btn, async () => {
+    const lines = [];
+    let done = 0, stopped = false;
+    for (const [i, { record, range }] of list.entries()) {
+      if (ftSignal.aborted) return; // another case is open; the jobs sheet lists what was done
+      const name = nameOf(record);
+      if (stopped) { lines.push(`– ${name}: ${t("ranges.notStarted")}`); continue; }
+      const body = { id: record.id, path: record.path || "", start: range.in.toFixed(3), duration: (range.out - range.in).toFixed(3) };
+      if (exhibit) { body.burn_in = "true"; body.exhibit = `${exhibit}-${first + i}`; }
+      try {
+        const job = await runClipJob(body, { prefix: `${i + 1}/${list.length} · `, onCancel: () => { stopped = true; } });
+        if (job.state === "cancelled") { stopped = true; lines.push(`– ${name}: ${t("ranges.cancelled")}`); continue; }
+        done += 1;
+        lines.push(`✓ ${exhibit ? `${body.exhibit} · ` : ""}${name} (${range.in.toFixed(3)}s – ${range.out.toFixed(3)}s)\n   ${caseAbsPath(job.path) || "-"}\n   SHA-256: ${job.sha256 || t("clip.noSha")}`);
+      } catch (err) {
+        if (err && err.ftAuth) throw err;
+        lines.push(`✗ ${name}: ${err?.message || ""}`);
+      }
+    }
+    await askDialog({ title: tf("ranges.done", { done, n: list.length }), message: lines.join("\n"), single: true });
+  }, { fail: err => tf("toast.clipFail", { err: err?.message || "" }) });
+  syncRangesButton();
+}
+
 async function exportClip(btn, burn) {
   const record = selectedRecord();
   const range = rangeOf(record);
@@ -1172,24 +1297,9 @@ async function exportClip(btn, burn) {
   const body = { id: record.id, path: record.path || "", start: tin.toFixed(3), duration: (tout - tin).toFixed(3) };
   if (burn) { body.burn_in = "true"; body.exhibit = (ans.exhibit || "").trim(); }
   await withBusy(btn, async () => {
-    let data;
-    try {
-      data = await viewerPost("/api/export-clip", body);
-    } catch (err) {
-      if (err && err.ftAuth) throw err;
-      throw new Error(t("toast.clipOffline"));
-    }
-    if (!data.ok) throw new Error(data.error || "");
-    let job = data.job || null;
-    if (job && job.state === "running") {
-      if (data.deduped) toast(t("clip.joined"));
-      const ui = clipProgressUi(() => cancelExportJob(job, "toast.clipFail"));
-      try { job = await pollExportJob(job, btn, ui); } finally { ui.remove(); }
-    }
-    if (job && job.state === "cancelled") { toast(t("toast.clipCancelled")); return; }
-    if (job && job.state === "failed") throw new Error(job.error || "export failed");
-    const path = (job && job.path) || data.path || "";
-    const sha = (job && job.sha256) || data.sha256 || "";
+    const job = await runClipJob(body, { btn });
+    if (job.state === "cancelled") { toast(t("toast.clipCancelled")); return; }
+    const { path, sha256: sha } = job;
     const full = caseAbsPath(path);
     toast(path ? tf("toast.clipDone", { path }) : t("clip.doneNoPath"));
     // Exhibit summary: what was cut, from what, where it is, and its hash.
@@ -1199,7 +1309,7 @@ async function exportClip(btn, burn) {
         `${t("clip.src")}: ${record.name || record.id}`,
         `${t("clip.range")}: ${tin.toFixed(3)}s – ${tout.toFixed(3)}s (${(tout - tin).toFixed(3)}s)`,
         `${t("clip.out.path")}: ${full || "-"}`,
-        job && job.size_bytes ? `${t("clip.size")}: ${fmtClipBytes(job.size_bytes)} (${Number(job.size_bytes).toLocaleString()} B)` : "",
+        job.size_bytes ? `${t("clip.size")}: ${fmtClipBytes(job.size_bytes)} (${Number(job.size_bytes).toLocaleString()} B)` : "",
         `SHA-256: ${sha || t("clip.noSha")}`,
         burn && body.exhibit ? `${t("clip.exhibit")}: ${body.exhibit}` : ""
       ].filter(Boolean).join("\n"),
@@ -1208,6 +1318,7 @@ async function exportClip(btn, burn) {
   }, { fail: err => tf("toast.clipFail", { err: err?.message || "" }) });
 }
 document.getElementById("btnExportClip").addEventListener("click", ev => exportClip(ev.currentTarget, false));
+document.getElementById("btnExportRanges").addEventListener("click", ev => exportRanges(ev.currentTarget));
 document.getElementById("btnExportClipBurn").addEventListener("click", ev => exportClip(ev.currentTarget, true));
 
 // --- Lossless join (docs/PLAN_PHASE2_JOIN_AUDIO_2026-10-13.md §1.6-§1.8) ---
@@ -1553,6 +1664,7 @@ function closeMenuAndFocusAnchor(list) {
   btn.addEventListener("click", e => {
     e.stopPropagation();
     if (listId === "tagMenuList") rebuildTagMenu();
+    if (listId === "exportMenuList") syncRangesButton();
     // detail === 0: activated from the keyboard (Enter/Space) -> move into the menu.
     toggleMenu(listId, e.detail === 0 ? "first" : null);
   });
@@ -1561,6 +1673,7 @@ function closeMenuAndFocusAnchor(list) {
     e.preventDefault();
     e.stopPropagation();
     if (listId === "tagMenuList") rebuildTagMenu();
+    if (listId === "exportMenuList") syncRangesButton();
     const list = document.getElementById(listId);
     if (list.hidden) toggleMenu(listId, e.key === "ArrowUp" ? "last" : "first");
     else { const items = menuItems(list); (e.key === "ArrowUp" ? items[items.length - 1] : items[0])?.focus(); }
@@ -1666,47 +1779,17 @@ document.getElementById("btnDownloadSelection").addEventListener("click", () => 
   document.getElementById(id)?.setAttribute("aria-keyshortcuts", keys);
 });
 
-// --- player toolbar: transport row + "더보기" overflow ----------------------
-// Row 1 (transport) is always inline. The secondary tools (pop-out, dual,
-// save, capture, clip exports, proxy, size/zoom) are the SAME elements moved
-// — never cloned, so ids stay unique and every handler stays bound — into a
-// popover when the media column is narrower than 1000 px, and back into row 2
-// when it is wider. A ResizeObserver drives it; nothing is ever clipped.
-const TOOLBAR_INLINE_MIN_WIDTH = 1000;
-const toolbarOverflow = (() => {
-  const wrap = document.getElementById("tbMore");
-  const list = document.getElementById("moreToolsList");
-  const row = document.getElementById("toolsRow");
-  const media = ftRoot.querySelector("section.media");
+// --- player toolbar: "더보기" shows when one of its tools is working ---------
+{
   const more = document.getElementById("btnMoreTools");
-  if (!wrap || !list || !row || !media || !more) return null;
-  const tools = [...row.children];
-  let compact = null;
-  const syncBusy = () => {
-    const busy = tools.some(el => el.getAttribute && el.getAttribute("aria-busy") === "true");
+  const tools = [...document.getElementById("moreToolsList").children];
+  const observer = new MutationObserver(() => {
+    const busy = tools.some(el => el.getAttribute("aria-busy") === "true");
     more.classList.toggle("busy", busy);
     if (busy) more.setAttribute("aria-busy", "true"); else more.removeAttribute("aria-busy");
-  };
-  function apply(narrow) {
-    if (narrow === compact) return;
-    compact = narrow;
-    list.hidden = true;
-    setMenuExpanded(list.id, false);
-    if (narrow) tools.forEach(el => list.appendChild(el));
-    else tools.forEach(el => row.appendChild(el));
-    row.hidden = narrow;
-    wrap.hidden = !narrow;
-  }
-  if (typeof MutationObserver === "function") {
-    const mo = new MutationObserver(syncBusy);
-    tools.forEach(el => { if (el.nodeType === 1) mo.observe(el, { attributes: true, attributeFilter: ["aria-busy"] }); });
-  }
-  const measure = () => apply((media.clientWidth || 0) < TOOLBAR_INLINE_MIN_WIDTH);
-  measure();
-  if (typeof ResizeObserver === "function") new ResizeObserver(measure).observe(media);
-  else window.addEventListener("resize", measure, { signal: ftSignal });
-  return { apply, measure };
-})();
+  });
+  tools.forEach(el => observer.observe(el, { attributes: true, attributeFilter: ["aria-busy"] }));
+}
 
 // --- live index chip (created by 99-loader.js) -----------------------------
 // 99-loader appends a fixed bottom-right chip with its own aria-live, which

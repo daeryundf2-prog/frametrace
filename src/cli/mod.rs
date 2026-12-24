@@ -312,8 +312,19 @@ pub enum Commands {
         source_file: PathBuf,
         #[arg(long)]
         max_bytes: Option<u64>,
+        /// Video candidates the scan collects before it stops (default
+        /// 50000)
         #[arg(long)]
         max_candidates: Option<usize>,
+        /// JPEG stills the scan collects; they never count against
+        /// --max-candidates (default 5000)
+        #[arg(long)]
+        max_image_candidates: Option<usize>,
+        /// Bytes the run may write in total; reaching it stops carving
+        /// and is reported with the number of candidates left (default
+        /// 1 TiB)
+        #[arg(long)]
+        max_total_bytes: Option<u64>,
         /// Resume from an interrupted run's checkpoint (default: auto when
         /// the checkpoint's source/options fingerprint still matches)
         #[arg(long, overrides_with = "no_resume")]
@@ -401,6 +412,36 @@ pub enum Commands {
     /// them out: grade deleted entries (overwrite check) and carve the
     /// unallocated space; each candidate is read when first played/exported
     ScanDeleted { case_dir: PathBuf },
+    /// Write a one-page summary in everyday words for the client: what is
+    /// left of the recordings around one moment and what overwrote the rest
+    ClientSummary {
+        case_dir: PathBuf,
+        /// The real time in question, e.g. "2026-01-15 14:30"
+        #[arg(long)]
+        at: String,
+        /// Real time minus the device's clock in minutes (a clock 12 hours
+        /// slow: 720)
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        clock_offset: i64,
+        /// Minutes to look before and after
+        #[arg(long, default_value_t = 30)]
+        minutes: i64,
+    },
+    /// Find the deleted videos of the memory card the case was made from and
+    /// read them out into the case (Windows; the card must be plugged in)
+    RecoverCard {
+        case_dir: PathBuf,
+        /// Ask Windows for administrator rights to read the card
+        #[arg(long)]
+        admin: bool,
+    },
+    /// Internal helper of recover-card --admin
+    #[command(name = "open-volume", hide = true)]
+    OpenVolume {
+        letter: char,
+        pid: u32,
+        started: u64,
+    },
     /// Build a playable derived copy of a broken/recovered video (AVI
     /// re-index, moov-less MP4 rebuild); the source is never modified
     RepairVideo { case_dir: PathBuf, video: PathBuf },
@@ -983,6 +1024,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             source_file,
             max_bytes,
             max_candidates,
+            max_image_candidates,
+            max_total_bytes,
             resume,
             no_resume,
             reassemble,
@@ -995,6 +1038,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             }
             if let Some(mc) = max_candidates {
                 options.max_candidates = mc;
+            }
+            if let Some(mi) = max_image_candidates {
+                options.max_image_candidates = mi;
+            }
+            if let Some(mt) = max_total_bytes {
+                options.max_total_bytes = mt;
             }
             options.reassemble = reassemble;
             options.scan_offset = scan_offset;
@@ -1076,6 +1125,18 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         ),
         Commands::IndexImageFiles { case_dir } => index_image_files(&case_dir),
         Commands::ScanDeleted { case_dir } => scan_deleted(&case_dir),
+        Commands::ClientSummary {
+            case_dir,
+            at,
+            clock_offset,
+            minutes,
+        } => client_summary(&case_dir, &at, clock_offset, minutes),
+        Commands::RecoverCard { case_dir, admin } => recover_card(&case_dir, admin),
+        Commands::OpenVolume {
+            letter,
+            pid,
+            started,
+        } => open_volume_for(letter, pid, started),
         Commands::RepairVideo { case_dir, video } => repair_video(&case_dir, &video),
         Commands::ValidateArtifact {
             case_dir,

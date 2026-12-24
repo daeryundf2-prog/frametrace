@@ -281,10 +281,11 @@ pub(crate) fn probe_env_outcome() -> (String, bool) {
             .collect::<serde_json::Map<String, serde_json::Value>>(),
         "probe_timed_out": timed_out,
         "probe_timeout_secs": crate::util::version_probe_timeout_secs(),
-        "workflows": {"media": media, "e01": ewf, "filesystem": tsk},
+        // E01 images are read by the built-in reader.
+        "workflows": {"media": media, "e01": true, "filesystem": tsk},
         "hints": {
             "media": "첫 화면의 FFmpeg [설치](또는 frametrace tools install ffmpeg)로 설치하거나, ffmpeg/ffprobe를 PATH 또는 tools/bin에 두십시오.",
-            "e01": "libewf는 자동 설치되지 않습니다 — ewfinfo/ewfverify/ewfexport와 DLL을 tools/libewf 폴더에 두거나 PATH에 설치하십시오.",
+            "e01": "E01은 도구 없이 읽습니다 — libewf(ewfinfo/ewfverify/ewfexport)는 E01을 raw로 전체 추출할 때만 필요하며, tools/libewf 폴더에 두거나 PATH에 설치하십시오.",
             "filesystem": "Sleuth Kit은 자동 설치되지 않습니다 — mmls/fls/icat과 DLL을 tools/sleuthkit 폴더에 두거나 PATH에 설치하십시오 (32비트 DLL을 FFmpeg의 tools/bin에 두지 마십시오).",
             "probe_timeout": "버전 확인이 시간 안에 끝나지 않은 도구는 '없음'이 아니라 '확인 시간 초과'입니다 — 백신 검사 등으로 첫 실행이 느릴 수 있습니다. 잠시 후 다시 확인하거나 FRAMETRACE_TOOL_PROBE_TIMEOUT(초)을 늘리십시오.",
         }
@@ -369,7 +370,10 @@ pub(crate) fn browse_json(raw: &str, want_files: bool) -> String {
         let magic = has_ewf_signature_file(&path);
         return serde_json::json!({
             "ok": true, "exists": true, "is_file": true, "is_dir": false,
-            "kind": source_kind(true, &display, magic),
+            "kind": match source_kind(true, &display, magic) {
+                "other" if is_volume_image(&path) || is_sleuth_kit_image(&path) => "image",
+                kind => kind,
+            },
             "e01_magic": magic,
             "path": display,
             "name": path
@@ -399,7 +403,8 @@ pub(crate) fn browse_json(raw: &str, want_files: bool) -> String {
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-        let shown = is_dir || (want_files && is_e01_first_segment(&name));
+        let shown =
+            is_dir || (want_files && (is_e01_first_segment(&name) || is_raw_image_name(&name)));
         if !shown {
             continue;
         }
@@ -492,6 +497,35 @@ pub(crate) fn source_kind(is_file: bool, name: &str, ewf_magic: bool) -> &'stati
     } else {
         "other"
     }
+}
+
+/// Whether the file is a raw image of a disk or volume the built-in reader
+/// opens: a FAT32 / exFAT boot sector, or a partition table naming one.
+pub(crate) fn is_volume_image(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| signature_probe_allowed(&meta))
+        && std::fs::File::open(path)
+            .ok()
+            .and_then(|mut file| crate::fatfs::find_volumes(&mut file).ok())
+            .is_some_and(|found| !found.is_empty())
+}
+
+/// Whether Sleuth Kit may read the file: it is installed, and the first
+/// sector is an NTFS boot sector or ends like a partition table.
+fn is_sleuth_kit_image(path: &Path) -> bool {
+    let mut head = [0u8; 512];
+    std::fs::metadata(path).is_ok_and(|meta| signature_probe_allowed(&meta))
+        && std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut head))
+            .is_ok()
+        && head[510..] == [0x55, 0xAA]
+        && tool_available("fls", "")
+}
+
+/// Names raw images usually have, for the file picker.
+fn is_raw_image_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["dd", "raw", "img", "bin"].contains(&extension.to_ascii_lowercase().as_str())
+    })
 }
 
 /// EWF file signatures: EWF1 `EVF\t\r\n\xff\0` (E01) / `LVF…` (L01) and
@@ -645,10 +679,10 @@ pub(crate) fn api_status(state: &SharedState) -> String {
     body["index_generation"] = index_generation.into();
     // Marks accepted while a hash/make-review step held the case DB;
     // applied automatically right after that step.
+    // `null`: the queue could not be listed (unknown, not empty).
     body["pending_marks"] = case_dir
         .as_deref()
-        .map(pending_marks_count)
-        .unwrap_or(0)
+        .map_or(Some(0), pending_marks_count)
         .into();
     // Save protocol v2: ids a queued import could not apply because the
     // case had moved on (journaled in marks-pending/conflicts.jsonl, never
@@ -758,6 +792,7 @@ fn status_snapshot(guard: &JobState) -> serde_json::Value {
         "writes_running": guard.write_ops,
         // R5-S6: the last E01 run stopped on a raw image it could not
         // confirm; `POST /api/reimport-raw` discards it and re-runs.
+        "card_needs_admin": guard.card_needs_admin,
         "raw_reimport": guard.raw_reimport.as_ref().map(|pending| serde_json::json!({
             "raw_path": pending.raw_path.to_string_lossy(),
             "reason": pending.reason,
@@ -1168,6 +1203,7 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
     // /api/open-folder admitted it as an approved root).
     guard.package_dir = None;
     guard.raw_reimport = None;
+    guard.card_needs_admin = false;
     guard.error = None;
     if has_review {
         guard.phase = "review-ready";
@@ -1186,6 +1222,7 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
         ];
         guard.package_dir = None;
         guard.raw_reimport = None;
+        guard.card_needs_admin = false;
         guard.logs.push(format!(
             "케이스를 열었습니다 (색인만 있음 — 보강·리뷰 생성 전): {}",
             case_dir.display()
@@ -1198,6 +1235,7 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
         guard.steps = [StepStatus::Pending; 5];
         guard.package_dir = None;
         guard.raw_reimport = None;
+        guard.card_needs_admin = false;
         guard.logs.push(format!(
             "케이스를 열었습니다 (검토 결과 없음): {}",
             case_dir.display()
@@ -1531,12 +1569,6 @@ const PREFLIGHT_MAX_ENTRIES: usize = 20_000;
 const PREFLIGHT_MAX_MILLIS: u64 = 1_500;
 /// Below this much free space on the case volume the preflight warns.
 const PREFLIGHT_MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
-const PREFLIGHT_VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "mov", "m4v", "avi", "mkv", "wmv", "asf", "mpg", "mpeg", "mts", "m2ts", "ts", "3gp",
-    "webm", "flv", "dav", "dav_", "nov", "ave", "g64", "g64x", "glv", "blk", "264", "265", "h264",
-    "h265", "hevc",
-];
-
 /// `POST /api/preflight {source_path, case_dir}` (UX-11): a bounded look at
 /// the source before an analysis starts. Read-only: nothing is created.
 pub(crate) fn api_preflight(request: &Request) -> String {
@@ -1561,7 +1593,7 @@ pub(crate) fn api_preflight(request: &Request) -> String {
     }
     let (case_dir, case_dir_warning) = match case_text {
         Some(text) => (PathBuf::from(text), None),
-        None => default_case_dir_checked(),
+        None => default_case_dir_checked(Path::new(&source)),
     };
     let mut body = preflight_json(
         Path::new(&source),
@@ -1646,7 +1678,10 @@ pub(crate) fn preflight_json(
     {
         warnings.push("증거 소스가 케이스 폴더 안에 있습니다.".to_string());
     }
-    if source_meta.is_dir() && source_canonical.parent().is_none() {
+    if source_meta.is_dir()
+        && source_canonical.parent().is_none()
+        && super::cards::removable_root(&source_canonical).is_none()
+    {
         warnings.push(format!(
             "소스가 볼륨 루트입니다 ({}) — 볼륨 전체가 검토 범위로 열립니다. 증거 폴더만 지정하는 것을 권장합니다.",
             source_canonical.display()
@@ -1807,15 +1842,7 @@ fn sample_source_tree(
                 pending.push_back(path);
             } else if kind.is_file() {
                 sample.files += 1;
-                let video = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| {
-                        PREFLIGHT_VIDEO_EXTENSIONS
-                            .iter()
-                            .any(|known| ext.eq_ignore_ascii_case(known))
-                    });
-                if video {
+                if crate::tsk::path_has_video_extension(&path.to_string_lossy()) {
                     sample.video_files += 1;
                 }
                 sample.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);

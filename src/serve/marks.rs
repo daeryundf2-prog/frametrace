@@ -17,10 +17,20 @@ pub(crate) fn marks_gate() -> MutexGuard<'static, ()> {
 }
 
 const PENDING_MARKS_DIR: &str = "marks-pending";
+/// `<sequence>.applied` beside `<sequence>.json`: see [`retire_queue_file`].
+const APPLIED_MARKER_EXTENSION: &str = "applied";
 
-/// The queued bodies in arrival order. No folder = nothing queued; a folder
-/// that cannot be listed is an error, never an empty queue.
+/// The queued bodies still to apply, in arrival order. No folder = nothing
+/// queued; a folder that cannot be listed is an error, never an empty queue.
 fn pending_marks_files(case_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = queued_files(case_dir)?;
+    files.retain(|path| !applied_marker(path).exists());
+    Ok(files)
+}
+
+/// Every queued body on disk, applied ones another program still holds
+/// included.
+fn queued_files(case_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let dir = case_dir.join(PENDING_MARKS_DIR);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -87,11 +97,10 @@ pub(crate) fn claim_queue_file(dir: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("no free queue file name"))
 }
 
-/// Number of queued (accepted but not yet applied) marks imports. Display
-/// only: a queue that cannot be listed counts as 0 here, and is refused by
-/// every drain ([`drain_pending_marks`]).
-pub(crate) fn pending_marks_count(case_dir: &Path) -> usize {
-    pending_marks_files(case_dir).map_or(0, |files| files.len())
+/// Number of queued (accepted but not yet applied) marks imports; `None`
+/// when the queue cannot be listed.
+pub(crate) fn pending_marks_count(case_dir: &Path) -> Option<usize> {
+    pending_marks_files(case_dir).ok().map(|files| files.len())
 }
 
 /// Nothing is queued — known, not assumed: false when the folder cannot be
@@ -906,9 +915,6 @@ fn resolve_queue_conflicts(
     }
 }
 
-/// How long a drain waits for an applied queue file another program holds.
-const QUEUE_REMOVAL_BUDGET: Duration = Duration::from_secs(2);
-
 #[cfg(test)]
 thread_local! {
     /// Test hook: removing an applied queue file fails, as while an
@@ -917,8 +923,42 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// Deletes a queue file whose marks are stored, waiting a moment for another
-/// program that holds it. The caller holds the marks gate.
+/// Removes a queue file whose marks are stored. While another program holds
+/// it (an antivirus, an indexer) a marker beside it says it was applied, so
+/// that no later drain, also after a restart, applies it again over a newer
+/// save; the next drain retries the removal. Fails only when neither works.
+fn retire_queue_file(path: &Path) -> std::io::Result<()> {
+    let marker = applied_marker(path);
+    if let Err(err) = remove_queue_file(path) {
+        return std::fs::write(&marker, b"")
+            .map_err(|_| err)
+            .inspect(|()| crate::util::sync_parent_directory(&marker));
+    }
+    // Only once the body is gone: a marker left alone does nothing.
+    let _ = std::fs::remove_file(&marker);
+    Ok(())
+}
+
+/// Markers whose body is gone (the removal was cut short) do nothing.
+fn remove_orphan_markers(case_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(case_dir.join(PENDING_MARKS_DIR)) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path
+            .extension()
+            .is_some_and(|ext| ext == APPLIED_MARKER_EXTENSION)
+            && !path.with_extension("json").exists()
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn applied_marker(path: &Path) -> PathBuf {
+    path.with_extension(APPLIED_MARKER_EXTENSION)
+}
+
 fn remove_queue_file(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if FAIL_QUEUE_REMOVAL.with(|fail| fail.get()) {
@@ -927,19 +967,14 @@ fn remove_queue_file(path: &Path) -> std::io::Result<()> {
             "injected: file in use",
         ));
     }
-    crate::package::retry_within(
-        QUEUE_REMOVAL_BUDGET,
-        &mut || match std::fs::remove_file(path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        },
-        &|_| false,
-    )
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// Applies every queued marks import in arrival order. A file is removed
-/// only after its import committed, so a failure leaves it queued; one that
-/// cannot be removed is an error. Ids a
+/// only after its import committed, so a failure leaves it queued. Ids a
 /// queued v2 body could no longer apply (the case moved on) are journaled
 /// in `marks-pending/conflicts.jsonl` with the client's original entry —
 /// never dropped — and surfaced through `/api/status.mark_conflicts`. The
@@ -947,8 +982,12 @@ fn remove_queue_file(path: &Path) -> std::io::Result<()> {
 pub(crate) fn drain_pending_marks(state: &SharedState, case_dir: &Path) -> Result<usize, String> {
     let mut applied = 0;
     let mut conflicts = 0usize;
-    let mut stuck = None;
-    for path in pending_marks_files(case_dir)? {
+    remove_orphan_markers(case_dir);
+    for path in queued_files(case_dir)? {
+        if applied_marker(&path).exists() {
+            let _ = retire_queue_file(&path);
+            continue;
+        }
         let outcome = crate::cli::handlers::import_marks_quiet(case_dir, &path)
             .map_err(|err| format!("대기 중이던 마크 반영 실패 ({}): {err}", path.display()))?;
         // The journal is written BEFORE the queued file goes, so a crash in
@@ -966,16 +1005,12 @@ pub(crate) fn drain_pending_marks(state: &SharedState, case_dir: &Path) -> Resul
         conflicts += outcome.conflicts.len();
         applied += 1;
         state_lock(state).marks_epoch += 1;
-        // Left behind, this body would be applied again over a newer save
-        // of the same window. Failing here keeps new saves out (the viewer
-        // holds and retries them) until the file is gone.
-        if let Err(err) = remove_queue_file(&path) {
-            stuck = Some(format!(
-                "반영을 마친 저장 대기 파일을 지우지 못했습니다 ({}): {err} — 백신 등 다른 프로그램이 파일을 놓으면 자동으로 다시 저장됩니다.",
+        retire_queue_file(&path).map_err(|err| {
+            format!(
+                "반영을 마친 저장 대기 파일을 정리하지 못했습니다 ({}): {err} — 폴더에 쓸 수 있는지 확인하십시오. 편집은 화면에 남아 있고 자동으로 다시 저장합니다.",
                 path.display()
-            ));
-            break;
-        }
+            )
+        })?;
     }
     if applied > 0 {
         state_lock(state).logs.push(format!(
@@ -987,7 +1022,7 @@ pub(crate) fn drain_pending_marks(state: &SharedState, case_dir: &Path) -> Resul
             "대기열 반영 중 충돌 {conflicts}건 — 뷰어에서 확인하십시오 (marks-pending/conflicts.jsonl)."
         ));
     }
-    stuck.map_or(Ok(applied), Err)
+    Ok(applied)
 }
 
 /// The `/api/import-marks` success body (save protocol v2 contract, also
@@ -1110,7 +1145,11 @@ pub(crate) fn drain_after_busy_release(state: &SharedState) {
     let _gate = match MARKS_GATE.try_lock() {
         Ok(gate) => gate,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            #[cfg(test)]
+            SKIPPED_DRAINS.with(|skipped| skipped.set(skipped.get() + 1));
+            return;
+        }
     };
     drain_queue_under_gate(state, &case_dir);
 }
@@ -1154,6 +1193,9 @@ thread_local! {
     /// the marks gate still held — where a job's release used to strand it.
     pub(crate) static AFTER_QUEUE_WRITE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Drains this thread left to the holder of the gate. The gate is one per
+    /// process, so in tests the holder can be another test's server.
+    pub(crate) static SKIPPED_DRAINS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Marks import while phase-2 enrichment is running (`review-partial` +
@@ -1218,7 +1260,7 @@ fn import_marks_during_enrichment(
         let response = import_marks_response(
             marks,
             &crate::case_db::PatchOutcome::default(),
-            Some(pending_marks_count(case_dir)),
+            Some(pending_marks_count(case_dir).unwrap_or(1)),
             false,
         );
         // R5-S10: the job may have released `busy` while this request held

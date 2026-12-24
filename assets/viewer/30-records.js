@@ -41,7 +41,10 @@ function parseTimeFromName(name) {
   return null;
 }
 
+// Footage found without a directory entry of its own (record.fragment) has no
+// recorded name, time or camera: a name it carries is another file's.
 function recordingTimeFor(record) {
+  if (record.fragment) return null;
   for (const candidate of [record.originalPath, record.name, record.path]) {
     const parsed = parseTimeFromName(candidate);
     if (parsed) return parsed;
@@ -54,6 +57,7 @@ function recordingTimeFor(record) {
 }
 
 function recTypeFor(record) {
+  if (record.fragment) return "";
   const text = `${record.originalPath || ""} ${record.originalPath ? "" : record.name || ""}`.toLowerCase();
   if (/(event|충격|사고|impact)/.test(text)) return "event";
   if (/(parking|주차)/.test(text)) return "parking";
@@ -65,13 +69,23 @@ function recTypeLabel(recType) {
   return ({ driving: t("rectype.driving"), event: t("rectype.event"), parking: t("rectype.parking"), unclassified: t("rectype.unclassified") })[recType] || t("rectype.unclassified");
 }
 
+// BlackVue: 20260909_083000_NF — recording mode, then the camera.
+const BLACKVUE_SUFFIX = /_\d{6}_[a-z]([FRI])(?=$| )/i;
 function channelCodeOf(record) {
-  const name = `${record.originalPath || ""} ${record.name || ""}`;
-  let match = name.match(/[_\-. ]([FRIB])(?:[_.\- ]|[a-z0-9]*$)/i);
+  if (record.fragment) return null;
+  // NFC: a name copied from a Mac spells Hangul in separate letters.
+  // Without the extension: .flv is no front, .rm no rear camera.
+  const name = [record.originalPath, record.name].map(value => String(value || "").replace(/\.[^./\\]*$/, "")).join(" ").normalize("NFC");
+  const match = name.match(BLACKVUE_SUFFIX) || name.match(/[_\-. ]([FRIB])(?=[_.\- ]|[0-9]*(?:$| ))/i);
   if (match) return match[1].toUpperCase();
   if (/front/i.test(name)) return "F";
   if (/rear/i.test(name)) return "R";
   if (/interior|inside/i.test(name)) return "I";
+  // Korean words only in the file's own name: 건물 내부/ is a place.
+  const base = String(record.originalPath || record.name || "").split(/[\\/]/).pop().normalize("NFC");
+  if (/전방/.test(base)) return "F";
+  if (/후방|후면/.test(base)) return "R";
+  if (/실내|내부/.test(base)) return "I";
   return null;
 }
 
@@ -85,15 +99,19 @@ function channelFor(record) {
 }
 
 // Channel pairing for dual sync playback: two records mate when their
-// filenames differ only by a channel token (_F/_R/_I/_B or front/rear/
-// interior) inside the same folder. The channel token is stripped to form
+// filenames differ only by a channel token (_F/_R/_I/_B, front/rear/
+// interior or 전방/후방/실내) inside the same folder, or inside sibling folders
+// named after the channels (Front/ and Rear/). The tokens are stripped to form
 // a shared key — `20240101_1200_F.mp4` and `20240101_1200_R.mp4` pair.
 function pairKeyOf(record) {
   const p = String(record.originalPath || record.name || "").replace(/\\/g, "/");
-  const dir = p.split("/").slice(0, -1).join("/").toLowerCase();
+  const dir = p.split("/").slice(0, -1).map(part => part.normalize("NFC").toLowerCase())
+    .map(part => /^(front|rear|interior|inside|전방|후방|후면|실내|f|r|i)$/.test(part) ? "*" : part).join("/");
   let base = (p.split("/").pop() || "").replace(/\.[^.]*$/, "").toLowerCase();
   base = base
-    .replace(/front|rear|interior|inside/g, "")
+    .normalize("NFC")
+    .replace(/(_\d{6}_[a-z])[fri]$/, "$1")
+    .replace(/front|rear|interior|inside|전방|후방|후면|실내|내부/g, "")
     .replace(/[_\-. ][frib](?=$|[_\-. ])/g, "")
     .replace(/^[ _\-.]+|[ _\-.]+$/g, "");
   return base ? `${dir}|${base}` : "";
@@ -929,7 +947,7 @@ const extractedShaByKey = new Map();
 filesystemLog.forEach(item => {
   // A headerless frame run is read out as .raw and rebuilt at its preview
   // path: the rebuild (repair-video) is that candidate's read.
-  if (!item || !item.output_path || (item.event !== "recover-inode" && item.event !== "extract-inode" && item.event !== "recover-unallocated" && item.event !== "repair-video")) return;
+  if (!item || !item.output_path || (item.event !== "recover-inode" && item.event !== "extract-inode" && item.event !== "recover-unallocated" && item.event !== "recover-fat-entry" && item.event !== "repair-video")) return;
   const key = normalizePath(item.output_path);
   if (recoveryPreviewKeys.has(key)) recoveryReadByKey.set(key, item);
   else if (EXTRACTED_OUTPUT_RE.test(String(item.output_path)) && item.sha256) extractedShaByKey.set(key, item.sha256);
@@ -1111,10 +1129,17 @@ function anomalySummaryNote(record) {
 // What a candidate is, in words: a deleted file keeps its card path; the
 // rest are named by where they were found (the read-out file name such as
 // uframes_33673828.avi stays visible as the path).
+// A deleted directory entry: its name and folder are known. "fat-entry" was
+// read by the built-in FAT32/exFAT reader, "deleted-entry" by Sleuth Kit.
+function isDeletedEntry(row) { return row.source === "deleted-entry" || row.source === "fat-entry"; }
 function recoveryName(row) {
-  if (row.source === "deleted-entry") return row.name || row.card_path || row.id;
+  if (isDeletedEntry(row)) return row.name || row.card_path || row.id;
   const kind = t(row.grade === "frames" ? "rec.name.frames" : "rec.name.carved");
-  if (row.stream === "allocated-tails" && row.card_path) return tf("rec.name.tail", { file: row.card_path, kind });
+  const base = path => String(path).split("/").pop();
+  // What directory entries say was recorded there last: an estimate.
+  const former = Array.isArray(row.former_files) && row.former_files[0]?.card_path;
+  if (former) return tf("rec.name.former", { file: base(former), kind });
+  if (row.stream === "allocated-tails" && row.card_path) return tf("rec.name.tail", { file: base(row.card_path) });
   const offset = Number(row.image_offset);
   return Number.isFinite(offset) ? tf("rec.name.at", { kind, at: fmtBytes(offset) }) : (row.name || row.id);
 }
@@ -1124,14 +1149,14 @@ function recoveryRecord(row) {
   const read = recoveryReadByKey.get(key) || null;
   const validation = validationsByPath.get(key);
   const st = recordStatusOf(read, validation, untrustedValidationsByPath.get(key), "candidate-unvalidated");
-  const entry = row.source === "deleted-entry";
+  const entry = isDeletedEntry(row);
   return {
     id: row.id,
     kind: entry ? "candidate" : "carved",
     name: recoveryName(row),
     path,
     fileUrl: fileUrl(path),
-    parser: entry ? "fls + icat -r" : (row.signature || "carve"),
+    parser: row.source === "fat-entry" ? "FrameTrace FAT32/exFAT" : entry ? "fls + icat -r" : (row.signature || "carve"),
     vendor: entry ? t("cand.vendor") : row.grade === "frames" ? t("rec.frames.vendor") : row.stream === "allocated-tails" ? t("rec.tail.vendor") : t("rec.unalloc.vendor"),
     ext: row.extension || extOfPath(path),
     videoCandidate: true,
@@ -1148,7 +1173,8 @@ function recoveryRecord(row) {
     note: [row.note || "-"].concat(read && read.event === "repair-video" && Array.isArray(read.notes) ? read.notes : []).join(" · "),
     offset: row.image_offset,
     inode: row.inode || undefined,
-    originalPath: row.card_path || "",
+    originalPath: entry ? row.card_path || "" : "",
+    fragment: !entry,
     indexStatus: read ? "active" : "recovery-pending",
     modifiedUnix: null,
     recoveryGrade: row.grade,
@@ -1419,7 +1445,7 @@ function dirPathOfRecord(record) {
 }
 
 records.forEach(record => {
-  record.originalPath = record.originalPath || originalPathFor(record);
+  if (!record.fragment) record.originalPath = record.originalPath || originalPathFor(record);
   record.dirPath = dirPathOfRecord(record);
   const rec = recordingTimeFor(record);
   record.recTime = rec ? rec.ts : null;
@@ -1590,7 +1616,7 @@ const state = {
   tagPresets: storageGet(TAG_PRESETS_KEY, null),
   // A host-supplied locale (FTViewer.init({ locale })) wins and is remembered.
   locale: opts.locale || (storageGet(LOCALE_KEY, "ko") === "en" ? "en" : "ko"),
-  layout: Object.assign({ videoMode: "fit", videoZoom: 100, theater: false, dual: false, stageH: 0, colSplit: 0, rate: 1 }, storageGet(LAYOUT_KEY, {})),
+  layout: Object.assign({ videoMode: "fit", videoZoom: 100, theater: false, dual: false, colSplit: 0, rate: 1 }, storageGet(LAYOUT_KEY, {})),
   currentPage: 1,
   pageSize: 100,
   query: "",
@@ -1599,7 +1625,7 @@ const state = {
   chip: "",
   chipsExpanded: false,
   calMonth: "",
-  sortBy: "id",
+  sortBy: "time-asc",
   groupBy: "none",
   dateFrom: "",
   dateTo: "",

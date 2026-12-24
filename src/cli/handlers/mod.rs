@@ -56,9 +56,11 @@ fn e01_options_json(options: &E01Options) -> String {
 
 fn carve_options_json(options: &CarveOptions) -> String {
     format!(
-        "{{\"max_bytes\":{},\"max_candidates\":{},\"reassemble\":{},\"scan_offset\":{},\"scan_length\":{}}}",
+        "{{\"max_bytes\":{},\"max_candidates\":{},\"max_image_candidates\":{},\"max_total_bytes\":{},\"reassemble\":{},\"scan_offset\":{},\"scan_length\":{}}}",
         options.max_bytes,
         options.max_candidates,
+        options.max_image_candidates,
+        options.max_total_bytes,
         options.reassemble,
         options
             .scan_offset
@@ -224,8 +226,9 @@ pub(crate) use doctor::{
     rotate_audit_key, verify_audit,
 };
 pub(crate) use forensic::{
-    carve_file, import_e01, index_image_files, inspect_e01, inspect_image, recover_batch,
-    recover_inode, repair_video, scan_deleted, verify_e01,
+    carve_file, client_summary, import_e01, index_image_files, inspect_e01, inspect_image,
+    open_volume_for, recover_batch, recover_card, recover_inode, repair_video, scan_deleted,
+    verify_e01,
 };
 pub(crate) use join_audio::{JoinVideoArgs, join_video, measure_audio, split_ids};
 pub(crate) use media::{

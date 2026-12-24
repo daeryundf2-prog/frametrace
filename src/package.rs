@@ -988,6 +988,9 @@ fn recursive_package_dirs() -> &'static [&'static str] {
         "artifacts/thumbnails",
         "artifacts/carved",
         "artifacts/recovered",
+        // Deleted videos read out for review; of a memory card they are the
+        // only copy.
+        "artifacts/Recovery",
         // PR #6 merge: allocated videos extracted with their folder tree.
         "artifacts/extracted",
         "db/filesystem",

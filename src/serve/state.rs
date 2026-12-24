@@ -2,7 +2,7 @@
 
 use super::*;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum InputKind {
     Folder,
     E01,
@@ -29,8 +29,8 @@ impl InputKind {
             ],
             InputKind::E01Direct => &[
                 "케이스 준비",
-                "E01 메타데이터 (ewfinfo)",
-                "파일시스템 조사 (export 생략)",
+                "이미지 확인",
+                "파일 목록 읽기",
                 "논리 파일 색인",
                 "리뷰 생성",
             ],
@@ -206,6 +206,9 @@ pub(crate) struct JobState {
     /// not be confirmed as this E01's complete import. Nothing was deleted;
     /// `/api/reimport-raw` discards it and re-runs the same analysis.
     pub(crate) raw_reimport: Option<RawReimport>,
+    /// The case's memory card may hold deleted videos, but Windows lets only
+    /// an administrator read it: the examiner is asked.
+    pub(crate) card_needs_admin: bool,
     /// R11-S5: `reports/case-report.html` is known to be out of date — a
     /// failed finalize could not re-render it after taking its sign-off
     /// back, so the report on disk still names that unfinished sign-off.
@@ -412,6 +415,7 @@ impl JobState {
             launch_codes: Vec::new(),
             conn_limits: Arc::new(super::http::ConnLimits::default()),
             raw_reimport: None,
+            card_needs_admin: false,
             report_stale: false,
             finalize_incomplete: None,
             finalize_recovered: None,

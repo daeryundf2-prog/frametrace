@@ -108,7 +108,7 @@ fn marks_queue_durably_during_hash_and_apply_after() {
     let job = job_for(&case_dir);
     run_folder_enrichment(&state, &job, |_| Ok("ok".into()));
     assert_eq!(stored_ids(&case_dir), ["vid_000001"]);
-    assert_eq!(pending_marks_count(&case_dir), 0);
+    assert_eq!(pending_marks_count(&case_dir), Some(0));
     assert_eq!(state_lock(&state).phase, "review-ready");
     let _ = std::fs::remove_dir_all(&case_dir);
 }
@@ -158,7 +158,7 @@ fn marks_saved_during_every_phase_two_step_reach_review_ready() {
     let mut ids = stored_ids(&case_dir);
     ids.sort();
     assert_eq!(ids, ["vid_000001", "vid_000002", "vid_000003"]);
-    assert_eq!(pending_marks_count(&case_dir), 0);
+    assert_eq!(pending_marks_count(&case_dir), Some(0));
     let status: serde_json::Value = serde_json::from_str(&api_status(&state)).unwrap();
     assert_eq!(status["phase"], "review-ready");
     assert_eq!(status["busy"], false);
@@ -186,7 +186,7 @@ fn queued_marks_survive_a_cancelled_enrichment() {
         Err("사용자가 분석을 중단했습니다.".into())
     });
     assert_eq!(stored_ids(&case_dir), ["vid_000009"]);
-    assert_eq!(pending_marks_count(&case_dir), 0);
+    assert_eq!(pending_marks_count(&case_dir), Some(0));
     assert_eq!(state_lock(&state).phase, "review-partial");
     let _ = std::fs::remove_dir_all(&case_dir);
 }
@@ -198,6 +198,6 @@ fn foreign_case_marks_are_still_rejected_during_enrichment() {
     let response = import_as(&state, "vid_1", "FT-other");
     assert_eq!(response["ok"], false);
     assert!(stored_ids(&case_dir).is_empty());
-    assert_eq!(pending_marks_count(&case_dir), 0);
+    assert_eq!(pending_marks_count(&case_dir), Some(0));
     let _ = std::fs::remove_dir_all(&case_dir);
 }

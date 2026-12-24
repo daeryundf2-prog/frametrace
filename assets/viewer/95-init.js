@@ -28,7 +28,7 @@ async function viewerReloadBlocker() {
     try {
       const res = await fetch("/api/status", { cache: "no-store" });
       const st = res.ok ? await res.json() : null;
-      if (st && Number(st.pending_marks) === 0) {
+      if (st && st.pending_marks === 0) {
         queuedOnServer = 0;
         renderSaveState();
         return "";
@@ -189,7 +189,6 @@ if (!ftHosted) {
     });
   }
 }
-setupHeightSplitter();
 setupColumnSplitter();
 setupGridDelegation();
 setupLayoutChrome();
@@ -235,6 +234,13 @@ FTViewer._attach({
   getLocale: () => state.locale,
   syncTheme: syncThemeBtn,
   focus: viewerFocus,
+  showFilter(chip) {
+    if (!PRESET_CHIPS.some(([value]) => value === chip)) return false;
+    clearAllFilters();
+    applyPresetChip(chip);
+    render();
+    return true;
+  },
   summary: viewerSummary,
   saveState: () => (saveStateEl && saveStateEl.dataset.state) || null,
   // The save contract (budgets: hard / patient / default) is viewerSave's

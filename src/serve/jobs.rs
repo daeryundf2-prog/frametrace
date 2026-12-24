@@ -45,9 +45,18 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
             ))
         );
     }
-    if matches!(input_kind, InputKind::E01 | InputKind::E01Direct) {
+    // An image is read in place. Only the full export of an E01 to raw needs
+    // libewf; without it the image is read in place, too, and the log says so.
+    let image = input_kind != InputKind::Folder;
+    let raw_image = image
+        && !crate::ewf::is_ewf(&source_path)
+        && !super::system::is_e01_first_segment(&source_text);
+    let mut image_note = None;
+    let input_kind = if raw_image {
+        InputKind::E01Direct
+    } else if input_kind == InputKind::E01 {
         match super::system::tool_probe("ewfinfo", "-V") {
-            super::system::ToolProbe::Present => {}
+            super::system::ToolProbe::Present => InputKind::E01,
             // R6: a slow first start is not "not installed".
             super::system::ToolProbe::TimedOut => {
                 return api_err(&format!(
@@ -55,9 +64,16 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
                     crate::util::version_probe_timeout_secs()
                 ));
             }
-            _ => return "{\"ok\":false,\"error\":\"E01 처리에는 libewf 도구(ewfinfo/ewfverify/ewfexport)가 필요합니다. 도구를 설치한 뒤 다시 시도하십시오.\"}".to_string(),
+            _ => {
+                image_note = Some(
+                    "libewf 도구가 없어 raw로 추출하지 않고 E01을 바로 읽습니다 — 분석 결과는 같습니다.",
+                );
+                InputKind::E01Direct
+            }
         }
-    }
+    } else {
+        input_kind
+    };
     let with_hash = body_value(&request.body, "with_hash").as_deref() == Some("true");
     let with_ffprobe = body_value(&request.body, "with_ffprobe").as_deref() == Some("true");
     let with_deepfake = body_value(&request.body, "with_deepfake").as_deref() == Some("true");
@@ -73,7 +89,7 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
     let (case_dir, case_dir_warning) = match typed_case_dir {
         Some(dir) => (dir, None),
         None => {
-            let (dir, warning) = default_case_dir_checked();
+            let (dir, warning) = default_case_dir_checked(&source_path);
             match super::state::bind_path(&dir, super::http::reject_device_path) {
                 Ok(dir) => (dir, warning),
                 Err(reason) => return api_err(reason),
@@ -89,10 +105,15 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
         with_deepfake,
         with_audio,
         skip_e01_verify,
-        e01_direct,
+        e01_direct: input_kind == InputKind::E01Direct,
     };
     // Stats the source (canonicalize): done before the state lock.
     let volume_root = input_kind == InputKind::Folder && source_is_volume_root(&source_path);
+    let card_letter = volume_root
+        .then(|| super::cards::removable_root(&source_path))
+        .flatten();
+    // Read now, while it is certainly the card the examiner started with.
+    let card = card_letter.and_then(card_in);
     // P2: the pipeline's `busy` is a lease the worker thread owns, so a
     // panicking worker can never leave the workstation "busy" for good.
     let lease = {
@@ -110,7 +131,21 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
             Ok(lease) => lease,
             Err(err) => return api_err(&err),
         };
-        begin_pipeline_locked(&mut guard, &job, volume_root, case_dir_warning);
+        begin_pipeline_locked(
+            &mut guard,
+            &job,
+            volume_root && card_letter.is_none(),
+            case_dir_warning,
+        );
+        if let Some(note) = image_note {
+            guard.logs.push(note.to_string());
+        }
+        if card_letter.is_some() {
+            guard.logs.push(format!(
+                "메모리카드 전체({})를 검토 범위로 엽니다.",
+                source_path.display()
+            ));
+        }
         lease
     };
     let epoch = lease.epoch();
@@ -120,12 +155,14 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
     );
     record_recent_case(&case_dir, Some(source_path.as_path()));
     let worker_state = Arc::clone(state);
+    let case_of_card = case_dir.clone();
     let image_case =
         matches!(input_kind, InputKind::E01 | InputKind::E01Direct).then(|| case_dir.clone());
-    // Direct triage reads the E01 in place, so its hash check (ewfverify,
-    // done by import-e01 in the export pipeline) follows in the background.
-    let verify_e01 =
-        (input_kind == InputKind::E01Direct && !skip_e01_verify).then(|| source_path.clone());
+    // Direct triage reads the E01 in place, so its hash check (done by
+    // import-e01 in the export pipeline) follows in the background. A raw
+    // image stores no hash to compare with.
+    let verify_e01 = (input_kind == InputKind::E01Direct && !raw_image && !skip_e01_verify)
+        .then(|| source_path.clone());
     let spawned = thread::Builder::new()
         .name("ft-pipeline".into())
         .spawn(move || {
@@ -141,6 +178,9 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
             if let Some(case_dir) = image_case {
                 start_deleted_scan_after_review(&worker_state, &case_dir, verify_e01.as_deref());
             }
+            if let Some(card) = card {
+                start_card_recovery_after_review(&worker_state, &case_of_card, &card);
+            }
         });
     if spawned.is_err() {
         // The closure (and with it the lease) was dropped: `busy` is free.
@@ -151,7 +191,7 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
         }
         return "{\"ok\":false,\"error\":\"작업 스레드 시작 실패\"}".to_string();
     }
-    "{\"ok\":true}".to_string()
+    serde_json::json!({"ok": true, "case_dir": case_dir.display().to_string()}).to_string()
 }
 
 /// The state reset every pipeline run starts with (under the state lock,
@@ -172,6 +212,7 @@ fn begin_pipeline_locked(
     guard.error = None;
     guard.package_dir = None;
     guard.raw_reimport = None;
+    guard.card_needs_admin = false;
     if guard.case_dir.as_deref() != Some(job.case_dir.as_path()) {
         // R11-S5/S6: a finalize's leftovers belong to its own case (the
         // pipeline renders no report, so the same case keeps them).
@@ -362,21 +403,62 @@ pub(crate) fn temp_case_dir_warning(dir: &Path) -> String {
     )
 }
 
-/// The default case folder plus the temp-fallback warning, if any (P1).
-pub(crate) fn default_case_dir_checked() -> (PathBuf, Option<String>) {
+/// The folder new cases go into, and whether it is only the temp fallback.
+pub(crate) fn default_case_home() -> (PathBuf, bool) {
     let (root, temp_fallback) = default_case_root(
         cfg!(windows),
         &|name| std::env::var_os(name),
         &|path| path.is_dir(),
         &std::env::temp_dir(),
     );
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    let dir = root.join("FrameTrace").join(format!("case-{stamp}"));
+    (root.join("FrameTrace"), temp_fallback)
+}
+
+/// The default case folder of an analysis of `source` plus the
+/// temp-fallback warning, if any (P1).
+pub(crate) fn default_case_dir_checked(source: &Path) -> (PathBuf, Option<String>) {
+    let (home, temp_fallback) = default_case_home();
+    let name = case_folder_name(source, &crate::util::local_stamp());
+    // Never an existing folder: that would resume another analysis.
+    let dir = std::iter::once(home.join(&name))
+        .chain((2..).map(|n| home.join(format!("{name}-{n}"))))
+        .find(|dir| std::fs::symlink_metadata(dir).is_err())
+        .unwrap_or_else(|| home.join(&name));
     let warning = temp_fallback.then(|| temp_case_dir_warning(&dir));
     (dir, warning)
+}
+
+/// `BLACKBOX 2026-12-22 201036`: what was analysed and when, so a case is
+/// recognised in the list and in Explorer. Only characters that are plain
+/// in a path, a command line and a URL are kept.
+pub(crate) fn case_folder_name(source: &Path, stamp: &str) -> String {
+    const MAX_CHARS: usize = 40;
+    let named = if source.is_file() {
+        source.file_stem()
+    } else {
+        source.file_name()
+    };
+    let raw = match named {
+        Some(name) => name.to_string_lossy().into_owned(),
+        // A drive root has no name: `E:\` → `E`.
+        None => source.to_string_lossy().into_owned(),
+    };
+    let plain: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || " -()".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(MAX_CHARS)
+        .collect();
+    match plain.trim_matches([' ', '_', '-']) {
+        "" => format!("case {stamp}"),
+        name if named.is_none() => format!("드라이브 {name} {stamp}"),
+        name => format!("{name} {stamp}"),
+    }
 }
 
 pub(crate) fn run_pipeline(state: SharedState, job: PipelineJob) {
@@ -463,21 +545,26 @@ pub(crate) fn run_e01_pipeline_with(state: SharedState, job: PipelineJob, exe: &
     }
 
     if job.e01_direct {
-        // Triage mode: a single inspect-e01 --filesystem run does ewfinfo
-        // metadata plus mmls/fls straight off the segment set — no raw
-        // export, so even a ~1 TB image is reviewable in minutes.
+        // Triage mode: one run reads the image's metadata and lists its
+        // files straight off the image — no raw export, so even a ~1 TB image is reviewable in minutes.
         set_step(&state, 1, StepStatus::Running);
-        match run_inspection_step(
-            &exe,
+        let ewf = crate::ewf::is_ewf(&job.source_path)
+            || super::system::is_e01_first_segment(&source_text);
+        let args: &[String] = if ewf {
             &[
                 "inspect-e01".into(),
                 case_text.clone(),
                 source_text.clone(),
                 "--filesystem".into(),
-            ],
-            &state,
-            2,
-        ) {
+            ]
+        } else {
+            &[
+                "inspect-image".into(),
+                case_text.clone(),
+                source_text.clone(),
+            ]
+        };
+        match run_inspection_step(&exe, args, &state, 2) {
             Ok(output) => {
                 log(&state, output);
                 set_step(&state, 1, StepStatus::Done);
@@ -1629,17 +1716,21 @@ pub(crate) fn verify_sources_with_exe(state: &SharedState, exe: &Path) -> String
 /// UX-06: runs as a background job. The response is immediate —
 /// `{ok:true, job:{kind, started_unix}}` — and progress, cancel and the
 /// final outcome travel through `/api/status` (`job_kind`, `job`).
-pub(crate) fn api_recover_deleted(state: &SharedState) -> String {
+/// For a case made from a memory card, `?admin=1` lets Windows ask for the
+/// rights to read the card; without it a refusal answers `needs_admin`.
+pub(crate) fn api_recover_deleted(request: &Request, state: &SharedState) -> String {
+    let admin = query_value(&request.query, "admin").as_deref() == Some("1");
     match std::env::current_exe() {
-        Ok(exe) => recover_deleted_with_exe(state, &exe),
+        Ok(exe) => recover_deleted_then_verify(state, &exe, None, admin),
         Err(err) => api_err(&err.to_string()),
     }
 }
 
 /// [`api_recover_deleted`] parameterised on the CLI executable (tests run
 /// a fake step binary).
+#[cfg(test)]
 pub(crate) fn recover_deleted_with_exe(state: &SharedState, exe: &Path) -> String {
-    recover_deleted_then_verify(state, exe, None)
+    recover_deleted_then_verify(state, exe, None, false)
 }
 
 /// [`recover_deleted_with_exe`]; with `verify_e01`, the E01 analysed in
@@ -1649,12 +1740,19 @@ pub(crate) fn recover_deleted_then_verify(
     state: &SharedState,
     exe: &Path,
     verify_e01: Option<&Path>,
+    admin: bool,
 ) -> String {
     let case_dir = state_lock(state).case_dir.clone();
     let Some(case_dir) = case_dir else {
         return "{\"ok\":false,\"error\":\"먼저 INPUT 분석을 실행하십시오.\"}".to_string();
     };
-    let Some((image_path, partition_offset)) = newest_tsk_inspection(&case_dir) else {
+    let inspected = newest_tsk_inspection(&case_dir);
+    if inspected.is_none()
+        && let Some(card) = crate::card_recovery::source_of(&case_dir)
+    {
+        return recover_card(state, exe, case_dir, &card, admin);
+    }
+    let Some((image_path, partition_offset)) = inspected else {
         return "{\"ok\":false,\"error\":\"파일시스템 조사 결과가 없습니다 — 먼저 E01/이미지 분석을 실행하십시오.\"}"
             .to_string();
     };
@@ -1667,7 +1765,7 @@ pub(crate) fn recover_deleted_then_verify(
             case_text,
             e01.to_string_lossy().to_string(),
         ],
-        start_log: "E01 해시 검증 중(ewfverify) — 이미지 전체를 읽어 수집 당시 해시와 비교합니다. 그동안 뷰어를 계속 쓸 수 있습니다.",
+        start_log: "E01 해시 검증 중 — 이미지 전체를 읽어 수집 당시 해시와 비교합니다. 그동안 뷰어를 계속 쓸 수 있습니다.",
         failed_warning: "E01 해시 검증 실패 — 이미지가 수집 당시와 다를 수 있습니다. 검증 로그(evidence/logs/e01-verify-*.txt)를 확인하십시오",
     });
     start_case_job(
@@ -1686,6 +1784,141 @@ pub(crate) fn recover_deleted_then_verify(
             then,
         },
     )
+}
+
+/// `POST /api/client-summary` `{at, clock_offset, minutes}`: writes the
+/// one-page summary for the client ([`crate::client_summary`]) and answers
+/// `{ok, url}` with its place under `/case/`.
+pub(crate) fn api_client_summary(request: &Request, state: &SharedState) -> String {
+    let Some(case_dir) = state_lock(state).case_dir.clone() else {
+        return api_err("먼저 케이스를 열거나 분석을 실행하십시오.");
+    };
+    let number = |name: &str, default: i64| match body_value(&request.body, name) {
+        None => Ok(default),
+        Some(text) => text
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| "숫자를 확인하십시오".to_string()),
+    };
+    let written = number("clock_offset", 0)
+        .and_then(|offset| Ok((offset, number("minutes", 30)?)))
+        .and_then(|(offset, minutes)| {
+            let at = body_value(&request.body, "at").unwrap_or_default();
+            crate::client_summary::Moment::parse(&at, offset, minutes)
+        })
+        .and_then(|moment| crate::client_summary::write(&case_dir, &moment));
+    match written {
+        Ok(path) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            serde_json::json!({"ok": true, "url": format!("exports/{name}")}).to_string()
+        }
+        Err(err) => api_err(&err),
+    }
+}
+
+/// The card in drive `letter`, as the case remembers it.
+#[cfg(windows)]
+fn card_in(letter: char) -> Option<crate::card_recovery::CardSource> {
+    crate::card_recovery::CardSource::volume(letter).ok()
+}
+
+#[cfg(not(windows))]
+fn card_in(_letter: char) -> Option<crate::card_recovery::CardSource> {
+    None
+}
+
+/// Whether the card can be read below its file system without administrator
+/// rights (tried now: Windows decides per device).
+#[cfg(windows)]
+fn card_needs_admin(card: &crate::card_recovery::CardSource) -> bool {
+    crate::volume::open_volume(card.letter)
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+#[cfg(not(windows))]
+fn card_needs_admin(_card: &crate::card_recovery::CardSource) -> bool {
+    false
+}
+
+/// Finds the deleted videos of the case's memory card and reads them out.
+fn recover_card(
+    state: &SharedState,
+    exe: &Path,
+    case_dir: PathBuf,
+    card: &crate::card_recovery::CardSource,
+    admin: bool,
+) -> String {
+    let present = match card.find(false) {
+        Ok(present) => present,
+        Err(err) => return api_err(&err),
+    };
+    if !admin && card_needs_admin(&present) {
+        state_lock(state).card_needs_admin = true;
+        return serde_json::json!({
+            "ok": false,
+            "needs_admin": true,
+            "error": crate::card_recovery::NEEDS_ADMIN,
+        })
+        .to_string();
+    }
+    let mut args = vec![
+        "recover-card".to_string(),
+        case_dir.to_string_lossy().to_string(),
+    ];
+    if admin {
+        args.push("--admin".into());
+    }
+    let response = start_case_job(
+        state,
+        exe,
+        CaseJobSpec {
+            kind: "recover-deleted",
+            stage_label: "삭제 영상 찾기",
+            case_dir,
+            main_args: args,
+            start_log: format!(
+                "삭제 영상 찾는 중… {} — 찾은 영상은 케이스로 꺼냅니다. 끝날 때까지 카드를 빼지 마십시오. 그동안 뷰어를 계속 쓸 수 있습니다",
+                present.describe()
+            ),
+            done_log: "삭제 영상 찾기 완료 — 꺼낸 영상은 카드를 뺀 뒤에도 볼 수 있습니다. 뷰어를 새로 고치면 삭제 영상 후보가 보입니다.",
+            then: None,
+        },
+    );
+    if response.contains("\"ok\":true") {
+        state_lock(state).card_needs_admin = false;
+    }
+    response
+}
+
+/// After a memory card was analysed: remember which card it was and look
+/// for its deleted videos. Where Windows wants an administrator the
+/// examiner is asked first (`card_needs_admin` in the status).
+fn start_card_recovery_after_review(
+    state: &SharedState,
+    case_dir: &Path,
+    card: &crate::card_recovery::CardSource,
+) {
+    // Also after an incomplete analysis: the jobs menu can go on from there.
+    let recorded = crate::card_recovery::record_source(case_dir, &card.clone().with_recordings());
+    {
+        let guard = state_lock(state);
+        if guard.phase != "review-ready" || guard.case_dir.as_deref() != Some(case_dir) {
+            return;
+        }
+    }
+    let started = recorded
+        .and_then(|()| std::env::current_exe().map_err(|err| err.to_string()))
+        .map(|exe| recover_card(state, &exe, case_dir.to_path_buf(), card, false));
+    let failure = match started {
+        Err(err) => err,
+        Ok(answer) if answer.contains("\"ok\":true") || answer.contains("\"needs_admin\":true") => {
+            return;
+        }
+        Ok(answer) => answer,
+    };
+    state_lock(state).logs.push(format!(
+        "카드에서 삭제 영상 찾기를 시작하지 못했습니다 — 작업 메뉴의 '삭제 영상 찾기'로 다시 시도하십시오: {failure}"
+    ));
 }
 
 /// After an E01/image analysis reached the review: start the deleted-video
@@ -1707,7 +1940,7 @@ pub(crate) fn start_deleted_scan_after_review(
         return;
     }
     let response = match std::env::current_exe() {
-        Ok(exe) => recover_deleted_then_verify(state, &exe, verify_e01),
+        Ok(exe) => recover_deleted_then_verify(state, &exe, verify_e01, false),
         Err(err) => api_err(&err.to_string()),
     };
     if !response.contains("\"ok\":true") {

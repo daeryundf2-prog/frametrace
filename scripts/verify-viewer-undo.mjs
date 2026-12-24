@@ -101,7 +101,18 @@ try {
   await page.keyboard.press('1');
   await page.keyboard.press('k');
   await page.locator('#evidenceNote').fill('keep this note');
+  // A render while the examiner types keeps the field: caret, text and the
+  // next key stay in the note, never a mark.
+  await page.locator('#evidenceNote').evaluate((el) => { el.focus(); el.setSelectionRange(4, 4); el.dataset.same = '1'; });
+  await page.evaluate(() => { const s = document.getElementById('groupBy'); s.value = 'kind'; s.dispatchEvent(new Event('change', { bubbles: true })); s.value = 'none'; s.dispatchEvent(new Event('change', { bubbles: true })); });
+  await page.waitForTimeout(150);
+  const typing = await page.evaluate(() => { const el = document.activeElement; return { id: el?.id, same: el?.dataset.same, caret: el?.selectionStart }; });
+  check('a render keeps the note field, its focus and caret', typing.id === 'evidenceNote' && typing.same === '1' && typing.caret === 4, JSON.stringify(typing));
+  await page.keyboard.press('2');
+  check('the next key goes into the note', (await page.locator('#evidenceNote').inputValue()) === 'keep2 this note', await page.locator('#evidenceNote').inputValue());
+  await page.keyboard.press('Backspace');
   await page.locator('#evidenceNote').evaluate((el) => el.blur());
+  await page.locator('#btnDetails').click(); // the tag buttons sit in the details
   const tagName = await page.locator('.tag-btn').first().getAttribute('data-preset-tag');
   await page.locator('.tag-btn').first().click();
   await page.evaluate(() => document.activeElement?.blur());
@@ -253,6 +264,7 @@ async function runChangedElsewhereCheck(browser) {
   await page.locator('#btnTagMenu').click();
   await page.locator(`#tagMenuList [data-tag="${presets[0]}"]`).click();
   await page.keyboard.press('Escape').catch(() => {});
+  await page.locator('#btnDetails').click();
   await page.locator(`.tag-btn[data-preset-tag="${presets[1]}"]`).click(); // unjournaled
   await page.waitForTimeout(250); // requestRender paints on the next frame
   await page.evaluate(() => document.activeElement?.blur());
