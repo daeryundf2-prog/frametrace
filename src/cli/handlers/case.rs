@@ -650,7 +650,7 @@ pub(crate) fn signoff_content_json_from(
         .map(|mark| {
             let (range_in, range_out) = mark.range.map_or((None, None), |r| (r.start, r.end));
             format!(
-                "{{\"id\":\"{}\",\"status\":\"{}\",\"marked_unix\":{},\"examiner\":{},\"note\":{},\"range_in\":{},\"range_out\":{}}}",
+                "{{\"id\":\"{}\",\"status\":\"{}\",\"marked_unix\":{},\"examiner\":{},\"note\":{},\"range_in\":{},\"range_out\":{}{}}}",
                 crate::util::json_escape(&mark.record_id),
                 crate::util::json_escape(&mark.status),
                 mark.marked_unix,
@@ -664,6 +664,11 @@ pub(crate) fn signoff_content_json_from(
                     .unwrap_or_else(|| "null".to_string()),
                 number(range_in),
                 number(range_out),
+                // Only when recorded: earlier sign-offs keep their digest.
+                mark.range
+                    .and_then(|range| range.clock)
+                    .map(|clock| format!(",\"range_clock\":\"{}\"", clock.as_str()))
+                    .unwrap_or_default(),
             )
         })
         .collect::<Vec<_>>()
@@ -712,8 +717,11 @@ pub(crate) fn report_annotations_json(
         .map(|mark| {
             let range = mark.range.and_then(|span| {
                 let (start, end) = (finite(span.start), finite(span.end));
-                (start.is_some() || end.is_some())
-                    .then(|| serde_json::json!({"in": start, "out": end}))
+                (start.is_some() || end.is_some()).then_some(case_db::RangeSpan {
+                    start,
+                    end,
+                    ..span
+                })
             });
             serde_json::json!({
                 "id": mark.record_id,
@@ -1656,23 +1664,10 @@ fn collect_index_videos(index_json: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Absolute paths of every generated review proxy under
-/// artifacts/proxies, as a JSON array literal for the data bundle.
+/// Every generated review proxy, as a JSON array literal for the data bundle.
 fn collect_proxies_json(case_dir: &Path) -> String {
-    let mut paths: Vec<String> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(case_dir.join("artifacts/proxies")) {
-        for entry in entries.flatten() {
-            // Canonicalize so the bundle carries absolute paths — a
-            // relative case_dir arg would otherwise produce file://-broken
-            // relative URLs in the standalone viewer.
-            let path = crate::audit::canonical_or_original(&entry.path());
-            if path.extension().and_then(|ext| ext.to_str()) == Some("mp4") {
-                paths.push(crate::audit::path_string(&path));
-            }
-        }
-    }
-    paths.sort();
-    serde_json::to_string(&paths).unwrap_or_else(|_| "[]".to_string())
+    serde_json::to_string(&crate::artifacts::proxy_listing(case_dir))
+        .unwrap_or_else(|_| "[]".to_string())
 }
 
 /// Generates proxies for every record the viewer can list but a browser
@@ -1949,6 +1944,7 @@ mod annotation_json_tests {
                     range: Some(RangeSpan {
                         start: Some(1.5),
                         end: Some(4.0),
+                        clock: None,
                     }),
                 },
                 ReviewMarkRow {
@@ -2022,6 +2018,7 @@ mod annotation_json_tests {
             range: Some(RangeSpan {
                 start: Some(2.0),
                 end: None,
+                clock: None,
             }),
             ..rows[1].clone()
         };

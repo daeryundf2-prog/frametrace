@@ -685,16 +685,7 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
     }
     // Proxies already on disk so the viewer can prefer them for
     // browser-unplayable containers without a redundant generate pass.
-    let mut proxies: Vec<serde_json::Value> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(case_dir.join("artifacts/proxies")) {
-        for entry in entries.flatten() {
-            let path = crate::audit::canonical_or_original(&entry.path());
-            if path.extension().and_then(|e| e.to_str()) == Some("mp4") {
-                proxies.push(serde_json::Value::String(crate::audit::path_string(&path)));
-            }
-        }
-    }
-    proxies.sort_by(|a, b| a.as_str().unwrap_or("").cmp(b.as_str().unwrap_or("")));
+    let proxies = crate::artifacts::proxy_listing(&case_dir);
     // `{marks, tags, revisions, writers}` — the object make-review embeds
     // plus `writers` (which window wrote each current revision, §10.2). A
     // read failure is reported inside the object (empty lists plus
@@ -850,26 +841,17 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
 /// when `hash8` is that record's source path hash (the canonical spelling
 /// the proxy generator hashed, or the spelling as logged); a pre-D5
 /// `<sanitized id or path>_proxy_*.mp4` has no hash and matches by name
-/// as before. First match in name order wins. Runs outside the state lock.
+/// as before. The newest match wins. Runs outside the state lock.
 pub(crate) fn record_proxy_paths(
     case_dir: &Path,
     index: Option<&serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut out = serde_json::Map::new();
     let dir = case_dir.join("artifacts/proxies");
-    let mut names: Vec<String> = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".mp4"))
-            .collect(),
-        Err(_) => return out,
-    };
+    let names = crate::artifacts::proxy_names(case_dir);
     if names.is_empty() {
         return out;
     }
-    names.sort();
     // stem (sanitized id) → [(hash8, name)] for D5 names; legacy prefix →
     // first name.
     let mut fresh: HashMap<String, Vec<(String, String)>> = HashMap::new();

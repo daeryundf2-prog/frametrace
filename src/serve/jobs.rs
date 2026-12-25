@@ -1100,6 +1100,8 @@ pub(crate) const PARTIAL_EXIT_CODE: i32 = 5;
 pub(crate) struct StepRun {
     pub(crate) output: String,
     pub(crate) partial: bool,
+    /// What the child printed as step warnings (also raised on the job).
+    pub(crate) warnings: Vec<String>,
 }
 
 /// Job warning for a step that ended with [`PARTIAL_EXIT_CODE`].
@@ -1290,7 +1292,7 @@ pub(crate) fn run_step_detailed_opts(
     // workstation — a job warning (status `warnings`, log), not just a
     // stderr line nobody sees in the windowed app. R7-S6: so is any
     // warning the child printed as a step warning.
-    for warning in key_warnings {
+    for warning in &key_warnings {
         let program = args.first().map(String::as_str).unwrap_or("command");
         report_process_warning(state, format!("{program}: {warning}"));
     }
@@ -1329,6 +1331,7 @@ pub(crate) fn run_step_detailed_opts(
     Ok(StepRun {
         output: text.trim_end().to_string(),
         partial,
+        warnings: key_warnings,
     })
 }
 

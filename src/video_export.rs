@@ -47,6 +47,9 @@ pub struct ExportOptions {
     pub format: ExportFormat,
     pub start_seconds: Option<f64>,
     pub duration_seconds: Option<f64>,
+    /// `start_seconds` was read off the review proxy, which begins at 0
+    /// even when the source's own times do not.
+    pub from_proxy: bool,
     pub output_path: Option<PathBuf>,
     pub timeout_secs: Option<u64>,
     pub burn_in: Option<BurnInSpec>,
@@ -63,6 +66,85 @@ pub struct ExportResult {
     pub source_path: PathBuf,
     pub output_path: PathBuf,
     pub format: ExportFormat,
+    /// Seconds at the end of the requested range for which the source has
+    /// no video (range past its end, sound running on, cut-off file).
+    pub missing_seconds: Option<f64>,
+    /// Seconds at its beginning that lie before the file's first picture.
+    pub missing_at_start_seconds: Option<f64>,
+    /// How the clip's pictures differ from the source's in that range;
+    /// `None` = they do not, or it could not be told.
+    pub picture_difference: Option<PictureCheck>,
+    /// The range was marked on a proxy, and these proxies show other
+    /// pictures at its times than the source (made before proxies kept
+    /// uneven intervals).
+    pub outdated_proxies: Vec<String>,
+    /// The newest proxy is one of them.
+    pub newest_proxy_outdated: bool,
+}
+
+/// The pictures of a clip against those of the source range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureCheck {
+    pub source: usize,
+    pub clip: usize,
+    /// The largest deviation of a picture's time, counted from the first
+    /// picture. `None` when the counts differ.
+    pub max_time_error: Option<f64>,
+}
+
+impl PictureCheck {
+    /// Same pictures, times within `slack` seconds.
+    fn same(&self, slack: f64) -> bool {
+        self.max_time_error.is_some_and(|error| error <= slack)
+    }
+}
+
+impl ExportResult {
+    /// What the examiner must know about the clip, one sentence each.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(missing) = self.missing_at_start_seconds {
+            out.push(format!(
+                "선택한 구간의 앞 {missing:.1}초는 영상이 시작되기 전이라 클립에 없습니다 — 이 파일의 시각은 0초에서 시작하지 않습니다 (export-log missing_at_start_seconds)"
+            ));
+        }
+        if let Some(missing) = self.missing_seconds {
+            out.push(format!(
+                "원본의 영상 프레임이 선택한 구간의 끝보다 {missing:.1}초 먼저 끝납니다 — 구간이 영상 끝을 지났거나, 소리만 더 길거나, 원본이 손상·잘린 경우입니다 (export-log missing_seconds)"
+            ));
+        }
+        if self.newest_proxy_outdated {
+            out.push(
+                "이 구간을 찍은 검토용 프록시는 장면의 시각이 원본과 다릅니다 — 구간이 다른 장면을 가리킬 수 있습니다. frametrace make-proxy <사건 폴더> <영상 ID>로 프록시를 다시 만들고, 뷰어를 새로 고친 뒤 구간을 다시 찍으십시오 (export-log outdated_proxies)"
+                    .to_string(),
+            );
+        } else if !self.outdated_proxies.is_empty() {
+            // A saved range does not tell which proxy it was marked on.
+            out.push(format!(
+                "장면의 시각이 원본과 다른 옛 프록시가 있습니다: {} — 이 구간을 프록시를 다시 만들기 전에 찍었다면 다른 장면을 가리킬 수 있으니 다시 찍으십시오. 그 뒤에 찍은 구간이면 맞습니다 (export-log outdated_proxies)",
+                self.outdated_proxies.join(", ")
+            ));
+        }
+        if let Some(check) = self.picture_difference {
+            let what = match check.max_time_error {
+                None => format!(
+                    "프레임 수가 다릅니다: 원본 구간 {}장, 클립 {}장",
+                    check.source, check.clip
+                ),
+                Some(error) => format!("프레임 시각이 원본과 최대 {error:.3}초 다릅니다"),
+            };
+            let why = match self.format {
+                ExportFormat::Avi => {
+                    "AVI는 고른 간격만 담을 수 있습니다. 원본 시각이 필요하면 MP4로 내보내십시오"
+                }
+                ExportFormat::Mp4 => "원본에 디코드되지 않는 프레임이 있을 수 있습니다",
+            };
+            out.push(format!(
+                "{what} — {why} (export-log source_pictures, clip_pictures)"
+            ));
+        }
+        out
+    }
 }
 
 pub fn export_video(
@@ -160,19 +242,39 @@ pub fn export_video(
     // version for a clip made with the old one.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let part = crate::join::pid_part_path(&output_path, std::process::id());
-    if let Err(err) = run_ffmpeg_export(
+    let clock = SourceClock::of(&source_path, options)?;
+    let timing = match options.format {
+        ExportFormat::Mp4 => crate::ffmpeg_encoders::source_timing_args(
+            &ffmpeg_version,
+            clock.time_base,
+            codecs.video,
+        )
+        .to_vec(),
+        // AVI stores one fixed interval and no times.
+        // (An audio encoder's start-up delay would move all but the first
+        // picture by one interval.)
+        ExportFormat::Avi => ["-avoid_negative_ts", "disabled"]
+            .map(str::to_string)
+            .to_vec(),
+    };
+    run_ffmpeg_export(
         &ffmpeg,
         case_dir,
         &source_path,
         &output_path,
         &part,
         options,
+        clock,
+        &timing,
         label_sha256,
         &codecs,
-    ) {
+    )
+    .inspect_err(|_| {
         let _ = crate::join::remove_file_retry(&part);
-        return Err(err);
-    }
+    })?;
+    let video_end = video_end_check(&source_path, options, clock);
+    let missing_seconds = video_end.unwrap_or(None);
+    let pictures = check_pictures(&source_path, &part, options, clock);
     match crate::join::publish_part_as(&part, &output_path) {
         Ok(true) => {}
         Ok(false) => {
@@ -187,6 +289,10 @@ pub fn export_video(
             return Err(err);
         }
     }
+    let proxies = options
+        .from_proxy
+        .then(|| outdated_proxies(case_dir, selector, &source_path, options, clock))
+        .flatten();
     write_export_log(
         case_dir,
         selector,
@@ -197,12 +303,24 @@ pub fn export_video(
         export_sha256.as_deref(),
         &codecs,
         &ffmpeg_version,
+        clock,
+        &timing,
+        video_end,
+        pictures,
+        proxies.as_ref(),
     )?;
 
+    let newest_proxy_outdated = proxies.as_ref().is_some_and(|proxies| proxies.newest);
     Ok(ExportResult {
         source_path,
         output_path,
         format: options.format,
+        missing_seconds,
+        missing_at_start_seconds: clock.before_file(options),
+        // Container ticks may round a time by a millisecond at each end.
+        picture_difference: pictures.filter(|check| !check.same(0.002)),
+        outdated_proxies: proxies.map_or_else(Vec::new, |proxies| proxies.names),
+        newest_proxy_outdated,
     })
 }
 
@@ -223,6 +341,300 @@ fn export_codecs(
     }
 }
 
+/// Puts a complete copy of `source` at `target`. A copy of another size (cut
+/// short by a kill) is replaced; other exports of the case may do the same
+/// at the same time.
+fn stage_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    let size = std::fs::metadata(source)?.len();
+    let complete = || std::fs::metadata(target).is_ok_and(|meta| meta.len() == size);
+    if complete() {
+        return Ok(());
+    }
+    let part = crate::join::pid_part_path(target, std::process::id());
+    let result = std::fs::copy(source, &part).and_then(|_| std::fs::rename(&part, target));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+        // Windows does not replace a file another export has open.
+        if complete() {
+            return Ok(());
+        }
+    }
+    result
+}
+
+/// How the times of a range relate to the source file.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SourceClock {
+    /// The file's own time of its first picture or sound; `None` = unknown.
+    file_start: Option<f64>,
+    /// What the range's times read there: the same in a player showing the
+    /// file itself, 0 for a proxy and for files only seen through one.
+    range_start: f64,
+    /// Seconds per tick of the source's picture times.
+    time_base: Option<(u32, u32)>,
+}
+
+impl SourceClock {
+    /// Refuses a range whose times cannot be placed in the file.
+    fn of(source: &Path, options: &ExportOptions) -> Result<Self, String> {
+        let probe = crate::ffprobe::probe(source);
+        let raw = probe.raw_json.as_deref().unwrap_or_default();
+        let file_start = serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|json| json["format"]["start_time"].as_str()?.parse::<f64>().ok())
+            .filter(|start| start.is_finite());
+        // Players show the times written in MP4 and Matroska/WebM files
+        // (a negative start as 0); other containers play as a proxy.
+        let played_directly = probe
+            .format_name
+            .as_deref()
+            .is_none_or(|name| name.contains("mp4") || name.contains("matroska"));
+        let own_times = played_directly && !options.from_proxy;
+        let has_range = options.start_seconds.is_some() || options.duration_seconds.is_some();
+        if own_times && has_range && file_start.is_none() {
+            return Err(format!(
+                "원본의 시작 시각을 확인할 수 없어 구간을 내보내지 않았습니다 — 구간이 다른 장면을 가리킬 수 있습니다 (ffprobe: {})",
+                probe.error.as_deref().unwrap_or("no start time").trim()
+            ));
+        }
+        Ok(Self {
+            file_start,
+            range_start: file_start.filter(|_| own_times).unwrap_or(0.0).max(0.0),
+            time_base: crate::ffprobe::video_time_base(raw),
+        })
+    }
+
+    /// How much of the range lies before the file begins.
+    fn before_file(self, options: &ExportOptions) -> Option<f64> {
+        let before = self.range_start - options.start_seconds?;
+        (before > 0.1).then_some(before)
+    }
+
+    /// `(start, end)` in seconds from the file's first picture or sound,
+    /// as ffmpeg counts them.
+    fn range(self, options: &ExportOptions) -> (Option<f64>, Option<f64>) {
+        let start = options.start_seconds.map(|start| start - self.range_start);
+        let end = options
+            .duration_seconds
+            .map(|duration| (start.unwrap_or(0.0) + duration).max(0.0));
+        (start.map(|start| start.max(0.0)), end)
+    }
+}
+
+/// Whether the source has video up to the end of the range: `Some(None)` =
+/// yes, `Some(Some(s))` = its video ends `s` seconds earlier, `None` = not
+/// checked (no end asked for, or ffprobe could not tell).
+fn video_end_check(
+    source: &Path,
+    options: &ExportOptions,
+    clock: SourceClock,
+) -> Option<Option<f64>> {
+    let (start, end) = clock.range(options);
+    let file_start = clock.file_start?;
+    let start = start.unwrap_or(0.0) + file_start;
+    let end = end? + file_start;
+    // Near the end first; the whole range only when nothing is found there
+    // (a cut-off file whose index points past its last byte).
+    let near = video_covered_until(source, file_start, start.max(end - 10.0), end + 2.0);
+    let covered = match near {
+        Some(until) if until >= end => near,
+        _ => video_covered_until(source, file_start, start, end + 60.0)
+            .into_iter()
+            .chain(near)
+            .reduce(f64::max),
+    }?;
+    // Half a second of slack: frame intervals and audio padding.
+    Some(Some(end - covered).filter(|missing| *missing > 0.5))
+}
+
+/// Where to begin reading for the pictures from `from` on. `None` = at the
+/// file's beginning: ffprobe asked to seek there skips the first pictures.
+fn seek_before(file_start: f64, from: f64) -> Option<f64> {
+    // A seek in MPEG-TS lands a little late.
+    Some(from - 2.0).filter(|seek| *seek > file_start + 8.0)
+}
+
+/// Until when the pictures stored between two file times last.
+fn video_covered_until(source: &Path, file_start: f64, from: f64, to: f64) -> Option<f64> {
+    stored_pictures(source, seek_before(file_start, from), Some(to))?
+        .into_iter()
+        .map(|(shown, lasts)| shown + lasts)
+        .reduce(f64::max)
+}
+
+/// `(time, duration)` of the pictures `video` stores (around `from`..`to`), in
+/// stored order. `None` when ffprobe fails or a picture has no time.
+fn stored_pictures(video: &Path, from: Option<f64>, to: Option<f64>) -> Option<Vec<(f64, f64)>> {
+    let ffprobe = resolve_tool_binary("ffprobe", &["ffprobe"]).ok()?;
+    let mut command = Command::new(ffprobe);
+    command
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-of",
+            "compact=p=0",
+        ])
+        .args([
+            "-show_entries",
+            "packet=pts_time,dts_time,duration_time,size,flags",
+        ]);
+    if from.is_some() || to.is_some() {
+        let time = |time: Option<f64>| time.map_or(String::new(), |time| format!("{time:.3}"));
+        command.args(["-read_intervals", &format!("{}%{}", time(from), time(to))]);
+    }
+    let output = crate::util::run_with_timeout(command.arg(video), Some(600)).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.contains("_time="))
+        .filter_map(|line| {
+            let field = |key: &str| {
+                line.split('|')
+                    .find_map(|field| field.strip_prefix(key)?.strip_prefix('='))
+            };
+            // Empty AVI chunks and pictures an edit list hides are not shown.
+            if field("size") == Some("0") || field("flags").is_some_and(|f| f.contains('D')) {
+                return None;
+            }
+            let seconds = |key| field(key)?.parse::<f64>().ok();
+            // AVI only has the decoding times.
+            let shown = seconds("pts_time").or_else(|| seconds("dts_time"));
+            Some(shown.map(|shown| (shown, seconds("duration_time").unwrap_or(0.0))))
+        })
+        .collect()
+}
+
+fn in_shown_order(pictures: Vec<(f64, f64)>) -> Vec<f64> {
+    let mut times: Vec<f64> = pictures.into_iter().map(|(shown, _)| shown).collect();
+    times.sort_unstable_by(f64::total_cmp);
+    times
+}
+
+/// File times of the pictures the source stores in the range.
+fn source_picture_times(
+    source: &Path,
+    options: &ExportOptions,
+    clock: SourceClock,
+) -> Option<Vec<f64>> {
+    let (start, end) = clock.range(options);
+    if start.is_none() && end.is_none() {
+        return Some(in_shown_order(stored_pictures(source, None, None)?));
+    }
+    let file_start = clock.file_start?;
+    let from = start.map_or(f64::NEG_INFINITY, |start| file_start + start - 0.0005);
+    let to = end.map(|end| file_start + end);
+    // Pictures are stored in decoding order: read past the end.
+    let mut times = in_shown_order(stored_pictures(
+        source,
+        seek_before(file_start, from),
+        to.map(|to| to + 2.0),
+    )?);
+    // ffprobe prints microseconds.
+    times.retain(|time| *time > from - 1e-6 && to.is_none_or(|to| *time < to - 1e-6));
+    Some(times)
+}
+
+/// The proxies of the record, newest first, that lack a picture of the
+/// source range at that picture's time.
+struct OutdatedProxies {
+    names: Vec<String>,
+    /// The newest proxy is one of them.
+    newest: bool,
+    /// Every proxy could be read; otherwise `names` may lack some.
+    complete: bool,
+}
+
+/// `None` when the source's pictures cannot be listed.
+fn outdated_proxies(
+    case_dir: &Path,
+    selector: &str,
+    source: &Path,
+    options: &ExportOptions,
+    clock: SourceClock,
+) -> Option<OutdatedProxies> {
+    let file_name = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    // One made with the source's times differs only where the source is
+    // damaged; making it again would change nothing.
+    let keep_times: std::collections::HashSet<String> =
+        crate::audit::read_lane_rows(&case_dir.join("artifacts/proxies/proxy-log.jsonl"))
+            .map(|lane| lane.usable_values())
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| {
+                entry["command_args"]
+                    .as_array()
+                    .is_some_and(|args| args.iter().any(|arg| arg == "-enc_time_base:v"))
+            })
+            .filter_map(|entry| file_name(Path::new(entry["output_path"].as_str()?)))
+            .collect();
+    let mut out = OutdatedProxies {
+        names: Vec::new(),
+        newest: false,
+        complete: true,
+    };
+    let mut wanted = None;
+    for (age, proxy) in crate::artifacts::existing_proxies(case_dir, selector)
+        .iter()
+        .enumerate()
+    {
+        let Some(name) = file_name(proxy).filter(|name| !keep_times.contains(name)) else {
+            continue;
+        };
+        let file_start = clock.file_start?;
+        let wanted = match &mut wanted {
+            Some(times) => times,
+            none => none.insert(source_picture_times(source, options, clock)?),
+        };
+        let Some(shown) = stored_pictures(proxy, None, None).map(in_shown_order) else {
+            out.complete = false;
+            continue;
+        };
+        // The proxy counts from the file's first picture or sound.
+        let differs = wanted.iter().any(|time| {
+            let time = time - file_start;
+            let next = shown.partition_point(|shown| *shown < time - 0.002);
+            shown.get(next).is_none_or(|shown| *shown > time + 0.002)
+        });
+        if differs {
+            out.newest |= age == 0;
+            out.names.push(name);
+        }
+    }
+    Some(out)
+}
+
+/// Compares the clip's pictures with those the source stores in the range.
+/// `None` when either cannot be listed.
+fn check_pictures(
+    source: &Path,
+    clip: &Path,
+    options: &ExportOptions,
+    clock: SourceClock,
+) -> Option<PictureCheck> {
+    let wanted = source_picture_times(source, options, clock)?;
+    let got = in_shown_order(stored_pictures(clip, None, None)?);
+    let max_time_error = (wanted.len() == got.len()).then(|| {
+        wanted
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| ((a - wanted[0]) - (b - got[0])).abs())
+            .fold(0.0, f64::max)
+    });
+    Some(PictureCheck {
+        source: wanted.len(),
+        clip: got.len(),
+        max_time_error,
+    })
+}
+
+/// Encodes the range into `write_path`.
 #[allow(clippy::too_many_arguments)]
 fn run_ffmpeg_export(
     ffmpeg: &str,
@@ -231,6 +643,8 @@ fn run_ffmpeg_export(
     output_path: &Path,
     write_path: &Path,
     options: &ExportOptions,
+    clock: SourceClock,
+    timing: &[String],
     source_sha256: Option<&str>,
     codecs: &crate::ffmpeg_encoders::CodecChoice,
 ) -> Result<(), String> {
@@ -239,13 +653,19 @@ fn run_ffmpeg_export(
         source_path,
         output_path,
         options,
+        clock,
+        timing,
         source_sha256,
         codecs,
     );
     // The container is named by `-f` (the `.part` name has no usable
     // extension); ffmpeg writes to the in-progress name.
     if let Some(last) = args.last_mut() {
-        *last = audit::path_string(write_path);
+        // Absolute: with a burn-in label ffmpeg runs in the clips folder.
+        *last = audit::path_string(
+            &std::path::absolute(write_path)
+                .map_err(|err| format!("failed to resolve the output path: {err}"))?,
+        );
     }
     let final_path = output_path;
     let output_path = write_path;
@@ -265,11 +685,8 @@ fn run_ffmpeg_export(
         if burn_in_font_available()
             && let Some(dir) = &clips_dir
         {
-            let font_dest = dir.join(BURN_IN_FONT_NAME);
-            if !font_dest.exists() {
-                std::fs::copy(BURN_IN_FONT_SOURCE, &font_dest)
-                    .map_err(|err| format!("failed to stage burn-in font: {err}"))?;
-            }
+            stage_file(Path::new(BURN_IN_FONT_SOURCE), &dir.join(BURN_IN_FONT_NAME))
+                .map_err(|err| format!("failed to stage burn-in font: {err}"))?;
         }
         clips_dir
     } else {
@@ -309,14 +726,33 @@ fn run_ffmpeg_export(
             output_path.display()
         ));
     }
+    // A range past the end of the footage: ffmpeg exits 0 with a container
+    // that holds no picture.
+    if encoded_frames(&output.stderr) == Some(0) {
+        let _ = std::fs::remove_file(output_path);
+        return Err(
+            "선택한 구간에 영상 프레임이 없습니다 — 시작 시각이 영상 끝을 지났는지 확인하십시오 (no video frame in the selected range)"
+                .to_string(),
+        );
+    }
     Ok(())
 }
 
+/// The video frame count of ffmpeg's last progress line (`frame=   90 …`).
+fn encoded_frames(stderr: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(stderr);
+    let (_, last) = text.rsplit_once("frame=")?;
+    last.split_whitespace().next()?.parse().ok()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ffmpeg_export_args(
     case_dir: &Path,
     source_path: &Path,
     output_path: &Path,
     options: &ExportOptions,
+    clock: SourceClock,
+    timing: &[String],
     source_sha256: Option<&str>,
     codecs: &crate::ffmpeg_encoders::CodecChoice,
 ) -> Vec<String> {
@@ -330,13 +766,23 @@ fn ffmpeg_export_args(
         "-i".to_string(),
         audit::path_string(source_path),
     ];
-    if let Some(start) = options.start_seconds {
+    let (start, end) = clock.range(options);
+    if let Some(start) = start {
+        // IN arrives in whole milliseconds, up to 0.5 ms after the frame it
+        // was set on (0.066733 → 0.067), and ffmpeg keeps only frames at or
+        // after `-ss`.
         args.push("-ss".to_string());
-        args.push(format!("{start:.3}"));
+        args.push(format!("{:.4}", (start - 0.0005).max(0.0)));
     }
-    if let Some(duration) = options.duration_seconds {
-        args.push("-t".to_string());
-        args.push(format!("{duration:.3}"));
+    let mut video_filters = Vec::new();
+    if let Some(end) = end {
+        // Not `-t`: ffmpeg counts that from the first frame it keeps, which
+        // moves the end of the clip whenever that is not exactly IN.
+        // `settb`: trim rounds the end to the source's ticks, which in AVI
+        // are whole pictures.
+        video_filters.push(format!("settb=1/90000,trim=end={end:.4}"));
+        args.push("-af".to_string());
+        args.push(format!("atrim=end={end:.4}"));
     }
     args.extend([
         "-map".to_string(),
@@ -350,18 +796,21 @@ fn ffmpeg_export_args(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        args.extend([
-            "-vf".to_string(),
-            burn_in_filter(
-                case_dir,
-                source_path,
-                burn_in,
-                Some(&label_name),
-                source_sha256,
-            ),
-        ]);
+        video_filters.push(burn_in_filter(
+            case_dir,
+            source_path,
+            burn_in,
+            Some(&label_name),
+            source_sha256,
+            clock.range_start,
+        ));
+    }
+    if !video_filters.is_empty() {
+        args.push("-vf".to_string());
+        args.push(video_filters.join(","));
     }
 
+    args.extend_from_slice(timing);
     match options.format {
         ExportFormat::Mp4 => {
             args.extend(codecs.video_args(crate::ffmpeg_encoders::Purpose::Export));
@@ -395,16 +844,13 @@ fn ffmpeg_export_args(
 
 /// The UTF-8 sidecar that carries the burn-in info line to drawtext's
 /// `textfile=` option. Sits next to the exported clip inside the case dir.
+///
+/// Named by a hash of the clip's name: the name goes into a filter option,
+/// where `'`, `:` or `%` of the clip's own name would break it.
 fn burn_in_label_path(output_path: &Path) -> PathBuf {
-    let mut name = output_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "clip".to_string());
-    name.push_str(".burn-in.txt");
-    output_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(name)
+    let name = output_path.file_name().unwrap_or_default();
+    let hash = crate::sha256::digest_bytes(name.as_encoded_bytes());
+    output_path.with_file_name(format!("{}.burn-in.txt", &hash[..16]))
 }
 
 /// The human-readable burn-in info line: optional exhibit label, case id,
@@ -462,6 +908,7 @@ fn burn_in_filter(
     spec: &BurnInSpec,
     label_file: Option<&str>,
     source_sha256: Option<&str>,
+    clock_offset: f64,
 ) -> String {
     // The font is staged next to the clip and referenced by basename —
     // absolute font paths inside filter options silently fail to load on
@@ -472,7 +919,8 @@ fn burn_in_filter(
         ""
     };
     let label_arg = match label_file {
-        Some(name) => format!("textfile='{}'", escape_drawtext(name)),
+        // The sidecar is examiner text, not a drawtext template.
+        Some(name) => format!("textfile='{}':expansion=none", escape_drawtext(name)),
         None => format!(
             "text='{}'",
             escape_drawtext(&burn_in_info_text(
@@ -485,7 +933,7 @@ fn burn_in_filter(
     };
     format!(
         "drawtext={label_arg}:x=12:y=10:fontsize=22:fontcolor=white:borderw=2:bordercolor=black@0.85{font_arg},\
-         drawtext=text='%{{pts\\:hms}}':x=12:y=h-th-12:fontsize=24:fontcolor=white:borderw=2:bordercolor=black@0.85{font_arg}"
+         drawtext=text='%{{pts\\:hms\\:{clock_offset:.3}}}':x=12:y=h-th-12:fontsize=24:fontcolor=white:borderw=2:bordercolor=black@0.85{font_arg}"
     )
 }
 
@@ -711,17 +1159,31 @@ fn write_export_log(
     source_export_sha256: Option<&str>,
     codecs: &crate::ffmpeg_encoders::CodecChoice,
     ffmpeg_version: &str,
+    clock: SourceClock,
+    timing: &[String],
+    video_end: Option<Option<f64>>,
+    pictures: Option<PictureCheck>,
+    proxies: Option<&OutdatedProxies>,
 ) -> Result<(), String> {
     let path = case_dir.join("artifacts/clips/export-log.jsonl");
     let exported_unix = now_unix()?;
     let output_sha256 = audit::digest_file(output_path)?;
-    let args = ffmpeg_export_args(case_dir, source_path, output_path, options, None, codecs);
+    let args = ffmpeg_export_args(
+        case_dir,
+        source_path,
+        output_path,
+        options,
+        clock,
+        timing,
+        None,
+        codecs,
+    );
     let source_hash_mismatch = match (source_index_sha256, source_export_sha256) {
         (Some(indexed), Some(live)) => Some(indexed != live),
         _ => None,
     };
     let line = format!(
-        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
+        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"source_start_seconds\":{},\"from_proxy\":{},\"range_end_checked\":{},\"missing_seconds\":{},\"missing_at_start_seconds\":{},\"source_pictures\":{},\"clip_pictures\":{},\"max_picture_time_error_seconds\":{},\"outdated_proxies\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
         exported_unix,
         json_escape(selector),
         json_escape(&source_path.to_string_lossy()),
@@ -735,6 +1197,18 @@ fn write_export_log(
         options.format.extension(),
         optional_f64(options.start_seconds),
         optional_f64(options.duration_seconds),
+        optional_f64(clock.file_start),
+        options.from_proxy,
+        video_end.is_some(),
+        optional_f64(video_end.flatten()),
+        optional_f64(clock.before_file(options)),
+        optional_count(pictures.map(|check| check.source)),
+        optional_count(pictures.map(|check| check.clip)),
+        optional_f64(pictures.and_then(|check| check.max_time_error)),
+        proxies.filter(|proxies| proxies.complete).map_or_else(
+            || "null".to_string(),
+            |proxies| audit::json_string_array(&proxies.names)
+        ),
         options
             .burn_in
             .as_ref()
@@ -745,6 +1219,10 @@ fn write_export_log(
         codecs.audit_fields()
     );
     audit::append_chained_jsonl(&path, &line)
+}
+
+fn optional_count(value: Option<usize>) -> String {
+    value.map_or_else(|| "null".to_string(), |value| value.to_string())
 }
 
 fn optional_f64(value: Option<f64>) -> String {
@@ -843,6 +1321,7 @@ mod tests {
             format: ExportFormat::Mp4,
             start_seconds: Some(1.0),
             duration_seconds: Some(2.0),
+            from_proxy: false,
             output_path: None,
             timeout_secs: None,
             burn_in: None,
@@ -853,6 +1332,8 @@ mod tests {
             Path::new("in.mp4"),
             Path::new("out.mp4"),
             &options,
+            super::SourceClock::default(),
+            &[],
             None,
             &crate::ffmpeg_encoders::CodecChoice::legacy_h264(),
         );
@@ -877,6 +1358,7 @@ mod tests {
             format: ExportFormat::Mp4,
             start_seconds: None,
             duration_seconds: None,
+            from_proxy: false,
             output_path: None,
             timeout_secs: None,
             burn_in: None,
@@ -892,6 +1374,11 @@ mod tests {
             None,
             &crate::ffmpeg_encoders::CodecChoice::legacy_h264(),
             "ffmpeg version OLD-BUILD-before-install",
+            super::SourceClock::default(),
+            &[],
+            None,
+            None,
+            None,
         )
         .unwrap();
         let log = std::fs::read_to_string(clips.join("export-log.jsonl")).unwrap();
@@ -914,6 +1401,7 @@ mod tests {
             format: ExportFormat::Mp4,
             start_seconds: None,
             duration_seconds: None,
+            from_proxy: false,
             output_path: None,
             timeout_secs: None,
             burn_in: None,
@@ -928,6 +1416,8 @@ mod tests {
                 Path::new("in.mp4"),
                 Path::new("out.mp4"),
                 options,
+                super::SourceClock::default(),
+                &[],
                 None,
                 &codecs,
             )
@@ -949,6 +1439,8 @@ mod tests {
                 Path::new("in.mp4"),
                 Path::new("out.mp4"),
                 &options,
+                super::SourceClock::default(),
+                &[],
                 None,
                 &enc::CodecChoice::legacy_h264(),
             )
@@ -1089,6 +1581,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A copy killed partway used to stay in the case for good, and every
+    /// later burn-in failed on it.
+    #[test]
+    fn a_torn_staged_file_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("frametrace-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (font, staged) = (dir.join("font.ttf"), dir.join("staged.ttf"));
+        std::fs::write(&font, b"whole font").unwrap();
+        std::fs::write(&staged, b"who").unwrap();
+        super::stage_file(&font, &staged).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"whole font");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no leftovers");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The label file is named inside a filter option, where `'` and `%`
+    /// of the clip's own name broke the export.
+    #[test]
+    fn burn_in_label_file_name_needs_no_escaping() {
+        let name = |clip: &str| {
+            let path = super::burn_in_label_path(&Path::new("clips").join(clip));
+            assert_eq!(path.parent(), Some(Path::new("clips")));
+            path.file_name().unwrap().to_str().unwrap().to_string()
+        };
+        // A backslash is part of a name only where it is not a separator.
+        let odd = name(if cfg!(windows) {
+            "50% '확인', a.mp4"
+        } else {
+            "50% '확인', a:b\\c.mp4"
+        });
+        assert!(
+            odd.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            "{odd}"
+        );
+        assert_ne!(name("가.mp4"), name("나.mp4"));
+    }
+
     #[test]
     fn burn_in_filter_stamps_label_hash_and_timecode() {
         let spec = super::BurnInSpec {
@@ -1100,12 +1631,23 @@ mod tests {
             &spec,
             Some("clip.burn-in.txt"),
             Some("0123456789abcdef"),
+            5.0,
         );
         assert!(filter.contains("drawtext"));
-        assert!(filter.contains("pts\\:hms"), "ms timecode: {filter}");
+        assert!(
+            filter.contains("pts\\:hms\\:5.000"),
+            "ms timecode: {filter}"
+        );
         assert!(
             filter.contains("textfile='clip.burn-in.txt'"),
             "label rides a UTF-8 sidecar so non-ASCII argv never mangles it: {filter}"
+        );
+        // "할인율 50%" in the label: with text expansion on, drawtext meets a
+        // stray `%` and draws nothing at all — no exhibit, case id or hash —
+        // while ffmpeg still exits 0.
+        assert!(
+            filter.contains("textfile='clip.burn-in.txt':expansion=none"),
+            "{filter}"
         );
         let info = super::burn_in_info_text(
             Path::new("."),

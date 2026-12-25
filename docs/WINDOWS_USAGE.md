@@ -225,6 +225,9 @@ Generate review artifacts:
 ```
 
 Default export, proxy, and thumbnail names are made unique when a file already exists. When `--output` is provided, FrameTrace refuses to overwrite an existing file.
+
+When a video has several proxies, the newest is used. Proxies made by earlier versions can show the pictures of variable-frame-rate footage at other times than the source; they are not remade automatically. Run `make-proxy` again for such a video, reload the viewer, and mark IN/OUT again. While such a proxy is in the case, exporting a range marked on a proxy prints a warning, also after the proxy was remade: a saved range does not record which proxy it was marked on. Ranges marked after the remake are right.
+
 The derived artifact logs include output SHA-256 values, FFmpeg version text, command arguments, and hash-chain fields so later report review can detect missing or reordered log entries.
 
 Carve contiguous video candidates from an acquired image file or raw export file:

@@ -156,6 +156,20 @@ struct FfprobeOutput {
     format: Option<FfprobeFormat>,
 }
 
+/// The time base (seconds per tick, as a fraction) of the first video
+/// stream in ffprobe's JSON.
+pub(crate) fn video_time_base(raw_json: &str) -> Option<(u32, u32)> {
+    let json: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let (num, den) = json["streams"]
+        .as_array()?
+        .iter()
+        .find(|stream| stream["codec_type"] == "video")?["time_base"]
+        .as_str()?
+        .split_once('/')?;
+    let base = (num.parse().ok()?, den.parse().ok()?);
+    (base.0 > 0 && base.1 > 0).then_some(base)
+}
+
 /// Parses ffprobe rational frame rates ("30000/1001", "25/1", "30"). `0/0`,
 /// zero, negative or non-finite values mean "unknown" and yield `None`.
 pub(crate) fn parse_frame_rate(text: &str) -> Option<f64> {

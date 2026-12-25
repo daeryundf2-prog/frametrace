@@ -1222,6 +1222,7 @@ mod tests {
                 range: range.map(|(start, end)| crate::case_db::RangeSpan {
                     start: Some(start),
                     end: Some(end),
+                    clock: Some(crate::case_db::RangeClock::Proxy),
                 }),
             }],
             &[crate::selection::TagEntry {
@@ -1318,7 +1319,8 @@ mod tests {
             merged.range,
             Some(crate::case_db::RangeSpan {
                 start: Some(1.5),
-                end: Some(4.0)
+                end: Some(4.0),
+                clock: Some(crate::case_db::RangeClock::Proxy),
             })
         );
         assert_eq!(tags_of(&target, "vid_000002"), ["보류", "사고"]);

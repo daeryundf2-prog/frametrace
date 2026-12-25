@@ -5,7 +5,7 @@ use crate::case_db;
 use crate::telemetry;
 use crate::tool_policy::require_case_output_path;
 use crate::transcode;
-use crate::util::json_escape;
+use crate::util::{json_escape, print_result_warning};
 use crate::validation::{self, ValidationOptions};
 use crate::video_export::{self, ExportOptions};
 use std::path::{Path, PathBuf};
@@ -127,11 +127,35 @@ fn export_dav_with(
         ),
     };
     let null = || "null".to_string();
+    // The ES fallback has no time table: say which rate its frames got, on
+    // what basis, and which recorded time the clip does not hold.
+    let es_timing = if method == "ffmpeg-dhav-demux" {
+        None
+    } else {
+        Some(crate::dav::es_timing(dav_file)?)
+    };
+    let seconds = |value: Option<f64>| value.map_or_else(null, |value| format!("{value:.3}"));
+    let es_frame_rate = es_timing.as_ref().map_or_else(null, |timing| {
+        format!(
+            "{{\"fps\":{:.3},\"basis\":\"{}\",\"clip_seconds\":{:.3},\"recorded_seconds\":{},\"missing_seconds\":{},\"clock_jumps\":{},\"largest_jump_seconds\":{}}}",
+            timing.fps,
+            if timing.estimated {
+                "estimated — usual interval of the DHAV frame counters, applied to every frame; not a measured rate"
+            } else {
+                "assumed — the frame counters give no rate; playback speed not verified"
+            },
+            timing.clip_seconds,
+            seconds(timing.recorded_seconds),
+            seconds(timing.missing_seconds()),
+            timing.clock_jumps,
+            timing.largest_jump_seconds,
+        )
+    });
     let frame_count_error = frame_count_error
         .map(|err| format!("\"{}\"", json_escape(&err)))
         .unwrap_or_else(null);
     let line = format!(
-        "{{\"schema_version\":1,\"event\":\"export-dav\",\"selector\":\"{}\",\"source_path\":\"{}\",\"format\":\"mp4\",\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"remux_method\":\"{}\",\"video_frames\":{},\"video_frames_by_channel\":{},\"audio_frames\":{},\"channel\":{},\"exported_video_frames\":{},\"exported_frames_note\":\"{}\",\"frame_count_error\":{},\"container_validation\":\"{}\"}}",
+        "{{\"schema_version\":1,\"event\":\"export-dav\",\"selector\":\"{}\",\"source_path\":\"{}\",\"format\":\"mp4\",\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"remux_method\":\"{}\",\"video_frames\":{},\"video_frames_by_channel\":{},\"audio_frames\":{},\"channel\":{},\"exported_video_frames\":{},\"exported_frames_note\":\"{}\",\"frame_count_error\":{},\"es_frame_rate\":{},\"container_validation\":\"{}\"}}",
         json_escape(stem),
         json_escape(&dav_file.to_string_lossy()),
         json_escape(&requested_raw.to_string_lossy()),
@@ -153,6 +177,7 @@ fn export_dav_with(
         exported_video_frames,
         json_escape(exported_note),
         frame_count_error,
+        es_frame_rate,
         json_escape(validation),
     );
     audit::append_chained_jsonl(&case_dir.join("artifacts/clips/export-log.jsonl"), &line)?;
@@ -168,6 +193,24 @@ fn export_dav_with(
             .map(|value| value.to_string())
             .unwrap_or_else(|| "-".to_string())
     );
+    if let Some(timing) = &es_timing {
+        println!(
+            "frame rate: {:.3} fps ({}) — 모든 프레임에 같은 간격을 매겼으며 원본의 시각이 아닙니다",
+            timing.fps,
+            if timing.estimated { "추정" } else { "가정" }
+        );
+        if timing.clock_jumps > 0 {
+            print_result_warning(&format!(
+                "프레임에 적힌 날짜가 {}번(가장 크게 {}초) 프레임 카운터와 맞지 않게 건너뜁니다 — 시계가 고쳐졌거나 녹화가 끊긴 것이며 둘을 구분할 수 없어, 이 시간은 녹화 시간에 넣지 않았습니다 (export-log es_frame_rate)",
+                timing.clock_jumps, timing.largest_jump_seconds
+            ));
+        }
+        if let Some(missing) = timing.missing_seconds() {
+            print_result_warning(&format!(
+                "녹화 시간보다 {missing:.1}초 짧습니다 — 녹화가 멈췄거나 프레임레이트가 바뀐 구간이 있어 실제보다 빠르게 재생될 수 있습니다 (export-log es_frame_rate)"
+            ));
+        }
+    }
     println!("output: {}", requested_raw.display());
     println!("output sha256: {output_sha256}");
     println!("note: keep the original DAV; field validation still requires real recorder samples.");
@@ -254,6 +297,9 @@ pub fn export_video(case_dir: &Path, selector: &str, options: ExportOptions) -> 
     println!("source: {}", result.source_path.display());
     println!("output: {}", result.output_path.display());
     println!("format: {}", result.format.extension());
+    for warning in result.warnings() {
+        print_result_warning(&warning);
+    }
     Ok(())
 }
 

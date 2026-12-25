@@ -50,6 +50,8 @@ pub struct SourceHistoryRow {
     pub new_range_in: Option<f64>,
     pub old_range_out: Option<f64>,
     pub new_range_out: Option<f64>,
+    pub old_range_clock: Option<String>,
+    pub new_range_clock: Option<String>,
     pub old_tags_json: Option<String>,
     pub new_tags_json: Option<String>,
     pub detail: Option<String>,
@@ -95,7 +97,7 @@ fn load_source_history(conn: &Connection) -> Result<Vec<SourceHistoryRow>, Strin
     if !table_exists(conn, "review_mark_history")? {
         return Ok(Vec::new());
     }
-    const COLUMNS: [&str; 22] = [
+    const COLUMNS: [&str; 24] = [
         "history_pk",
         "record_id",
         "action",
@@ -118,6 +120,8 @@ fn load_source_history(conn: &Connection) -> Result<Vec<SourceHistoryRow>, Strin
         "old_tags_json",
         "new_tags_json",
         "detail",
+        "old_range_clock",
+        "new_range_clock",
     ];
     let mut select = Vec::new();
     for column in COLUMNS {
@@ -157,6 +161,8 @@ fn load_source_history(conn: &Connection) -> Result<Vec<SourceHistoryRow>, Strin
                 old_tags_json: row.get(19)?,
                 new_tags_json: row.get(20)?,
                 detail: row.get(21)?,
+                old_range_clock: row.get(22)?,
+                new_range_clock: row.get(23)?,
             })
         })
         .map_err(|err| err.to_string())?;
@@ -216,6 +222,7 @@ struct TargetMark {
     note: Option<String>,
     range_in: Option<f64>,
     range_out: Option<f64>,
+    range_clock: Option<RangeClock>,
 }
 
 impl TargetMark {
@@ -229,13 +236,14 @@ impl TargetMark {
             note: mark.note.clone(),
             range_in,
             range_out,
+            range_clock: mark.range.and_then(|range| range.clock),
         }
     }
 }
 
 fn read_target_mark(tx: &Transaction<'_>, record_id: &str) -> Result<Option<TargetMark>, String> {
     tx.query_row(
-        "SELECT status, marked_unix, record_path, examiner, note, range_in, range_out FROM review_marks WHERE record_id = ?1",
+        "SELECT status, marked_unix, record_path, examiner, note, range_in, range_out, range_clock FROM review_marks WHERE record_id = ?1",
         [record_id],
         |row| {
             Ok(TargetMark {
@@ -246,6 +254,10 @@ fn read_target_mark(tx: &Transaction<'_>, record_id: &str) -> Result<Option<Targ
                 note: row.get(4)?,
                 range_in: row.get(5)?,
                 range_out: row.get(6)?,
+                range_clock: row
+                    .get::<_, Option<String>>(7)?
+                    .as_deref()
+                    .and_then(RangeClock::parse),
             })
         },
     )
@@ -418,7 +430,7 @@ fn merge_one_source(
                 None => {
                     let inserted = TargetMark::from_source(source_mark, &target.source_path);
                     tx.execute(
-                        "INSERT INTO review_marks (record_id, status, marked_unix, record_path, examiner, note, range_in, range_out) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        "INSERT INTO review_marks (record_id, status, marked_unix, record_path, examiner, note, range_in, range_out, range_clock) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                         params![
                             new_id,
                             inserted.status,
@@ -428,6 +440,7 @@ fn merge_one_source(
                             inserted.note,
                             inserted.range_in,
                             inserted.range_out,
+                            inserted.range_clock.map(RangeClock::as_str),
                         ],
                     )
                     .map_err(|err| format!("failed to insert merged review mark {new_id}: {err}"))?;
@@ -448,6 +461,7 @@ fn merge_one_source(
                         || existing.examiner != incoming.examiner
                         || existing.range_in != incoming.range_in
                         || existing.range_out != incoming.range_out
+                        || existing.range_clock != incoming.range_clock
                         || note_differs;
                     if let Some(note) = source_note.filter(|_| note_differs) {
                         let segment = merged_note_segment(&source.source_case, original_id, note);
@@ -525,8 +539,8 @@ fn merge_one_source(
                     old_status, new_status, old_marked_unix, new_marked_unix,
                     old_record_path, new_record_path, old_examiner, new_examiner,
                     old_note, new_note, old_range_in, new_range_in, old_range_out, new_range_out,
-                    old_tags_json, new_tags_json, detail
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                    old_tags_json, new_tags_json, detail, old_range_clock, new_range_clock
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
                 "#,
                 params![
                     new_id,
@@ -550,6 +564,8 @@ fn merge_one_source(
                     row.old_tags_json,
                     row.new_tags_json,
                     detail,
+                    row.old_range_clock,
+                    row.new_range_clock,
                 ],
             )
             .map_err(|err| format!("failed to copy merged mark history to {new_id}: {err}"))?;
@@ -581,8 +597,8 @@ fn merge_one_source(
                     old_status, new_status, old_marked_unix, new_marked_unix,
                     old_record_path, new_record_path, old_examiner, new_examiner,
                     old_note, new_note, old_range_in, new_range_in, old_range_out, new_range_out,
-                    old_tags_json, new_tags_json, detail
-                ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                    old_tags_json, new_tags_json, detail, old_range_clock, new_range_clock
+                ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
                 "#,
                 params![
                     new_id,
@@ -605,6 +621,8 @@ fn merge_one_source(
                     tag_change.and(old_tags_json.as_deref()),
                     tag_change.and(new_tags_json.as_deref()),
                     detail,
+                    old_mark.as_ref().and_then(|m| m.range_clock).map(RangeClock::as_str),
+                    new_mark.as_ref().and_then(|m| m.range_clock).map(RangeClock::as_str),
                 ],
             )
             .map_err(|err| format!("failed to record merge history for {new_id}: {err}"))?;
@@ -642,6 +660,7 @@ mod tests {
             range: Some(RangeSpan {
                 start: Some(1.5),
                 end: Some(4.0),
+                clock: Some(RangeClock::Proxy),
             }),
             ..Default::default()
         }

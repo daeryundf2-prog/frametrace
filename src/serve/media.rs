@@ -25,6 +25,10 @@ pub(crate) fn api_capture_frame(request: &Request, state: &SharedState) -> Strin
     if !time.is_empty() && !time.parse::<f64>().is_ok_and(|t| t.is_finite() && t >= 0.0) {
         return api_err("재생 시각 값이 올바르지 않습니다.");
     }
+    // Whether that position is the proxy's (from 0) or the file's own.
+    let clock = body_value(&request.body, "clock")
+        .and_then(|text| crate::case_db::RangeClock::parse(&text))
+        .map(crate::case_db::RangeClock::as_str);
     let image_b64 = body_value(&request.body, "image").unwrap_or_default();
     // The route's request cap is MAX_CAPTURE_FRAME_BODY (http.rs): a 4K
     // JPEG's base64 easily exceeds the generic 4 MiB MAX_BODY.
@@ -75,11 +79,12 @@ pub(crate) fn api_capture_frame(request: &Request, state: &SharedState) -> Strin
     let logged = audit::append_chained_jsonl(
         &case_dir.join("evidence/logs/capture-log.jsonl"),
         &format!(
-            "{{\"event\":\"frame-capture\",\"record_id\":{},\"output\":{},\"sha256\":{},\"video_time_seconds\":{},\"unix\":{stamp}}}",
+            "{{\"event\":\"frame-capture\",\"record_id\":{},\"output\":{},\"sha256\":{},\"video_time_seconds\":{},\"video_time_clock\":{},\"unix\":{stamp}}}",
             json_string(&id),
             json_string(&rel),
             json_string(&digest),
-            json_string(&time)
+            json_string(&time),
+            clock.map_or_else(|| "null".to_string(), json_string)
         ),
     );
     if let Err(err) = logged {
@@ -197,8 +202,10 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
         return api_err("증거번호(exhibit) 값이 올바르지 않습니다.");
     }
     let hash_source = body_value(&request.body, "hash_source").as_deref() == Some("true");
+    // The range was marked on the review proxy (it begins at 0).
+    let from_proxy = body_value(&request.body, "from_proxy").as_deref() == Some("true");
     let key = format!(
-        "{}\u{1f}{selector}\u{1f}{start:.3}\u{1f}{duration:.3}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}",
+        "{}\u{1f}{selector}\u{1f}{start:.3}\u{1f}{duration:.3}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}\u{1f}{from_proxy}",
         case_dir.display(),
         exhibit.as_deref().unwrap_or_default()
     );
@@ -288,6 +295,7 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
             sha256: None,
             size_bytes: None,
             error: None,
+            warnings: Vec::new(),
             cancel_requested: false,
             progress_path: None,
             expected_bytes: None,
@@ -322,6 +330,9 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     }
     if hash_source {
         args.push("--hash-source".into());
+    }
+    if from_proxy {
+        args.push("--from-proxy".into());
     }
     let worker_state = Arc::clone(state);
     let worker_exe = exe.to_path_buf();
@@ -428,11 +439,12 @@ fn run_clip_job(state: &SharedState, exe: &Path, id: &str, args: &[String]) {
         .find(|job| job.id == id)
         .map(|job| job.output.clone());
     let Some(output) = output else { return };
-    let result = run_step_cancellable(exe, args, &cancelled, state);
+    let result = super::jobs::run_step_detailed(exe, args, &cancelled, state);
     let finished = crate::util::now_unix().ok();
     let outcome = match result {
-        Ok(_) => match crate::audit::digest_file(&output) {
+        Ok(run) => match crate::audit::digest_file(&output) {
             Ok(digest) => Ok((
+                run.warnings,
                 digest,
                 std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0),
             )),
@@ -450,7 +462,8 @@ fn run_clip_job(state: &SharedState, exe: &Path, id: &str, args: &[String]) {
     if let Some(job) = guard.clip_jobs.iter_mut().find(|job| job.id == id) {
         job.finished_unix = finished;
         match outcome {
-            Ok((digest, size)) => {
+            Ok((warnings, digest, size)) => {
+                job.warnings = warnings;
                 log = Some(format!(
                     "클립 내보내기 완료: {} · SHA-256 {digest}",
                     job.rel_path
@@ -572,6 +585,7 @@ pub(crate) fn clip_job_json(job: &ClipJob) -> serde_json::Value {
         "sha256": job.sha256,
         "size_bytes": job.size_bytes,
         "error": job.error,
+        "warnings": job.warnings,
         "cancel_requested": job.cancel_requested,
     });
     if let (Some(join), Some(map)) = (job.join.as_ref(), value.as_object_mut()) {
@@ -900,6 +914,7 @@ pub(crate) fn join_with_exe(request: &Request, state: &SharedState, exe: &Path) 
             sha256: None,
             size_bytes: None,
             error: None,
+            warnings: Vec::new(),
             cancel_requested: false,
             progress_path: Some(temps.progress.clone()),
             expected_bytes,

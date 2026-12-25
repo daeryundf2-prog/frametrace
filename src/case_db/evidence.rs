@@ -6,6 +6,32 @@ pub(crate) fn stable_source_id(kind: &str, path: &str) -> String {
     format!("src_{}", &digest[..16])
 }
 
+/// What the player showed when a range was marked: the file itself (its own
+/// times) or its review proxy (always from 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RangeClock {
+    Source,
+    Proxy,
+}
+
+impl RangeClock {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Proxy => "proxy",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "source" => Some(Self::Source),
+            "proxy" => Some(Self::Proxy),
+            _ => None,
+        }
+    }
+}
+
 /// Examiner IN/OUT points in seconds. Either side may be unset. As a
 /// patch value, `{in: null, out: null}` clears a stored range.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -14,6 +40,24 @@ pub struct RangeSpan {
     pub start: Option<f64>,
     #[serde(rename = "out")]
     pub end: Option<f64>,
+    /// `None`: marked before this was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock: Option<RangeClock>,
+}
+
+impl RangeSpan {
+    /// The stored columns as a range; `None` when neither point is set.
+    pub(crate) fn from_columns(
+        start: Option<f64>,
+        end: Option<f64>,
+        clock: Option<&str>,
+    ) -> Option<Self> {
+        (start.is_some() || end.is_some()).then(|| Self {
+            start,
+            end,
+            clock: clock.and_then(RangeClock::parse),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
@@ -172,16 +216,20 @@ pub(crate) fn load_review_marks_from(
     } else {
         ("NULL", "NULL")
     };
+    let clock_col = if table_has_column(conn, "review_marks", "range_clock")? {
+        "range_clock"
+    } else {
+        "NULL"
+    };
     let sql = format!(
-        "SELECT record_id, status, marked_unix, record_path, examiner, {note_col}, {in_col}, {out_col} FROM review_marks ORDER BY record_id"
+        "SELECT record_id, status, marked_unix, record_path, examiner, {note_col}, {in_col}, {out_col}, {clock_col} FROM review_marks ORDER BY record_id"
     );
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|err| format!("failed to prepare review marks query: {err}"))?;
     let rows = stmt
         .query_map([], |row| {
-            let range_in: Option<f64> = row.get(6)?;
-            let range_out: Option<f64> = row.get(7)?;
+            let clock: Option<String> = row.get(8)?;
             Ok(ReviewMarkRow {
                 record_id: row.get(0)?,
                 status: row.get(1)?,
@@ -189,10 +237,7 @@ pub(crate) fn load_review_marks_from(
                 record_path: row.get(3)?,
                 examiner: row.get(4)?,
                 note: row.get(5)?,
-                range: (range_in.is_some() || range_out.is_some()).then_some(RangeSpan {
-                    start: range_in,
-                    end: range_out,
-                }),
+                range: RangeSpan::from_columns(row.get(6)?, row.get(7)?, clock.as_deref()),
             })
         })
         .map_err(|err| format!("failed to query review marks: {err}"))?;
@@ -225,6 +270,7 @@ mod range_tests {
         let span = RangeSpan {
             start: Some(1.25),
             end: Some(9.5),
+            clock: Some(RangeClock::Proxy),
         };
         patch_review_annotations(&dir, &[mark(Some(span))], &[], &[]).unwrap();
         assert_eq!(load_review_marks(&dir).unwrap()[0].range, Some(span));
@@ -235,6 +281,7 @@ mod range_tests {
         let clear = RangeSpan {
             start: None,
             end: None,
+            clock: None,
         };
         patch_review_annotations(&dir, &[mark(Some(clear))], &[], &[]).unwrap();
         assert_eq!(load_review_marks(&dir).unwrap()[0].range, None);

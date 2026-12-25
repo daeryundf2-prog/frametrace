@@ -278,6 +278,8 @@ pub(crate) struct ClipJob {
     pub(crate) sha256: Option<String>,
     pub(crate) size_bytes: Option<u64>,
     pub(crate) error: Option<String>,
+    /// What the export said about its result (shorter than asked, …).
+    pub(crate) warnings: Vec<String>,
     pub(crate) cancel_requested: bool,
     /// `{stage, done, total}` file the CLI writes (join only).
     pub(crate) progress_path: Option<PathBuf>,

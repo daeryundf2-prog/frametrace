@@ -81,6 +81,7 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
                         let options = crate::video_export::ExportOptions {
                             format: crate::video_export::ExportFormat::parse(format)?,
                             start_seconds: None,
+                            from_proxy: false,
                             duration_seconds: None,
                             output_path: Some(batch_output_path(
                                 case_dir,
@@ -94,6 +95,12 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
                         };
                         let selector = resolved.display().to_string();
                         let result = video_export::export_video(case_dir, &selector, &options)?;
+                        for warning in result.warnings() {
+                            crate::util::print_result_warning(&format!(
+                                "{}: {warning}",
+                                item.selector
+                            ));
+                        }
                         Ok(BatchOutcome {
                             selector: item.selector.clone(),
                             action,
@@ -632,7 +639,7 @@ pub fn export_marks(case_dir: &Path, output: Option<&Path>) -> Result<(), String
         .iter()
         .map(|mark| {
             format!(
-                "{{\"id\":\"{}\",\"status\":\"{}\",\"marked_unix\":{}{}{}}}",
+                "{{\"id\":\"{}\",\"status\":\"{}\",\"marked_unix\":{}{}{}{}}}",
                 crate::util::json_escape(&mark.record_id),
                 crate::util::json_escape(&mark.status),
                 mark.marked_unix,
@@ -643,6 +650,9 @@ pub fn export_marks(case_dir: &Path, output: Option<&Path>) -> Result<(), String
                 mark.note
                     .as_deref()
                     .map(|note| format!(",\"note\":\"{}\"", crate::util::json_escape(note)))
+                    .unwrap_or_default(),
+                mark.range
+                    .map(|range| format!(",\"range\":{}", serde_json::json!(range)))
                     .unwrap_or_default(),
             )
         })

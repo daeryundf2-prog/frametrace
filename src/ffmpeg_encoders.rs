@@ -1045,6 +1045,52 @@ pub fn output_frame(
     scaled_frame(width, height, max_width)
 }
 
+/// Whether the `-version` line is of an ffmpeg without `-fps_mode` and the
+/// `duration` option of the `setts` filter, which both came with 5.1.
+pub fn before_5_1(ffmpeg_version: &str) -> bool {
+    ffmpeg_version
+        .strip_prefix("ffmpeg version ")
+        .map(|rest| rest.trim_start_matches('n'))
+        .is_some_and(|rest| ["3.", "4.", "5.0"].iter().any(|old| rest.starts_with(old)))
+}
+
+/// ffmpeg arguments that give every picture of an MP4 its own source time.
+/// Left alone, ffmpeg puts them on an even grid (up to version 6 also
+/// doubling and dropping pictures of footage with uneven intervals).
+/// `time_base` = the source's ([`crate::ffprobe::video_time_base`]);
+/// `ffmpeg_version` = its `-version` line.
+pub fn source_timing_args(
+    ffmpeg_version: &str,
+    time_base: Option<(u32, u32)>,
+    video: VideoEncoder,
+) -> [String; 4] {
+    let (num, den) = match time_base.unwrap_or((1, 90_000)) {
+        // A cut need not fall on a coarse tick: divide it (exactly).
+        (1, den) if den < 10_000 => (1, den * 10_000u32.div_ceil(den)),
+        // Nanosecond ticks overflow MP4's 32-bit durations within seconds.
+        (num, den) if den / num > 1_000_000 => (1, 1_000_000),
+        base => base,
+    };
+    // MPEG-4 Part 2 has 16 bits for the ticks per second.
+    let (num, den) = if video == VideoEncoder::Mpeg4 && den > 65_535 {
+        (1, 60_000)
+    } else {
+        (num, den)
+    };
+    [
+        // `-vsync` is gone in current versions.
+        if before_5_1(ffmpeg_version) {
+            "-vsync"
+        } else {
+            "-fps_mode"
+        }
+        .to_string(),
+        "passthrough".to_string(),
+        "-enc_time_base:v".to_string(),
+        format!("{num}/{den}"),
+    ]
+}
+
 /// The display rotation (degrees) of the first video stream in ffprobe's
 /// `-show_streams` JSON: the display matrix side data (`side_data_list[]
 /// .rotation`, ffmpeg 5+) or, from older builds, `tags.rotate`. `None`
@@ -1265,6 +1311,28 @@ pub(crate) mod tests {
                 }
             }
             path.to_string_lossy().into_owned()
+        }
+    }
+
+    #[test]
+    fn source_timing_fits_encoder_and_version() {
+        use super::{VideoEncoder::*, source_timing_args};
+        let base = |version, base, video| source_timing_args(version, base, video).join(" ");
+        let new = "ffmpeg version 7.1 Copyright";
+        assert_eq!(
+            base(new, Some((1, 90_000)), Libx264),
+            "-fps_mode passthrough -enc_time_base:v 1/90000"
+        );
+        assert!(base(new, Some((1, 1000)), Libx264).ends_with(" 1/10000"));
+        assert!(base(new, Some((1001, 30_000)), Libx264).ends_with(" 1001/30000"));
+        assert!(base(new, Some((1, 1_000_000_000)), Libx264).ends_with(" 1/1000000"));
+        assert!(base(new, Some((1, 90_000)), Mpeg4).ends_with(" 1/60000"));
+        assert!(base(new, None, Libx264).ends_with(" 1/90000"));
+        for old in [
+            "ffmpeg version 4.4.2-0ubuntu0.22.04.1",
+            "ffmpeg version n5.0.1",
+        ] {
+            assert!(base(old, None, Libx264).starts_with("-vsync passthrough "));
         }
     }
 

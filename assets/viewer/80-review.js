@@ -220,7 +220,7 @@ function journalFieldValue(field, v) {
   if (field === "note") return String(v || "");
   if (field === "tags") return JSON.stringify(Array.isArray(v) ? v : []);
   if (field === "mark") return v && v.status ? String(v.status) : "";
-  if (field === "range") return v && (Number.isFinite(v.in) || Number.isFinite(v.out)) ? `${Number.isFinite(v.in) ? v.in : ""}|${Number.isFinite(v.out) ? v.out : ""}` : "";
+  if (field === "range") return v && (Number.isFinite(v.in) || Number.isFinite(v.out)) ? `${Number.isFinite(v.in) ? v.in : ""}|${Number.isFinite(v.out) ? v.out : ""}|${v.clock || ""}` : "";
   return JSON.stringify(v ?? null);
 }
 function journalExport() {
@@ -773,8 +773,8 @@ document.addEventListener("keydown", event => {
     case "0": markActive(null); break;
     case "ArrowLeft": skipVideo(-10); break;
     case "ArrowRight": skipVideo(10); break;
-    case ",": stepFrame(-1); break;
-    case ".": stepFrame(1); break;
+    case ",": stepFrame(-1, event.repeat); break;
+    case ".": stepFrame(1, event.repeat); break;
     case "J": shuttleKey(-1); break;
     case "K": shuttleKey(0); break;
     case "L": shuttleKey(1); break;
@@ -927,14 +927,22 @@ document.getElementById("btnRepair").addEventListener("click", async (ev) => {
 // trip — and store it as a hashed case artifact (artifacts/captures/).
 async function captureCurrentFrame(videoEl, recordId, btn) {
   if (!videoEl || !videoEl.videoWidth) { toast(t("toast.noVideo")); return; }
+  const record = recordById.get(recordId);
+  const clock = record && playsProxy(record) ? "proxy" : "source";
   const canvas = document.createElement("canvas");
-  canvas.width = videoEl.videoWidth;
-  canvas.height = videoEl.videoHeight;
-  canvas.getContext("2d").drawImage(videoEl, 0, 0);
+  let time = null;
+  await onShownPicture(videoEl, picture => {
+    if (picture === null) return;
+    time = picture;
+    canvas.width = videoEl.videoWidth;
+    canvas.height = videoEl.videoHeight;
+    canvas.getContext("2d").drawImage(videoEl, 0, 0);
+  });
+  if (time === null) { toast(t("toast.pictureUnknown")); return; }
   const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
   const b64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
   await withBusy(btn, async () => {
-    const data = await viewerPost("/api/capture-frame", { id: recordId, image: b64, time: videoEl.currentTime.toFixed(2) });
+    const data = await viewerPost("/api/capture-frame", { id: recordId, image: b64, time: time.toFixed(6), clock });
     if (!data.ok) throw new Error(data.error || "");
     toast(tf("toast.captureSaved", { path: data.path }));
   }, { fail: err => (err instanceof TypeError || err instanceof SyntaxError) ? t("toast.captureOffline") : tf("toast.captureFail", { err: err?.message || "" }) });
@@ -964,10 +972,30 @@ function setRangePoint(which) {
   if (refuseLockedEdit()) return; // R5 U1
   const video = currentVideo();
   const record = selectedRecord();
-  const now = video ? Number(video.currentTime) : NaN;
-  if (!video || !record || !Number.isFinite(now)) { toast(t("toast.pickEvidence")); return; }
-  const existing = state.ranges[record.id] || { in: null, out: null };
-  const range = { in: existing.in ?? null, out: existing.out ?? null };
+  if (!video || !record || !Number.isFinite(Number(video.currentTime))) { toast(t("toast.pickEvidence")); return; }
+  const shown = shownFrames.get(video);
+  const idle = !playerQueued && (!shown || !video.readyState);
+  if (idle) { storeRangePoint(which, record, Number(video.currentTime)); return; }
+  // IN is the start of the picture on screen, so the clip begins with it;
+  // OUT is the position inside the picture, so the clip still holds it.
+  onShownPicture(video, picture => {
+    if (picture === null) { toast(t("toast.pictureUnknown")); return; }
+    if (refuseLockedEdit()) return;
+    storeRangePoint(which, record, which === "in" ? picture : Math.max(Number(video.currentTime), picture + 0.002));
+  });
+}
+function storeRangePoint(which, record, now) {
+  // The range keeps the clock it was marked on: the file's own times, or
+  // those of the review proxy (always from 0). A range without one is from
+  // before this was recorded and is read as the file's own.
+  const clock = playsProxy(record) ? "proxy" : "source";
+  let existing = state.ranges[record.id] || { in: null, out: null };
+  const other = which === "in" ? existing.out : existing.in;
+  if (Number.isFinite(other) && (existing.clock || "source") !== clock) {
+    toast(t("toast.rangeOtherClock"));
+    existing = { in: null, out: null };
+  }
+  const range = { in: existing.in ?? null, out: existing.out ?? null, clock };
   if (which === "in") range.in = now; else range.out = now;
   if (Number.isFinite(range.in) && Number.isFinite(range.out) && range.out <= range.in) {
     toast(t("toast.outBeforeIn"));
@@ -993,6 +1021,7 @@ async function requestReviewProxy(record) {
   const data = await viewerPost("/api/proxy", { id: record.id, path: record.path || "" });
   if (!data.ok) throw new Error(data.error || "proxy failed");
   state.proxies[record.id] = data.path;
+  record.proxyPath = data.path;
   storageSet(PROXIES_KEY, state.proxies);
   mediaRenderedFor = null;
   render();
@@ -1154,6 +1183,7 @@ async function cancelExportJob(job, failKey) {
 }
 
 async function exportClip(btn, burn) {
+  await playerQueue; // an IN / OUT just asked for belongs to this range
   const record = selectedRecord();
   const range = rangeOf(record);
   if (!record || !range || !Number.isFinite(range.in) || !Number.isFinite(range.out) || range.out <= range.in) {
@@ -1165,11 +1195,13 @@ async function exportClip(btn, burn) {
     { name: "out", label: t("clip.out"), value: range.out.toFixed(3) }
   ];
   if (burn) fields.push({ name: "exhibit", label: t("clip.exhibitPrompt"), value: t("clip.exhibitDefault") });
-  const ans = await askDialog({ title: t(burn ? "toolbar.clipBurn" : "toolbar.clip"), message: t("clip.dlgMsg"), fields, ok: t("clip.go") });
+  const clockNote = range.clock === "proxy" ? t("clip.clockProxy") : range.clock ? "" : t("clip.clockUnknown");
+  const ans = await askDialog({ title: t(burn ? "toolbar.clipBurn" : "toolbar.clip"), message: [t("clip.dlgMsg"), clockNote].filter(Boolean).join("\n"), fields, ok: t("clip.go") });
   if (!ans) return;
   const tin = parseClipTime(ans.in), tout = parseClipTime(ans.out);
   if (!Number.isFinite(tin) || !Number.isFinite(tout) || tout <= tin) { toast(t("clip.badRange")); return; }
   const body = { id: record.id, path: record.path || "", start: tin.toFixed(3), duration: (tout - tin).toFixed(3) };
+  if (range.clock === "proxy") body.from_proxy = "true";
   if (burn) { body.burn_in = "true"; body.exhibit = (ans.exhibit || "").trim(); }
   await withBusy(btn, async () => {
     let data;
@@ -1201,7 +1233,8 @@ async function exportClip(btn, burn) {
         `${t("clip.out.path")}: ${full || "-"}`,
         job && job.size_bytes ? `${t("clip.size")}: ${fmtClipBytes(job.size_bytes)} (${Number(job.size_bytes).toLocaleString()} B)` : "",
         `SHA-256: ${sha || t("clip.noSha")}`,
-        burn && body.exhibit ? `${t("clip.exhibit")}: ${body.exhibit}` : ""
+        burn && body.exhibit ? `${t("clip.exhibit")}: ${body.exhibit}` : "",
+        ...((job && job.warnings) || []).map(text => `${t("clip.warning")}: ${text}`)
       ].filter(Boolean).join("\n"),
       single: true
     });
