@@ -289,6 +289,11 @@ pub fn export_video(case_dir: &Path, selector: &str, options: ExportOptions) -> 
     println!("source: {}", result.source_path.display());
     println!("output: {}", result.output_path.display());
     println!("format: {}", result.format.extension());
+    if let Some(missing) = result.missing_at_start_seconds {
+        println!(
+            "warning: 선택한 구간의 앞 {missing:.1}초는 영상이 시작되기 전이라 클립에 없습니다 — 이 파일의 시각은 0초에서 시작하지 않습니다 (export-log missing_at_start_seconds)"
+        );
+    }
     if let Some(missing) = result.missing_seconds {
         println!(
             "warning: 원본의 영상 프레임이 선택한 구간의 끝보다 {missing:.1}초 먼저 끝납니다 — 구간이 영상 끝을 지났거나, 소리만 더 길거나, 원본이 손상·잘린 경우입니다 (export-log missing_seconds)"

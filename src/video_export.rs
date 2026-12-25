@@ -69,6 +69,8 @@ pub struct ExportResult {
     /// Seconds at the end of the requested range for which the source has
     /// no video (range past its end, sound running on, cut-off file).
     pub missing_seconds: Option<f64>,
+    /// Seconds at its beginning that lie before the file's first picture.
+    pub missing_at_start_seconds: Option<f64>,
 }
 
 pub fn export_video(
@@ -216,6 +218,7 @@ pub fn export_video(
         output_path,
         format: options.format,
         missing_seconds,
+        missing_at_start_seconds: clock.before_file(options),
     })
 }
 
@@ -268,6 +271,12 @@ impl SourceClock {
                 0.0
             },
         }
+    }
+
+    /// How much of the range lies before the file begins.
+    fn before_file(self, options: &ExportOptions) -> Option<f64> {
+        let before = self.range_start - options.start_seconds?;
+        (before > 0.1).then_some(before)
     }
 
     /// `(start, end)` in seconds from the file's first picture or sound,
@@ -871,7 +880,7 @@ fn write_export_log(
         _ => None,
     };
     let line = format!(
-        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"source_start_seconds\":{},\"from_proxy\":{},\"range_end_checked\":{},\"missing_seconds\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
+        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"source_start_seconds\":{},\"from_proxy\":{},\"range_end_checked\":{},\"missing_seconds\":{},\"missing_at_start_seconds\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
         exported_unix,
         json_escape(selector),
         json_escape(&source_path.to_string_lossy()),
@@ -889,6 +898,7 @@ fn write_export_log(
         options.from_proxy,
         video_end.is_some(),
         optional_f64(video_end.flatten()),
+        optional_f64(clock.before_file(options)),
         options
             .burn_in
             .as_ref()

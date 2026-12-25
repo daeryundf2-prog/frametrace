@@ -497,3 +497,75 @@ fn linked_folders_that_are_only_read_do_not_block_the_case() {
     let out = case.run(&["inspect"], &[]);
     assert!(out.status.success(), "{out:?}");
 }
+
+/// Review 2 P3: a range beginning before the footage comes out shorter;
+/// it used to do so without a word.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn a_range_beginning_before_the_footage_says_so() {
+    let case = Case::new("clip_front");
+    let late = case.make(
+        "late.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x120:r=25:d=6",
+            "-c:v",
+            "libx264",
+            "-output_ts_offset",
+            "5",
+        ],
+    );
+    let (clip, said, entry) = case.clip(&late, "front.mp4", ["4", "3"], &[]);
+    assert_eq!(pictures(&clip).len(), 50);
+    assert!(said.contains("warning: "), "{said}");
+    assert_eq!(entry["missing_at_start_seconds"], 1.0, "{entry}");
+    let (_, said, entry) = case.clip(&late, "inside.mp4", ["6", "1"], &[]);
+    assert!(!said.contains("warning: "), "{said}");
+    assert!(entry["missing_at_start_seconds"].is_null(), "{entry}");
+}
+
+/// Review 2 P2-3: whether a range was marked on the original or on its
+/// review proxy stays with it in the case.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn a_range_keeps_its_clock_in_the_case() {
+    let case = Case::new("range_clock");
+    let marks = case.root.join("marks.json");
+    let entry = |id: &str, range: &str| {
+        format!(r#"{{"id":"{id}","status":"important","marked_unix":7,"range":{range}}}"#)
+    };
+    let body = [
+        entry("vid_000001", r#"{"in":1.5,"out":2.5,"clock":"proxy"}"#),
+        entry("vid_000002", r#"{"in":1.5,"out":2.5,"clock":"source"}"#),
+        entry("vid_000003", r#"{"in":1.5,"out":2.5}"#),
+    ]
+    .join(",");
+    std::fs::write(
+        &marks,
+        format!(r#"{{"schema_version":1,"marks":[{body}]}}"#),
+    )
+    .unwrap();
+    let out = case.run(&["import-marks"], &[marks.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let exported = case.dir.join("exported.json");
+    let out = case.run(&["export-marks"], &["--output", exported.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&exported).unwrap()).unwrap();
+    let ranges: Vec<_> = json["marks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mark| mark["range"].clone())
+        .collect();
+    assert_eq!(
+        ranges,
+        [
+            serde_json::json!({"in": 1.5, "out": 2.5, "clock": "proxy"}),
+            serde_json::json!({"in": 1.5, "out": 2.5, "clock": "source"}),
+            serde_json::json!({"in": 1.5, "out": 2.5}),
+        ]
+    );
+}
