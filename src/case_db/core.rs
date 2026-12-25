@@ -110,18 +110,41 @@ fn backup_before_migration(conn: &Connection) -> Result<Option<String>, String> 
         .as_secs();
     let backup_name = format!("case.db.backup-v{version}-to-v{SCHEMA_VERSION}-{timestamp}");
     let backup_path = db_path.with_file_name(backup_name);
-    conn.backup(
-        rusqlite::MAIN_DB,
-        &backup_path,
-        None::<fn(rusqlite::backup::Progress)>,
-    )
-    .map_err(|err| {
-        format!(
+    write_backup(conn, &backup_path, None)?;
+    Ok(Some(version))
+}
+
+/// Writes the backup under an in-progress name and gives it its own name
+/// only when it is complete.
+fn write_backup(
+    conn: &Connection,
+    backup_path: &Path,
+    progress: Option<fn(rusqlite::backup::Progress)>,
+) -> Result<(), String> {
+    // What backups killed long ago left behind.
+    if let Some(folder) = backup_path.parent() {
+        for (path, result) in crate::join::sweep_stale_parts(folder) {
+            if let Err(err) = result {
+                eprintln!("warning: {err} ({})", path.display());
+            }
+        }
+    }
+    let part = crate::join::pid_part_path(backup_path, std::process::id());
+    let written = conn
+        .backup(rusqlite::MAIN_DB, &part, progress)
+        .map_err(|err| err.to_string())
+        .and_then(|()| crate::join::publish_part_as(&part, backup_path));
+    if !matches!(written, Ok(true)) {
+        let _ = std::fs::remove_file(&part);
+    }
+    match written {
+        // Taken = another process finished the same backup this second.
+        Ok(_) => Ok(()),
+        Err(err) => Err(format!(
             "failed to create SQLite migration backup {}: {err}",
             backup_path.display()
-        )
-    })?;
-    Ok(Some(version))
+        )),
+    }
 }
 
 fn init_schema_inner(conn: &Connection, backed_up: Option<&str>) -> Result<(), String> {
@@ -877,6 +900,54 @@ mod tests {
         assert_eq!(flag.as_deref(), Some("1"));
 
         let _ = fs::remove_dir_all(case_dir);
+    }
+
+    /// A process killed while the backup is being written must not leave a
+    /// torn file under the name of a finished backup.
+    #[test]
+    fn an_unfinished_backup_never_has_the_backups_name() {
+        thread_local! {
+            static SEEN: std::cell::RefCell<(std::path::PathBuf, usize, bool)> =
+                const { std::cell::RefCell::new((std::path::PathBuf::new(), 0, false)) };
+        }
+        fn look(_: rusqlite::backup::Progress) {
+            SEEN.with_borrow_mut(|(path, steps, named)| {
+                *steps += 1;
+                *named |= path.exists();
+            });
+        }
+        let dir = std::env::temp_dir().join(format!("frametrace-backup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open(dir.join("case.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE big (body BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+             INSERT INTO big SELECT zeroblob(4000) FROM n;",
+        )
+        .unwrap();
+        let path = dir.join("case.db.backup-v1-to-v8-1");
+        SEEN.set((path.clone(), 0, false));
+        super::write_backup(&conn, &path, Some(look)).unwrap();
+        SEEN.with_borrow(|(_, steps, named)| {
+            assert!(*steps > 1, "the backup took several steps");
+            assert!(
+                !named,
+                "the final name existed before the backup was complete"
+            );
+        });
+        let copy = Connection::open(&path).unwrap();
+        let rows: i64 = copy
+            .query_row("SELECT count(*) FROM big", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 400);
+        let parts = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".part"))
+            .count();
+        assert_eq!(parts, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
