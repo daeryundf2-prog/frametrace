@@ -104,7 +104,8 @@ pub fn describe_version_probe(
 /// Refuses a case folder in which a folder or file FrameTrace writes under
 /// its default name (logs, database, reports, artifacts) is a link leading
 /// out of the case: the write would land in, or overwrite, a file elsewhere.
-/// A linked evidence FILE is only read and stays allowed.
+/// Folders FrameTrace only reads (`evidence/originals`, an examiner's own)
+/// may be links.
 pub fn require_case_without_outside_links(case_dir: &Path) -> Result<(), String> {
     let Ok(case_root) = case_dir.canonicalize() else {
         return Ok(()); // the caller reports a missing case folder
@@ -125,9 +126,17 @@ pub fn require_case_without_outside_links(case_dir: &Path) -> Result<(), String>
             path.display()
         ))
     };
+    for folder in [
+        "evidence",
+        "evidence/logs",
+        "artifacts",
+        "db",
+        "review",
+        "reports",
+    ] {
+        check(&case_root.join(folder), true)?;
+    }
     for (folder, files_too) in [
-        ("", false),
-        ("evidence", false),
         ("artifacts", false),
         ("artifacts/Recovery", false),
         ("artifacts/recovered", false),
