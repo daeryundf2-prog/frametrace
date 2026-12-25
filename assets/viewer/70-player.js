@@ -42,21 +42,37 @@ function frameDuration() {
   return Number.isFinite(fps) && fps >= 1 && fps <= 1000 ? 1 / fps : 1 / 30;
 }
 
-// The media time of the picture each player last presented. currentTime is
-// only the seek position: usually somewhere inside that picture's interval,
-// and after a seek to a picture's exact start (truncated to microseconds)
-// often just before it, with the previous picture still on screen.
+// What each player shows: `time` = the media time of the picture last
+// presented, `fresh` = no seek since then. currentTime is only the seek
+// position: usually somewhere inside that picture's interval (seconds past
+// its start in variable-rate footage), and after a seek to a picture's
+// exact start (truncated to microseconds) often just before it.
+// The pop-out carries copies of these two functions (their source text).
 const shownFrames = new WeakMap();
 function trackShownFrame(video) {
   if (!video.requestVideoFrameCallback) return;
-  const next = () => video.requestVideoFrameCallback((_, meta) => { shownFrames.set(video, meta.mediaTime); next(); });
+  const shown = { time: null, fresh: false, seeks: 0 };
+  shownFrames.set(video, shown);
+  const next = () => video.requestVideoFrameCallback((_, meta) => {
+    shown.time = meta.mediaTime;
+    shown.fresh = !video.seeking;
+    next();
+  });
   next();
+  video.addEventListener("seeking", () => { shown.fresh = false; shown.seeks += 1; });
+  video.addEventListener("loadstart", () => { shown.fresh = false; shown.time = null; });
+  // A seek that changes nothing (past the end) presents nothing.
+  video.addEventListener("seeked", () => {
+    const seek = shown.seeks;
+    setTimeout(() => { if (seek === shown.seeks && !video.seeking && shown.time !== null) shown.fresh = true; }, 500);
+  });
+  // A hidden page plays on without presenting pictures.
+  video.addEventListener("timeupdate", () => { if (video.ownerDocument.hidden && !video.paused) shown.fresh = false; });
 }
 // The start of the picture on screen; the seek position when unknown.
 function shownFrameTime(video) {
   const shown = shownFrames.get(video);
-  const now = video.currentTime;
-  return video.seeking || shown === undefined || shown > now + 0.002 || now - shown > 1 ? now : shown;
+  return shown && shown.fresh ? shown.time : video.currentTime;
 }
 
 function stopShuttle() {
@@ -70,20 +86,78 @@ function stopShuttle() {
   shuttle.video = null;
 }
 
-function stepFrame(dir) {
+// The shortest interval between pictures to expect. Variable-rate footage
+// has a higher r_frame_rate than average; absurd values are timestamps
+// ticks, not rates.
+function finestFrame() {
+  const rec = typeof selectedRecord === "function" ? selectedRecord() : null;
+  const tick = Number(rec?.tickRate);
+  const average = frameDuration();
+  return { step: tick <= 240 ? Math.min(average, 1 / tick) : average, sure: !(tick > 240) };
+}
+
+async function showAt(video, time) {
+  const shown = shownFrames.get(video);
+  shown.fresh = false;
+  video.currentTime = time;
+  for (let i = 0; i < 100 && !shown.fresh; i++) await new Promise(done => setTimeout(done, 10));
+  return shown.time;
+}
+
+// Shows the picture before / after the one on screen, whatever the
+// interval: the times come from the pictures, the rate is only a guess.
+async function showNeighbour(video, dir) {
+  const from = shownFrameTime(video);
+  if (dir < 0) { await showAt(video, Math.max(0, from - 0.002)); return; }
+  const max = Number.isFinite(video.duration) ? video.duration : 1e9;
+  const { step, sure } = finestFrame();
+  let same = from; // the latest time known to still show `from`
+  let probe = Math.min(max, from + 1.5 * step);
+  let next = await showAt(video, probe);
+  const first = next;
+  for (let reach = 3 * step; next <= from && probe < max; reach *= 2) {
+    same = probe;
+    probe = Math.min(max, from + reach);
+    next = await showAt(video, probe);
+  }
+  if (next <= from) return; // the last picture
+  if (sure && next === first && Math.abs(next - from - step) < 0.002) return;
+  // Something may lie in between: look right before it, then halve.
+  for (probe = next - 0.002; next - same > 0.003; probe = (same + next) / 2) {
+    const seen = await showAt(video, probe);
+    if (seen > from) next = seen;
+    else same = probe;
+  }
+  await showAt(video, Math.min(max, next + 0.001));
+}
+
+const pendingSteps = { video: null, count: 0, busy: false };
+async function stepFrame(dir) {
   const video = playableVideo();
   if (!video) { toast(t("toast.noVideo")); return; }
   stopShuttle();
   if (!video.paused) video.pause();
-  const max = Number.isFinite(video.duration) ? video.duration : 1e9;
-  // Aim at the middle of the neighbouring picture: its exact start would
-  // often still show the current one.
-  const step = frameDuration();
-  const now = video.currentTime;
-  const shown = shownFrameTime(video);
-  const known = !video.seeking && shownFrames.has(video);
-  const target = known && (dir < 0 || now - shown < step) ? shown + (dir + 0.5) * step : now + dir * step;
-  video.currentTime = Math.max(0, Math.min(max, target));
+  if (!shownFrames.get(video)?.fresh && !(pendingSteps.busy && pendingSteps.video === video)) {
+    // This browser does not say which picture it shows.
+    const max = Number.isFinite(video.duration) ? video.duration : 1e9;
+    video.currentTime = Math.max(0, Math.min(max, video.currentTime + dir * frameDuration()));
+    return;
+  }
+  if (pendingSteps.video !== video) { pendingSteps.video = video; pendingSteps.count = 0; }
+  // A held key repeats faster than pictures can be found.
+  pendingSteps.count = Math.max(-5, Math.min(5, pendingSteps.count + dir));
+  if (pendingSteps.busy) return;
+  pendingSteps.busy = true;
+  try {
+    while (pendingSteps.count && pendingSteps.video === currentVideo() && pendingSteps.video.paused) {
+      const now = Math.sign(pendingSteps.count);
+      pendingSteps.count -= now;
+      await showNeighbour(pendingSteps.video, now);
+    }
+  } finally {
+    pendingSteps.count = 0;
+    pendingSteps.busy = false;
+  }
 }
 
 function shuttleKey(dir) {
@@ -401,12 +475,10 @@ function refused(d){if(!d||!d.refused)return false;if(!d.none)applyDesc(d,false)
 function doMark(m){if(!cur)return;call("focus",cur.id,function(f){if(f===undefined){dead();return;}call("mark",m||null,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,true);});});}
 function doHist(op){call(op,null,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,false);note(op==="undo"?${jsLit(t("player.undone"))}:${jsLit(t("player.redone"))});});}
 function doTag(t){if(!cur)return;call("focus",cur.id,function(f){if(f===undefined){dead();return;}call("toggleTag",t,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,false);});});}
-// Same rule as the viewer's shownFrameTime().
-var shownAt=null;
-function trackShown(){if(v.requestVideoFrameCallback)v.requestVideoFrameCallback(function(n,m){shownAt=m.mediaTime;trackShown();});}
-trackShown();
-v.addEventListener("loadstart",function(){shownAt=null;});
-function shownT(){var now=v.currentTime;return v.seeking||shownAt===null||shownAt>now+0.002||now-shownAt>1?now:shownAt;}
+var shownFrames=new WeakMap();
+${trackShownFrame}
+${shownFrameTime}
+trackShownFrame(v);
 function skip(d){v.currentTime=Math.max(0,Math.min(v.duration||1e9,v.currentTime+d));}
 function stepRate(d){var i=RATES.indexOf(Number(rate.value));var n=RATES[Math.max(0,Math.min(RATES.length-1,(i<0?3:i)+d))];rate.value=String(n);v.playbackRate=n;}
 document.getElementById("b10").onclick=function(){skip(-10)};
@@ -424,7 +496,7 @@ if(!v.videoWidth){note(${jsLit(t("player.noVideo"))});return;}
 var c=document.createElement("canvas");c.width=v.videoWidth;c.height=v.videoHeight;
 c.getContext("2d").drawImage(v,0,0);
 var du=c.toDataURL("image/jpeg",0.92);
-var arg={id:cur?cur.id:"unknown",image:du.slice(du.indexOf(",")+1),time:shownT().toFixed(6),rid:TOKEN+"-"+Date.now().toString(36)+"-"+(++capN)};
+var arg={id:cur?cur.id:"unknown",image:du.slice(du.indexOf(",")+1),time:shownFrameTime(v).toFixed(6),rid:TOKEN+"-"+Date.now().toString(36)+"-"+(++capN)};
 capture(arg);
 };
 // R7 U6: the opener path (a direct __ftBridge call) has the same time

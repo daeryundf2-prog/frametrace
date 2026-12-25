@@ -703,7 +703,7 @@ async function unitTests() {
   // Browser-playability gate: AVI/bin/proprietary records must prefer a
   // proxy and never reach a dead <video>; playable mp4 keeps the original.
   const consts = [...source.matchAll(/^const (BROWSER_CODECS|BROWSER_CONTAINERS|PROPRIETARY_EXTS|PLAYABLE_EXTS) = .*$/gm)].map(m => m[0]).join('\n');
-  const mediaFns = consts + '\n' + [fn('extOfPath'), fn('needsProxy'), fn('sanitizeSelector'), fn('proxyPathFor'), fn('fileUrl'), fn('mediaSrcFor')].join('\n');
+  const mediaFns = consts + '\n' + [fn('extOfPath'), fn('needsProxy'), fn('sanitizeSelector'), fn('proxyPathFor'), fn('fileUrl'), fn('playsProxy'), fn('mediaSrcFor')].join('\n');
   const media = {
     state: { proxies: {} },
     location: { protocol: 'http:' },

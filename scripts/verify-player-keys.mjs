@@ -61,7 +61,15 @@ let lastCapture = null;
 // '401' (R5 U8) | 'slow' (R6 U7: answers 200 after 1.5 s) | 'hang' (R7 U6).
 let capMode = '401';
 const hungCaptures = [];
+// The file every record plays (footagePage); null = no media served.
+let footage = null;
 const server = createServer((req, res) => {
+  if (footage && req.url.startsWith('/media')) {
+    const from = Number(/bytes=(\d+)/.exec(req.headers.range || 'bytes=0')[1]);
+    res.writeHead(206, { 'Content-Type': 'video/webm', 'Accept-Ranges': 'bytes', 'Content-Length': footage.length - from, 'Content-Range': `bytes ${from}-${footage.length - 1}/${footage.length}` });
+    res.end(footage.subarray(from));
+    return;
+  }
   // R5 U8: the frame-capture POST is refused (401) like a stale cookie.
   if (req.url.startsWith('/api/capture-frame')) {
     captures += 1;
@@ -276,43 +284,85 @@ try {
       check(`${label} steps ${want.toFixed(4)} s`, Math.abs(g1 - g0 - want) < 0.005, `${g0} -> ${g1}`);
     }
   }
-  // 29.97 fps footage in the viewer's own player: one key press is one
-  // picture, and IN / the capture record name the picture on screen (the
-  // seek position alone pointed at its neighbour).
-  {
-    const pg = await browser.newPage();
-    pg.on('pageerror', (e) => errors.push('ntsc: ' + String(e)));
-    const clip = readFileSync(join(root, 'tests/fixtures/ntsc-2997.webm'));
-    await pg.route((url) => /\.mp4|\/media/.test(url.href), (route) => {
-      const from = Number(/bytes=(\d+)/.exec(route.request().headers().range || 'bytes=0')[1]);
-      route.fulfill({ status: 206, body: clip.subarray(from), headers: { 'Content-Type': 'video/webm', 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${from}-${clip.length - 1}/${clip.length}` } });
-    });
+  // The viewer's own player on real footage; `shown` = the media time of
+  // the picture on screen once the last key press has settled.
+  const footagePage = async (fixture) => {
+    const pg = await (await browser.newContext()).newPage();
+    pg.on('pageerror', (e) => errors.push(fixture + ': ' + String(e)));
+    footage = readFileSync(join(root, 'tests/fixtures', fixture));
     await pg.goto(base);
     await pg.locator('.card[data-id="vid_e"]').click();
     await pg.waitForFunction(() => document.querySelector('#mediaStage video')?.readyState >= 2, null, { timeout: 15000 });
     await pg.evaluate(() => {
       document.activeElement?.blur();
       const v = document.querySelector('#mediaStage video');
-      window.__shown = 0;
-      const next = () => v.requestVideoFrameCallback((_, m) => { window.__shown = m.mediaTime; next(); });
+      window.__shown = 0; window.__last = performance.now();
+      const next = () => v.requestVideoFrameCallback((_, m) => { window.__shown = m.mediaTime; window.__last = performance.now(); next(); });
       next();
+      v.addEventListener('seeking', () => { window.__last = performance.now(); });
     });
-    const frame = async () => { await pg.waitForTimeout(250); return Math.round(await pg.evaluate(() => window.__shown) * 30000 / 1001); };
+    const shown = async () => {
+      await pg.waitForTimeout(100);
+      await pg.waitForFunction(() => performance.now() - window.__last > 800);
+      return pg.evaluate(() => window.__shown);
+    };
+    const capture = async (target, click) => {
+      lastCapture = null;
+      await target.evaluate(click);
+      for (let i = 0; i < 40 && !lastCapture; i++) await pg.waitForTimeout(50);
+      captures = 0;
+      return Number(lastCapture?.time);
+    };
+    return { pg, shown, capture };
+  };
+  // Variable frame rate: pictures 20 ms to 3 s apart, one file. Each key
+  // press still moves one picture, and a picture held for seconds keeps
+  // its own time in the capture record and IN.
+  {
+    const times = [0, 0.02, 0.04, 0.1, 0.12, 0.4, 1.9, 1.92, 1.94, 3, 3.04, 6];
+    const { pg, shown, capture } = await footagePage('vfr-gaps.webm');
+    const seen = [];
+    for (let i = 1; i < times.length; i++) { await pg.keyboard.press('.'); seen.push(await shown()); }
+    check('variable frame rate: each "." shows the next picture', seen.join() === times.slice(1).join(), seen.join());
+    const back = [];
+    for (let i = 1; i < times.length; i++) { await pg.keyboard.press(','); back.push(await shown()); }
+    check('variable frame rate: each "," shows the previous picture', back.join() === times.slice(0, -1).reverse().join(), back.join());
+    for (let i = 0; i < 3; i++) await pg.keyboard.press('.');
+    const quick = await shown();
+    check('three quick presses move three pictures', quick === 0.1, String(quick));
+    await pg.evaluate(() => { document.querySelector('#mediaStage video').currentTime = 5; });
+    await shown();
+    const at = await capture(pg, () => document.getElementById('btnCaptureFrame').click());
+    check('a picture held for 3 s: the capture records its own time', at === 3.04, String(at));
+    const [popup] = await Promise.all([pg.waitForEvent('popup'), pg.evaluate(() => FTViewer.popout())]);
+    await popup.waitForFunction(() => typeof call === 'function' && !!v.src);
+    await popup.evaluate(() => { v.muted = true; v.preload = 'auto'; v.load(); });
+    await popup.waitForFunction(() => v.readyState >= 2);
+    await popup.evaluate(() => { v.pause(); v.currentTime = 5; });
+    await popup.waitForTimeout(800);
+    const popAt = await capture(popup, () => document.getElementById('cap').click());
+    check('… and so does the pop-out', popAt === 3.04, String(popAt));
+    await pg.context().close();
+  }
+  // 29.97 fps footage: one key press is one picture, and IN / the capture
+  // record name the picture on screen (the seek position alone pointed at
+  // its neighbour).
+  {
+    const { pg, shown, capture } = await footagePage('ntsc-2997.webm');
+    const frame = async () => Math.round(await shown() * 30000 / 1001);
     const seen = [];
     for (const k of ['.', '.', '.', '.', '.', '.', ',', ',', ',']) { await pg.keyboard.press(k); seen.push(await frame()); }
     check('29.97 fps: each "." / "," moves exactly one picture', seen.join() === '1,2,3,4,5,6,5,4,3', seen.join());
-    lastCapture = null;
-    await pg.evaluate(() => document.getElementById('btnCaptureFrame').click());
-    for (let i = 0; i < 40 && !lastCapture; i++) await pg.waitForTimeout(50);
-    check('29.97 fps: the capture records the time of the picture on screen', Math.abs(Number(lastCapture?.time) - 3 * 1001 / 30000) < 0.001, String(lastCapture?.time));
-    captures = 0;
+    const at = await capture(pg, () => document.getElementById('btnCaptureFrame').click());
+    check('29.97 fps: the capture records the time of the picture on screen', Math.abs(at - 3 * 1001 / 30000) < 0.001, String(at));
     await pg.keyboard.press('i');
     await pg.keyboard.press('.'); await frame();
     await pg.keyboard.press('o');
     await pg.evaluate(() => document.getElementById('btnExportClip').click());
     const inField = await pg.locator('input[type="text"][id$="f0"]').first().inputValue({ timeout: 5000 }).catch((e) => String(e));
     check('29.97 fps: IN is the picture on screen', inField === '0.100', inField);
-    await pg.close();
+    await pg.context().close();
+    footage = null;
   }
   // R5 U8: the pop-out's capture goes through the viewer's common POST door:
   // a 401 reads as the authorization refusal (and tells the host), never
