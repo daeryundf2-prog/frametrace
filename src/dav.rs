@@ -476,9 +476,15 @@ pub struct EsTiming {
     pub estimated: bool,
     /// The length of the clip at `fps`.
     pub clip_seconds: f64,
-    /// First to last picture by the recorder's counters (or its dates when
-    /// they span more). `None` when neither advances.
+    /// First to last picture by the frame counters. They wrap every 65.5 s;
+    /// a longer pause is counted when the frames' dates agree with them.
+    /// Without usable counters, by the dates if those never step back.
     pub recorded_seconds: Option<f64>,
+    /// Times the frames' date moved against the counter: the clock was set,
+    /// or the counter restarted after a pause. Not in `recorded_seconds`.
+    pub clock_jumps: u32,
+    /// The largest of them, in seconds (negative = back).
+    pub largest_jump_seconds: i64,
 }
 
 impl EsTiming {
@@ -495,6 +501,9 @@ impl EsTiming {
 /// larger step back is the counter wrapping.
 const MAX_REORDER_MS: i64 = 2000;
 
+/// Where the frames' millisecond counter starts over, as FFmpeg reads it.
+const COUNTER_WRAP_MS: i64 = 65_535;
+
 /// Estimates the timing of the pinned (first) video channel. The rate is
 /// the usual interval (median, averaged over intervals up to twice it) of
 /// the frames' millisecond counters, which wrap at 65535 as FFmpeg reads
@@ -504,6 +513,10 @@ pub fn es_timing(dav_path: &Path) -> Result<EsTiming, String> {
     let mut channel: Option<u16> = None;
     let mut times: Vec<i64> = Vec::new();
     let mut dates: Option<(i64, i64)> = None;
+    let mut dates_ascend = true;
+    // The latest dated picture: (its place in `times`' clock, its date).
+    let mut anchor: Option<(i64, i64)> = None;
+    let (mut clock_jumps, mut largest_jump_seconds) = (0u32, 0i64);
     for frame in frames(dav_path)? {
         let frame = frame?;
         if !is_video_frame(frame.stream_type)
@@ -512,22 +525,42 @@ pub fn es_timing(dav_path: &Path) -> Result<EsTiming, String> {
             continue;
         }
         let counter = i64::from(frame.timestamp_ms);
-        times.push(match times.last() {
+        let mut time = match times.last() {
             None => counter,
             Some(&before) => {
-                let step = (counter - before).rem_euclid(65_535);
+                let step = (counter - before).rem_euclid(COUNTER_WRAP_MS);
                 before
-                    + if step >= 65_535 - MAX_REORDER_MS {
-                        step - 65_535
+                    + if step >= COUNTER_WRAP_MS - MAX_REORDER_MS {
+                        step - COUNTER_WRAP_MS
                     } else {
                         step
                     }
             }
-        });
+        };
         if let Some(date) = crate::anomaly::packed_date_seconds(&frame) {
+            if let Some((then, dated)) = anchor.filter(|(then, _)| time >= *then) {
+                // What the date says beyond the counter: whole wraps are a
+                // pause the counter ran through, anything else a jump.
+                // Dates have whole seconds.
+                let beyond = (date - dated) * 1000 - (time - then);
+                let wraps = (beyond + COUNTER_WRAP_MS / 2).div_euclid(COUNTER_WRAP_MS);
+                if wraps > 0 && (beyond - wraps * COUNTER_WRAP_MS).abs() <= 1500 {
+                    time += wraps * COUNTER_WRAP_MS;
+                } else if beyond.abs() > 2000 {
+                    clock_jumps += 1;
+                    if beyond.abs() / 1000 > largest_jump_seconds.abs() {
+                        largest_jump_seconds = beyond / 1000;
+                    }
+                }
+            }
+            if anchor.is_none_or(|(then, _)| time >= then) {
+                anchor = Some((time, date));
+            }
             let (first, last) = dates.unwrap_or((date, date));
-            dates = Some((first.min(date), last.max(date)));
+            dates_ascend &= date >= last - 1;
+            dates = Some((first, last.max(date)));
         }
+        times.push(time);
     }
     let count = times.len() as f64;
     times.sort_unstable();
@@ -546,15 +579,20 @@ pub fn es_timing(dav_path: &Path) -> Result<EsTiming, String> {
         (Some(_), Some(first), Some(last)) => Some((last - first) as f64 / 1000.0),
         _ => None,
     };
-    // Dates have whole seconds: they only decide beyond that error.
     let by_date = dates
-        .map(|(first, last)| (last - first) as f64)
-        .filter(|span| *span > by_counter.unwrap_or(0.0) + 1.0);
+        .filter(|(first, last)| dates_ascend && last > first)
+        .map(|(first, last)| (last - first) as f64);
+    if usual.is_none() {
+        // Counters that do not count say nothing about the dates.
+        (clock_jumps, largest_jump_seconds) = (0, 0);
+    }
     Ok(EsTiming {
         fps: 1.0 / interval,
         estimated: usual.is_some(),
         clip_seconds: count * interval,
-        recorded_seconds: by_date.or(by_counter).map(|span| span + interval),
+        recorded_seconds: by_counter.or(by_date).map(|span| span + interval),
+        clock_jumps,
+        largest_jump_seconds,
     })
 }
 
@@ -896,13 +934,31 @@ mod tests {
         // A pause longer than the counter's 65 s wrap shows in the dates.
         let date = |minute: u32| (26 << 26) | (9 << 22) | (8 << 17) | (14 << 12) | (minute << 6);
         let pause: Vec<_> = (0..50)
-            .map(|n| (n * 40, date(if n < 25 { 0 } else { 10 })))
+            .map(|n| {
+                if n < 25 {
+                    (n * 40, date(0))
+                } else {
+                    (600_000 + n * 40, date(10))
+                }
+            })
             .collect();
         let timing = write("pause", &pause);
         assert!(
-            (timing.missing_seconds().unwrap() - 598.0).abs() < 1.5,
+            (timing.missing_seconds().unwrap() - 600.0).abs() < 1.5,
             "{timing:?}"
         );
+        // The clock is corrected by an hour, forward or back, while the
+        // counter runs on: no hour was recorded.
+        let hour = |hour: u32| (26 << 26) | (9 << 22) | (8 << 17) | (hour << 12);
+        for (before, after) in [(14, 15), (15, 14)] {
+            let jump: Vec<_> = (0..50)
+                .map(|n| (n * 40, hour(if n < 25 { before } else { after })))
+                .collect();
+            let timing = write("jump", &jump);
+            assert_eq!(timing.missing_seconds(), None, "{timing:?}");
+            assert_eq!(timing.clock_jumps, 1, "{timing:?}");
+            assert!(timing.largest_jump_seconds.abs() >= 3598, "{timing:?}");
+        }
         // No usable counters: an assumed rate, nothing measured.
         let timing = write("none", &[(0, 0), (0, 0)]);
         assert!(

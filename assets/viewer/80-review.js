@@ -1232,7 +1232,8 @@ async function exportClip(btn, burn) {
         `${t("clip.out.path")}: ${full || "-"}`,
         job && job.size_bytes ? `${t("clip.size")}: ${fmtClipBytes(job.size_bytes)} (${Number(job.size_bytes).toLocaleString()} B)` : "",
         `SHA-256: ${sha || t("clip.noSha")}`,
-        burn && body.exhibit ? `${t("clip.exhibit")}: ${body.exhibit}` : ""
+        burn && body.exhibit ? `${t("clip.exhibit")}: ${body.exhibit}` : "",
+        ...((job && job.warnings) || []).map(text => `${t("clip.warning")}: ${text}`)
       ].filter(Boolean).join("\n"),
       single: true
     });

@@ -71,7 +71,7 @@ const server = createServer((req, res) => {
     req.on('end', () => {
       if (req.url.startsWith('/api/export-clip')) clipPosts.push(JSON.parse(body));
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ ok: true, path: 'artifacts/proxies/proxy.mp4', job: { id: 'clip-1', state: 'done', path: 'artifacts/clips/a.mp4', sha256: 'ab' } }));
+      res.end(JSON.stringify({ ok: true, path: 'artifacts/proxies/proxy.mp4', job: { id: 'clip-1', state: 'done', path: 'artifacts/clips/a.mp4', sha256: 'ab', warnings: ['클립이 <b>3.0초</b> 짧습니다'] } }));
     });
     return;
   }
@@ -449,13 +449,17 @@ try {
     }
     // Review 2 P2-3: a range keeps the clock it was marked on, whatever
     // plays when it is exported.
+    let summary = '';
     const exported = async () => {
       const before = clipPosts.length;
       await pg.evaluate(() => document.getElementById('btnExportClip').click());
       await pg.waitForSelector('input[type="text"][id$="f0"]', { timeout: 5000 });
       await pg.keyboard.press('Enter');
       for (let n = 0; n < 60 && clipPosts.length === before; n++) await pg.waitForTimeout(50);
-      await pg.waitForTimeout(300);
+      summary = await pg.waitForFunction(() => {
+        const text = document.querySelector('.modal.dlg .dlg-msg')?.innerText || '';
+        return /SHA-256/.test(text) && text;
+      }, null, { timeout: 5000 }).then((handle) => handle.jsonValue()).catch(() => '');
       await pg.keyboard.press('Escape');
       await pg.evaluate(() => document.activeElement?.blur());
       return clipPosts[before];
@@ -476,6 +480,7 @@ try {
     await toggleProxy();
     const fromSource = await exported();
     check('marked on the original, exported while the proxy plays → original clock', !!fromSource && fromSource.from_proxy !== 'true', JSON.stringify(fromSource));
+    check('the clip summary shows what the export warned about', summary.includes('클립이 <b>3.0초</b> 짧습니다'), summary);
     await mark('i', 1.95);
     let mixed;
     for (let n = 0; n < 60 && mixed?.clock !== 'proxy'; n++) {

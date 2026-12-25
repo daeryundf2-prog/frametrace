@@ -95,6 +95,12 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
                         };
                         let selector = resolved.display().to_string();
                         let result = video_export::export_video(case_dir, &selector, &options)?;
+                        for warning in result.warnings() {
+                            crate::util::print_result_warning(&format!(
+                                "{}: {warning}",
+                                item.selector
+                            ));
+                        }
                         Ok(BatchOutcome {
                             selector: item.selector.clone(),
                             action,

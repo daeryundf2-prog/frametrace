@@ -105,12 +105,22 @@ pub fn generate_proxy(
             Some(options.max_width),
         ),
     );
-    let args = proxy_ffmpeg_args(&source_path, &output_path, options, &codecs);
     // Fix round 12 L2 (as round 11 H5 for exports): the version of the
     // binary that encodes, asked BEFORE encoding from the same resolved
     // path — asked afterwards by bare name, a guided install finishing
     // meanwhile would record the new build for a proxy made by the old one.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
+    // A range marked on the proxy is cut from the source: same pictures,
+    // same times.
+    let timing = crate::ffmpeg_encoders::source_timing_args(
+        &ffmpeg_version,
+        crate::ffprobe::probe(&source_path)
+            .raw_json
+            .as_deref()
+            .and_then(crate::ffprobe::video_time_base),
+        codecs.video,
+    );
+    let args = proxy_ffmpeg_args(&source_path, &output_path, options, &codecs, &timing);
     let mut command = Command::new(&ffmpeg);
     command.args(&args);
     let output = crate::util::run_with_timeout(
@@ -383,6 +393,7 @@ fn proxy_ffmpeg_args(
     output_path: &Path,
     options: &ProxyOptions,
     codecs: &crate::ffmpeg_encoders::CodecChoice,
+    timing: &[String],
 ) -> Vec<String> {
     let scale = format!("scale='min({},{})':-2", options.max_width, "iw");
     let mut args = vec![
@@ -399,6 +410,7 @@ fn proxy_ffmpeg_args(
         "-map".to_string(),
         "0:a?".to_string(),
     ];
+    args.extend_from_slice(timing);
     args.extend(codecs.video_args(crate::ffmpeg_encoders::Purpose::Proxy));
     args.extend([
         "-c:a".to_string(),
@@ -608,6 +620,7 @@ mod tests {
             Path::new("proxy.mp4"),
             &ProxyOptions::default(),
             &crate::ffmpeg_encoders::CodecChoice::legacy_h264(),
+            &[],
         );
         assert!(proxy_args.contains(&"libx264".to_string()));
         assert_eq!(proxy_args.last().map(String::as_str), Some("proxy.mp4"));
@@ -637,6 +650,7 @@ mod tests {
                 Path::new("proxy.mp4"),
                 &ProxyOptions::default(),
                 &codecs,
+                &[],
             )
         };
         let lgpl = build("lgpl", fixtures::LGPL);
@@ -655,6 +669,7 @@ mod tests {
                 Path::new("proxy.mp4"),
                 &ProxyOptions::default(),
                 &enc::CodecChoice::legacy_h264(),
+                &[]
             ),
             "a full build keeps the historical libx264 command"
         );

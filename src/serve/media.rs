@@ -295,6 +295,7 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
             sha256: None,
             size_bytes: None,
             error: None,
+            warnings: Vec::new(),
             cancel_requested: false,
             progress_path: None,
             expected_bytes: None,
@@ -438,11 +439,12 @@ fn run_clip_job(state: &SharedState, exe: &Path, id: &str, args: &[String]) {
         .find(|job| job.id == id)
         .map(|job| job.output.clone());
     let Some(output) = output else { return };
-    let result = run_step_cancellable(exe, args, &cancelled, state);
+    let result = super::jobs::run_step_detailed(exe, args, &cancelled, state);
     let finished = crate::util::now_unix().ok();
     let outcome = match result {
-        Ok(_) => match crate::audit::digest_file(&output) {
+        Ok(run) => match crate::audit::digest_file(&output) {
             Ok(digest) => Ok((
+                run.warnings,
                 digest,
                 std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0),
             )),
@@ -460,7 +462,8 @@ fn run_clip_job(state: &SharedState, exe: &Path, id: &str, args: &[String]) {
     if let Some(job) = guard.clip_jobs.iter_mut().find(|job| job.id == id) {
         job.finished_unix = finished;
         match outcome {
-            Ok((digest, size)) => {
+            Ok((warnings, digest, size)) => {
+                job.warnings = warnings;
                 log = Some(format!(
                     "클립 내보내기 완료: {} · SHA-256 {digest}",
                     job.rel_path
@@ -582,6 +585,7 @@ pub(crate) fn clip_job_json(job: &ClipJob) -> serde_json::Value {
         "sha256": job.sha256,
         "size_bytes": job.size_bytes,
         "error": job.error,
+        "warnings": job.warnings,
         "cancel_requested": job.cancel_requested,
     });
     if let (Some(join), Some(map)) = (job.join.as_ref(), value.as_object_mut()) {
@@ -910,6 +914,7 @@ pub(crate) fn join_with_exe(request: &Request, state: &SharedState, exe: &Path) 
             sha256: None,
             size_bytes: None,
             error: None,
+            warnings: Vec::new(),
             cancel_requested: false,
             progress_path: Some(temps.progress.clone()),
             expected_bytes,

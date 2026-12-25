@@ -71,7 +71,8 @@ fn pictures(video: &Path) -> Vec<String> {
     let out = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(video)
-        .args(["-map", "0:v:0", "-f", "framemd5", "-"])
+        .args(["-map", "0:v:0", "-fps_mode", "passthrough"])
+        .args(["-f", "framemd5", "-"])
         .output()
         .unwrap();
     String::from_utf8(out.stdout)
@@ -568,4 +569,238 @@ fn a_range_keeps_its_clock_in_the_case() {
             serde_json::json!({"in": 1.5, "out": 2.5}),
         ]
     );
+}
+
+/// The time of every picture of `video`, in display order, in seconds.
+fn picture_times(video: &Path) -> Vec<f64> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "frame=pts_time", "-of", "csv=p=0"])
+        .arg(video)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.trim_end_matches(',').parse().ok())
+        .collect()
+}
+
+/// Which picture of `source` each picture of the re-encoded `clip` shows:
+/// the nearest one by pixel difference.
+fn shown_pictures(source: &Path, clip: &Path) -> Vec<usize> {
+    const SIZE: usize = 32 * 24;
+    let decode = |video: &Path| -> Vec<u8> {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(video)
+            .args(["-map", "0:v:0", "-fps_mode", "passthrough"])
+            .args([
+                "-vf",
+                "scale=32:24:flags=area,format=gray",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        out.stdout
+    };
+    let (source, clip) = (decode(source), decode(clip));
+    clip.as_chunks::<SIZE>()
+        .0
+        .iter()
+        .map(|picture| {
+            let distance = |other: &[u8]| -> u64 {
+                picture
+                    .iter()
+                    .zip(other)
+                    .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                    .sum()
+            };
+            source
+                .as_chunks::<SIZE>()
+                .0
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, other)| distance(&other[..]))
+                .unwrap()
+                .0
+        })
+        .collect()
+}
+
+impl Case {
+    /// Footage whose picture N is shown at `times` (a filter expression in
+    /// milliseconds); every picture is unlike the others.
+    fn uneven(&self, name: &str, times: &str, more: &[&str]) -> PathBuf {
+        let filter = format!("settb=1/1000,setpts='{times}'");
+        let mut args = vec![
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x120:r=30:d=4",
+            "-vf",
+            &filter,
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "1/1000",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "10",
+            "-pix_fmt",
+            "yuv420p",
+        ];
+        args.extend(more);
+        self.make(name, &args)
+    }
+}
+
+/// `clip` holds exactly the pictures `expected` of `source`, at their own
+/// times (`shift` = the clip's 0 in source time).
+fn assert_same_pictures(source: &Path, clip: &Path, expected: Vec<usize>, shift: f64) {
+    let shown = shown_pictures(source, clip);
+    assert_eq!(shown, expected, "{}", clip.display());
+    let (from, to) = (picture_times(source), picture_times(clip));
+    assert_eq!(to.len(), expected.len());
+    // IN is given in milliseconds and cut half a millisecond early; older
+    // ffmpeg versions begin the clip with its first picture instead.
+    let begins = to[0] + shift - from[expected[0]];
+    assert!(begins.abs() < 0.0011, "begins {begins:+.6} s off");
+    for (at, picture) in to.iter().zip(expected) {
+        let error = at + shift - from[picture] - begins;
+        assert!(
+            error.abs() < 0.0002,
+            "picture {picture} of {}: {error:+.6} s off",
+            clip.display()
+        );
+    }
+}
+
+/// Phone and dashcam footage has uneven intervals. ffmpeg's defaults put it
+/// on an even grid: pictures moved, and by version doubled or dropped.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn uneven_footage_keeps_every_picture_and_its_time() {
+    let case = Case::new("vfr");
+    for (name, times, more) in [
+        // Jitter, B-frames, millisecond times.
+        ("jitter.mkv", "N*33+7*mod(N,4)", &[][..]),
+        // Pairs 3 ms apart: closer than the average interval.
+        ("pairs.mkv", "N*33-30*mod(N,2)", &[]),
+        // 10 fps, then 30 fps, then seconds between pictures; 90 kHz.
+        (
+            "sparse.mp4",
+            "if(lt(N,20),N*100,if(lt(N,110),2000+(N-20)*33,5000+(N-110)*900))",
+            &["-video_track_timescale", "90000"],
+        ),
+    ] {
+        let source = case.uneven(name, times, more);
+        let times = picture_times(&source);
+        let count = times.len();
+        assert_eq!(count, 120);
+        let text = source.to_str().unwrap();
+
+        let whole = case.dir.join(format!("artifacts/clips/{name}.whole.mp4"));
+        let out = case.run(
+            &["export-video"],
+            &[text, "--format", "mp4", "--output", whole.to_str().unwrap()],
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_same_pictures(&source, &whole, (0..count).collect(), 0.0);
+
+        let proxy = case.dir.join(format!("artifacts/proxies/{name}.proxy.mp4"));
+        let out = case.run(
+            &["make-proxy"],
+            &[text, "--output", proxy.to_str().unwrap()],
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_same_pictures(&source, &proxy, (0..count).collect(), 0.0);
+
+        // IN on picture 37 of the file and of its proxy, OUT in picture 80.
+        let duration = format!("{:.3}", times[80] + 0.001 - times[37]);
+        for (start, extra, clip) in [
+            (times[37], &[][..], "source"),
+            (picture_times(&proxy)[37], &["--from-proxy"], "proxy"),
+        ] {
+            let start = format!("{start:.3}");
+            let (clip, said, entry) = case.clip(
+                &source,
+                &format!("{name}.{clip}.mp4"),
+                [&start, &duration],
+                extra,
+            );
+            let shift = start.parse::<f64>().unwrap() - 0.0005;
+            assert_same_pictures(&source, &clip, (37..=80).collect(), shift);
+            assert!(!said.contains("warning: "), "{said}");
+            assert_eq!(entry["clip_pictures"], 44, "{entry}");
+        }
+    }
+}
+
+/// AVI has one fixed interval: it cannot carry uneven times, and says so.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn an_avi_that_moves_pictures_says_so() {
+    let case = Case::new("vfr_avi");
+    let uneven = case.uneven("pairs.mkv", "N*33-30*mod(N,2)", &[]);
+    let even = case.footage("even.mp4", &["-c:v", "libx264"]);
+    // The MP3 encoder's delay used to move every picture but the first.
+    let sound = case.footage(
+        "sound.mp4",
+        &[
+            "-f", "lavfi", "-i", "sine=d=3", "-c:v", "libx264", "-c:a", "aac",
+        ],
+    );
+    for (source, warned) in [(&uneven, true), (&even, false), (&sound, false)] {
+        let out = case.run(
+            &["export-video"],
+            &[source.to_str().unwrap(), "--format", "avi"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).contains("warning: "),
+            warned,
+            "{out:?}"
+        );
+    }
+}
+
+/// Where the file's times begin decides which pictures a range means: when
+/// ffprobe cannot tell, the range is refused, not cut as if it were 0.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn a_range_is_refused_when_the_files_clock_is_unknown() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = Case::new("no_probe");
+    let source = case.footage("a.mp4", &["-c:v", "libx264", "-output_ts_offset", "5"]);
+    let bin = case.root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let broken = bin.join("ffprobe");
+    std::fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let export = |range: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_frametrace"))
+            .arg("export-video")
+            .arg(&case.dir)
+            .args([source.to_str().unwrap(), "--format", "mp4"])
+            .args(range)
+            .isolated()
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+    let out = export(&["--start", "1", "--duration", "1"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(files_under(&case.dir.join("artifacts/clips")).len(), 0);
+    // The whole file needs no clock; what is unknown is not logged as 0.
+    let out = export(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let log = std::fs::read_to_string(case.dir.join("artifacts/clips/export-log.jsonl")).unwrap();
+    let entry: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert!(entry["source_start_seconds"].is_null(), "{entry}");
 }

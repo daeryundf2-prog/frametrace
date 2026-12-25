@@ -315,6 +315,7 @@ fn running_clip(id: &str, key: &str, output: PathBuf) -> ClipJob {
         sha256: None,
         size_bytes: None,
         error: None,
+        warnings: Vec::new(),
         cancel_requested: false,
         progress_path: None,
         expected_bytes: None,

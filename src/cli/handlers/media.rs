@@ -5,7 +5,7 @@ use crate::case_db;
 use crate::telemetry;
 use crate::tool_policy::require_case_output_path;
 use crate::transcode;
-use crate::util::json_escape;
+use crate::util::{json_escape, print_result_warning};
 use crate::validation::{self, ValidationOptions};
 use crate::video_export::{self, ExportOptions};
 use std::path::{Path, PathBuf};
@@ -137,7 +137,7 @@ fn export_dav_with(
     let seconds = |value: Option<f64>| value.map_or_else(null, |value| format!("{value:.3}"));
     let es_frame_rate = es_timing.as_ref().map_or_else(null, |timing| {
         format!(
-            "{{\"fps\":{:.3},\"basis\":\"{}\",\"clip_seconds\":{:.3},\"recorded_seconds\":{},\"missing_seconds\":{}}}",
+            "{{\"fps\":{:.3},\"basis\":\"{}\",\"clip_seconds\":{:.3},\"recorded_seconds\":{},\"missing_seconds\":{},\"clock_jumps\":{},\"largest_jump_seconds\":{}}}",
             timing.fps,
             if timing.estimated {
                 "estimated — usual interval of the DHAV frame counters, applied to every frame; not a measured rate"
@@ -147,6 +147,8 @@ fn export_dav_with(
             timing.clip_seconds,
             seconds(timing.recorded_seconds),
             seconds(timing.missing_seconds()),
+            timing.clock_jumps,
+            timing.largest_jump_seconds,
         )
     });
     let frame_count_error = frame_count_error
@@ -197,10 +199,16 @@ fn export_dav_with(
             timing.fps,
             if timing.estimated { "추정" } else { "가정" }
         );
+        if timing.clock_jumps > 0 {
+            print_result_warning(&format!(
+                "프레임에 적힌 날짜가 {}번(가장 크게 {}초) 프레임 카운터와 맞지 않게 건너뜁니다 — 시계가 고쳐졌거나 녹화가 끊긴 것이며 둘을 구분할 수 없어, 이 시간은 녹화 시간에 넣지 않았습니다 (export-log es_frame_rate)",
+                timing.clock_jumps, timing.largest_jump_seconds
+            ));
+        }
         if let Some(missing) = timing.missing_seconds() {
-            println!(
-                "warning: 녹화 시간보다 {missing:.1}초 짧습니다 — 녹화가 멈췄거나 프레임레이트가 바뀐 구간이 있어 실제보다 빠르게 재생될 수 있습니다 (export-log es_frame_rate)"
-            );
+            print_result_warning(&format!(
+                "녹화 시간보다 {missing:.1}초 짧습니다 — 녹화가 멈췄거나 프레임레이트가 바뀐 구간이 있어 실제보다 빠르게 재생될 수 있습니다 (export-log es_frame_rate)"
+            ));
         }
     }
     println!("output: {}", requested_raw.display());
@@ -289,15 +297,8 @@ pub fn export_video(case_dir: &Path, selector: &str, options: ExportOptions) -> 
     println!("source: {}", result.source_path.display());
     println!("output: {}", result.output_path.display());
     println!("format: {}", result.format.extension());
-    if let Some(missing) = result.missing_at_start_seconds {
-        println!(
-            "warning: 선택한 구간의 앞 {missing:.1}초는 영상이 시작되기 전이라 클립에 없습니다 — 이 파일의 시각은 0초에서 시작하지 않습니다 (export-log missing_at_start_seconds)"
-        );
-    }
-    if let Some(missing) = result.missing_seconds {
-        println!(
-            "warning: 원본의 영상 프레임이 선택한 구간의 끝보다 {missing:.1}초 먼저 끝납니다 — 구간이 영상 끝을 지났거나, 소리만 더 길거나, 원본이 손상·잘린 경우입니다 (export-log missing_seconds)"
-        );
+    for warning in result.warnings() {
+        print_result_warning(&warning);
     }
     Ok(())
 }
