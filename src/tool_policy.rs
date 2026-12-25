@@ -101,6 +101,54 @@ pub fn describe_version_probe(
     }
 }
 
+/// Refuses a case folder in which a folder or file FrameTrace writes under
+/// its default name (logs, database, reports, artifacts) is a link leading
+/// out of the case: the write would land in, or overwrite, a file elsewhere.
+/// A linked evidence FILE is only read and stays allowed.
+pub fn require_case_without_outside_links(case_dir: &Path) -> Result<(), String> {
+    let Ok(case_root) = case_dir.canonicalize() else {
+        return Ok(()); // the caller reports a missing case folder
+    };
+    let check = |path: &Path, files_too: bool| -> Result<(), String> {
+        let is_link =
+            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !is_link
+            || !(files_too || path.is_dir())
+            || path
+                .canonicalize()
+                .is_ok_and(|target| target.starts_with(&case_root))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "케이스 안의 {} 이(가) 케이스 밖을 가리키는 링크입니다 — 결과물이 케이스 밖에 쓰이므로 진행하지 않습니다 (링크를 실제 폴더·파일로 바꾸십시오)",
+            path.display()
+        ))
+    };
+    for (folder, files_too) in [
+        ("", false),
+        ("evidence", false),
+        ("artifacts", false),
+        ("artifacts/Recovery", false),
+        ("artifacts/recovered", false),
+        ("evidence/logs", true),
+        ("db", true),
+        ("review", true),
+        ("reports", true),
+    ] {
+        let Ok(entries) = std::fs::read_dir(case_root.join(folder)) else {
+            continue; // not created yet
+        };
+        for entry in entries.flatten() {
+            check(&entry.path(), files_too)?;
+        }
+    }
+    for lane in crate::audit::KNOWN_CHAIN_LANES {
+        check(&case_root.join(lane), true)?;
+    }
+    Ok(())
+}
+
 pub fn require_case_output_path(
     case_dir: &Path,
     output_path: &Path,
