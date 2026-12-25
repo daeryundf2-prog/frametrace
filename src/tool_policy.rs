@@ -126,7 +126,7 @@ pub fn require_case_without_outside_links(case_dir: &Path) -> Result<(), String>
             path.display()
         ))
     };
-    // `join_rel`: a verbatim (`\\?\`) Windows root does not take `/` inside a name.
+    // Links and Windows junctions that lead out of the case.
     for folder in [
         "evidence",
         "evidence/logs",
@@ -711,8 +711,8 @@ mod tests {
         let _ = std::fs::remove_file(&probe);
     }
 
-    /// A link two folders deep: on Windows the case root is a verbatim path,
-    /// where a name joined with `/` finds nothing.
+    /// A folder two levels down that is a link (on Windows a junction, which
+    /// needs no privilege) to somewhere outside the case.
     #[test]
     fn a_nested_folder_linked_out_of_the_case_is_refused() {
         let base = std::env::temp_dir().join(format!("frametrace-links-{}", std::process::id()));
