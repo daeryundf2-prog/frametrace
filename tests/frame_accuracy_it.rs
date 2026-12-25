@@ -251,3 +251,249 @@ fn a_clip_shorter_than_its_range_says_so() {
         assert_eq!(entry["missing_seconds"].is_number(), short, "{entry}");
     }
 }
+
+/// The SPS of an Annex-B NAL unit with its VUI `bitstream_restriction`
+/// taken out, as encoders that do not state their reorder depth write it.
+fn without_reorder_depth(sps: &[u8]) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::new();
+    for &byte in sps {
+        if !(byte == 3 && raw.ends_with(&[0, 0])) {
+            raw.push(byte);
+        }
+    }
+    let bits: Vec<bool> = raw
+        .iter()
+        .flat_map(|byte| (0..8).rev().map(move |bit| byte >> bit & 1 == 1))
+        .collect();
+    let stop = bits.iter().rposition(|bit| *bit).unwrap();
+    // x264: flag 1, vectors-over-boundaries 1, two zero ue(v), then the two
+    // vector lengths, reorder depth and buffer size, ending at the stop bit.
+    let ends_at_stop = |start: usize| {
+        let mut at = start + 4;
+        for _ in 0..4 {
+            let zeros = bits[at..stop].iter().take_while(|bit| !**bit).count();
+            at += 2 * zeros + 1;
+            if at > stop {
+                return false;
+            }
+        }
+        at == stop && bits[start..start + 4].iter().all(|bit| *bit)
+    };
+    let flag = (0..stop - 8).rev().find(|at| ends_at_stop(*at)).unwrap();
+    let mut kept = bits[..flag].to_vec();
+    kept.extend([false, true]);
+    kept.resize(kept.len().next_multiple_of(8), false);
+    let mut out: Vec<u8> = Vec::new();
+    for byte in kept.chunks(8) {
+        let byte = byte.iter().fold(0, |acc, bit| acc << 1 | u8::from(*bit));
+        if byte <= 3 && out.ends_with(&[0, 0]) {
+            out.push(3);
+        }
+        out.push(byte);
+    }
+    out
+}
+
+/// Review P1-1: VideoToolbox and others leave the reorder depth out of the
+/// SPS; ffprobe then guesses "no reordering" from times in decoding order.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn unstated_reorder_depth_still_keeps_the_picture_order() {
+    let case = Case::new("es_depth");
+    let stream = case.footage("a.h264", &["-c:v", "libx264", "-bf", "3"]);
+    let reference = case.footage("a.mp4", &["-c:v", "libx264", "-bf", "3"]);
+    let bytes = std::fs::read(&stream).unwrap();
+    let mut starts: Vec<usize> = (0..bytes.len() - 3)
+        .filter(|at| bytes[*at..].starts_with(&[0, 0, 1]))
+        .map(|at| at + 3)
+        .collect();
+    starts.push(bytes.len() + 3);
+    let mut edited = Vec::new();
+    for pair in starts.windows(2) {
+        let nal = &bytes[pair[0]..pair[1] - 3];
+        edited.extend_from_slice(&[0, 0, 0, 1]);
+        if nal[0] & 31 == 7 {
+            let end = nal.iter().rposition(|byte| *byte != 0).unwrap() + 1;
+            edited.extend(without_reorder_depth(&nal[..end]));
+        } else {
+            edited.extend_from_slice(nal);
+        }
+    }
+    let stream = case.root.join("no_depth.h264");
+    std::fs::write(&stream, edited).unwrap();
+    let output = case.root.join("out.mp4");
+    frametrace::dav::remux_es_to_mp4(&stream, &output, 30000.0 / 1001.0, Some(60)).unwrap();
+    let (got, want) = (pictures(&output), pictures(&reference));
+    assert!(got == want, "{} of {} pictures", got.len(), want.len());
+}
+
+impl Case {
+    /// ffmpeg with `args`, writing `name`.
+    fn make(&self, name: &str, args: &[&str]) -> PathBuf {
+        let path = self.root.join(name);
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-v", "error"])
+            .args(args)
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    }
+
+    /// Exports `[start, start + duration)`; the output path, stdout and the
+    /// export-log entry.
+    fn clip(
+        &self,
+        source: &Path,
+        name: &str,
+        range: [&str; 2],
+        extra: &[&str],
+    ) -> (PathBuf, String, serde_json::Value) {
+        let output = self.dir.join("artifacts/clips").join(name);
+        let args = [
+            &[
+                source.to_str().unwrap(),
+                "--format",
+                "mp4",
+                "--start",
+                range[0],
+                "--duration",
+                range[1],
+                "--output",
+                output.to_str().unwrap(),
+            ],
+            extra,
+        ]
+        .concat();
+        let out = self.run(&["export-video"], &args);
+        assert!(out.status.success(), "{out:?}");
+        let log =
+            std::fs::read_to_string(self.dir.join("artifacts/clips/export-log.jsonl")).unwrap();
+        let entry = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        (output, String::from_utf8(out.stdout).unwrap(), entry)
+    }
+}
+
+/// Review P2-3: a picture that stands for seconds is not missing footage;
+/// footage that ends while the sound goes on is.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn only_absent_footage_is_called_missing() {
+    let case = Case::new("clip_gap");
+    // Pictures at 0, 0.1 … 1.0, then 3, 5 and 7 s.
+    let sparse = case.make(
+        "sparse.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x120:r=10:d=8",
+            "-vf",
+            "select='lte(n,10)+eq(n,30)+eq(n,50)+eq(n,70)'",
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "libx264",
+        ],
+    );
+    let (_, said, entry) = case.clip(&sparse, "sparse.mp4", ["0.4", "6.4"], &[]);
+    assert!(!said.contains("warning: "), "{said}");
+    assert!(entry["missing_seconds"].is_null(), "{entry}");
+
+    let sound_only_end = case.make(
+        "short_video.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x120:r=10:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=6",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+        ],
+    );
+    let (_, said, entry) = case.clip(&sound_only_end, "short.mp4", ["0", "6"], &[]);
+    assert!(said.contains("warning: "), "{said}");
+    let missing = entry["missing_seconds"].as_f64().unwrap();
+    assert!((missing - 4.0).abs() < 0.2, "{entry}");
+}
+
+/// A file whose first picture is at 5 s: the player shows 5 s there, so a
+/// range marked in the player must cut the same pictures. The review proxy
+/// of such a file begins at 0.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn a_range_follows_the_players_clock() {
+    let case = Case::new("clip_clock");
+    let input = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=160x120:r=25:d=6",
+        "-c:v",
+        "libx264",
+        "-g",
+        "25",
+    ];
+    let plain = case.make("plain.mp4", &input);
+    let late = case.make(
+        "late.mp4",
+        &[&input[..], &["-output_ts_offset", "5"]].concat(),
+    );
+    let fragments = [
+        "-output_ts_offset",
+        "5",
+        "-movflags",
+        "+frag_keyframe+empty_moov+delay_moov+frag_discont",
+    ];
+    let fragmented = case.make("fragments.mp4", &[&input[..], &fragments].concat());
+    let (want, _, _) = case.clip(&plain, "want.mp4", ["2", "1"], &[]);
+    let want = pictures(&want);
+    assert_eq!(want.len(), 25);
+    for (source, name) in [(&late, "late.mp4"), (&fragmented, "fragments.mp4")] {
+        let (got, _, entry) = case.clip(source, name, ["7", "1"], &[]);
+        assert!(pictures(&got) == want, "{name}: {entry}");
+        assert_eq!(entry["source_start_seconds"], 5.0, "{entry}");
+    }
+    let (got, _, _) = case.clip(&late, "proxy.mp4", ["2", "1"], &["--from-proxy"]);
+    assert!(pictures(&got) == want);
+}
+
+/// `%` is a counter in ffmpeg's image names: the picture went elsewhere.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn a_thumbnail_keeps_the_name_it_was_given() {
+    let case = Case::new("thumb_name");
+    let source = case.footage("a.mp4", &["-c:v", "libx264"]);
+    let output = case.dir.join("artifacts/thumbnails/50%d '확인'.jpg");
+    let out = case.run(
+        &["make-thumbnail"],
+        &[
+            source.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(output.is_file());
+}
+
+/// Review P2-5: folders that are only read may live elsewhere.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn linked_folders_that_are_only_read_do_not_block_the_case() {
+    let case = Case::new("read_links");
+    let outside = case.root.join("originals");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, case.dir.join("evidence/originals")).unwrap();
+    std::os::unix::fs::symlink(&outside, case.dir.join("photos")).unwrap();
+    let out = case.run(&["inspect"], &[]);
+    assert!(out.status.success(), "{out:?}");
+}

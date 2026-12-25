@@ -428,6 +428,9 @@ fn thumbnail_ffmpeg_args(
         "1".to_string(),
         "-q:v".to_string(),
         "3".to_string(),
+        // One picture, the name as given: `%d` in it is not a counter.
+        "-update".to_string(),
+        "1".to_string(),
         audit::path_string(output_path),
     ]
 }

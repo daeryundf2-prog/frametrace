@@ -101,29 +101,43 @@ fn frame_rate_fraction(fps: f64) -> Result<(u32, u32), String> {
     Ok(((fps * 1000.0).round() as u32, 1000))
 }
 
+/// The time limit for decoding `pictures`: `limit`, or more for a long
+/// stream — 10 pictures a second is slow even for 4K in software.
+fn decode_limit(limit: Option<u64>, pictures: u64) -> Option<u64> {
+    limit.map(|secs| secs.max(pictures / 10))
+}
+
 /// The pictures of `video` (picture n at n·delta) in the order the decoder
 /// shows them. Empty when the stream does not reorder pictures.
 fn display_order(video: &Path, delta: u32, timeout_secs: Option<u64>) -> Result<Vec<u32>, String> {
     let ffprobe = crate::tool_policy::resolve_tool_binary("ffprobe", &["ffprobe"])
         .map_err(|err| format!("{err} (needed for the picture order of the rebuilt video)"))?;
-    let probe = |args: &[&str]| -> Result<String, String> {
+    let probe = |entries: &str, limit: Option<u64>| -> Result<String, String> {
         let mut command = Command::new(&ffprobe);
+        // `-strict strict`: a stream that does not state its reorder depth
+        // is taken (and buffered) at the full depth; otherwise ffprobe
+        // guesses it from the times, which here are in decoding order.
         command
-            .args(["-v", "error", "-select_streams", "v:0", "-of", "csv=p=0"])
-            .args(args)
+            .args(["-v", "error", "-strict", "strict", "-threads", "0"])
+            .args(["-select_streams", "v:0", "-of", "default=nw=1"])
+            .args(["-show_entries", entries])
             .arg(video);
-        let stdout = checked(run_with_timeout(&mut command, timeout_secs)?, "ffprobe")?;
+        let stdout = checked(run_with_timeout(&mut command, limit)?, "ffprobe")?;
         Ok(String::from_utf8_lossy(&stdout).into_owned())
     };
-    if probe(&["-show_entries", "stream=has_b_frames"])?.trim() == "0" {
+    let values = |text: &str, key: &str| -> Vec<u32> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix(key)?.trim().parse().ok())
+            .collect()
+    };
+    let stream = probe("stream=has_b_frames,nb_frames", timeout_secs)?;
+    if values(&stream, "has_b_frames=").first() == Some(&0) {
         return Ok(Vec::new());
     }
-    // `-strict strict`: a stream that does not state its reorder depth is
-    // buffered to the full depth instead of guessed from its first pictures.
-    let frames = probe(&["-strict", "strict", "-show_entries", "frame=pts"])?;
-    Ok(frames
-        .lines()
-        .filter_map(|line| line.split(',').next()?.trim().parse::<u32>().ok())
+    let pictures = values(&stream, "nb_frames=").first().copied().unwrap_or(0);
+    let frames = probe("frame=pts", decode_limit(timeout_secs, u64::from(pictures)))?;
+    Ok(values(&frames, "pts=")
+        .into_iter()
         .map(|pts| pts / delta)
         .collect())
 }
@@ -260,6 +274,14 @@ mod tests {
         assert_eq!(frame_rate_fraction(14.925).unwrap(), (14925, 1000));
         assert!(frame_rate_fraction(f64::NAN).is_err());
         assert!(frame_rate_fraction(0.0).is_err());
+    }
+
+    /// Every picture is decoded: hours of 4K take longer than a fixed limit.
+    #[test]
+    fn the_time_limit_grows_with_the_picture_count() {
+        assert_eq!(decode_limit(Some(600), 900), Some(600));
+        assert!(decode_limit(Some(600), 4 * 3600 * 30).unwrap() > 4 * 3600 * 30 / 32);
+        assert_eq!(decode_limit(None, 900), None);
     }
 
     #[test]

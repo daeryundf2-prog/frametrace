@@ -81,6 +81,7 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
                         let options = crate::video_export::ExportOptions {
                             format: crate::video_export::ExportFormat::parse(format)?,
                             start_seconds: None,
+                            from_proxy: false,
                             duration_seconds: None,
                             output_path: Some(batch_output_path(
                                 case_dir,

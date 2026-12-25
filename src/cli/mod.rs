@@ -235,6 +235,7 @@ pub enum Commands {
         selector: String,
         #[arg(long)]
         format: String,
+        /// Seconds as the player shows them (MP4/WebM: the file's own times)
         #[arg(long)]
         start: Option<f64>,
         #[arg(long)]
@@ -243,6 +244,9 @@ pub enum Commands {
         output: Option<PathBuf>,
         #[arg(long)]
         timeout: Option<u64>,
+        /// --start was read off the review proxy, which always begins at 0
+        #[arg(long)]
+        from_proxy: bool,
         /// Burn exhibit label, case id, hash prefix, and ms timecode onto frames
         #[arg(long)]
         burn_in: bool,
@@ -922,6 +926,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             duration,
             output,
             timeout,
+            from_proxy,
             burn_in,
             exhibit,
             hash_source,
@@ -930,6 +935,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             let options = ExportOptions {
                 format: fmt,
                 start_seconds: start,
+                from_proxy,
                 duration_seconds: duration,
                 output_path: output,
                 timeout_secs: timeout,

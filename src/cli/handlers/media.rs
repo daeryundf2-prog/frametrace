@@ -127,18 +127,28 @@ fn export_dav_with(
         ),
     };
     let null = || "null".to_string();
-    // The ES fallback has no time table: say which rate its frames got.
-    let es_frame_rate = if method == "ffmpeg-dhav-demux" {
-        null()
+    // The ES fallback has no time table: say which rate its frames got, on
+    // what basis, and which recorded time the clip does not hold.
+    let es_timing = if method == "ffmpeg-dhav-demux" {
+        None
     } else {
-        match crate::dav::pinned_channel_fps(dav_file) {
-            Ok(Some(fps)) => format!("{{\"fps\":{fps:.3},\"basis\":\"dhav-frame-counters\"}}"),
-            _ => format!(
-                "{{\"fps\":{:.3},\"basis\":\"assumed — the frame counters give no rate; playback speed not verified\"}}",
-                crate::dav::ASSUMED_ES_FPS
-            ),
-        }
+        Some(crate::dav::es_timing(dav_file)?)
     };
+    let seconds = |value: Option<f64>| value.map_or_else(null, |value| format!("{value:.3}"));
+    let es_frame_rate = es_timing.as_ref().map_or_else(null, |timing| {
+        format!(
+            "{{\"fps\":{:.3},\"basis\":\"{}\",\"clip_seconds\":{:.3},\"recorded_seconds\":{},\"missing_seconds\":{}}}",
+            timing.fps,
+            if timing.estimated {
+                "estimated — usual interval of the DHAV frame counters, applied to every frame; not a measured rate"
+            } else {
+                "assumed — the frame counters give no rate; playback speed not verified"
+            },
+            timing.clip_seconds,
+            seconds(timing.recorded_seconds),
+            seconds(timing.missing_seconds()),
+        )
+    });
     let frame_count_error = frame_count_error
         .map(|err| format!("\"{}\"", json_escape(&err)))
         .unwrap_or_else(null);
@@ -181,6 +191,18 @@ fn export_dav_with(
             .map(|value| value.to_string())
             .unwrap_or_else(|| "-".to_string())
     );
+    if let Some(timing) = &es_timing {
+        println!(
+            "frame rate: {:.3} fps ({}) — 모든 프레임에 같은 간격을 매겼으며 원본의 시각이 아닙니다",
+            timing.fps,
+            if timing.estimated { "추정" } else { "가정" }
+        );
+        if let Some(missing) = timing.missing_seconds() {
+            println!(
+                "warning: 녹화 시간보다 {missing:.1}초 짧습니다 — 녹화가 멈췄거나 프레임레이트가 바뀐 구간이 있어 실제보다 빠르게 재생될 수 있습니다 (export-log es_frame_rate)"
+            );
+        }
+    }
     println!("output: {}", requested_raw.display());
     println!("output sha256: {output_sha256}");
     println!("note: keep the original DAV; field validation still requires real recorder samples.");
@@ -269,7 +291,7 @@ pub fn export_video(case_dir: &Path, selector: &str, options: ExportOptions) -> 
     println!("format: {}", result.format.extension());
     if let Some(missing) = result.missing_seconds {
         println!(
-            "warning: 선택한 구간보다 {missing:.1}초 짧습니다 — 원본이 손상·잘렸거나 구간이 영상 끝을 지났습니다 (export-log missing_seconds)"
+            "warning: 원본의 영상 프레임이 선택한 구간의 끝보다 {missing:.1}초 먼저 끝납니다 — 구간이 영상 끝을 지났거나, 소리만 더 길거나, 원본이 손상·잘린 경우입니다 (export-log missing_seconds)"
         );
     }
     Ok(())

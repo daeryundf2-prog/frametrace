@@ -197,8 +197,10 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
         return api_err("증거번호(exhibit) 값이 올바르지 않습니다.");
     }
     let hash_source = body_value(&request.body, "hash_source").as_deref() == Some("true");
+    // The range was marked on the review proxy (it begins at 0).
+    let from_proxy = body_value(&request.body, "from_proxy").as_deref() == Some("true");
     let key = format!(
-        "{}\u{1f}{selector}\u{1f}{start:.3}\u{1f}{duration:.3}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}",
+        "{}\u{1f}{selector}\u{1f}{start:.3}\u{1f}{duration:.3}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}\u{1f}{from_proxy}",
         case_dir.display(),
         exhibit.as_deref().unwrap_or_default()
     );
@@ -322,6 +324,9 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     }
     if hash_source {
         args.push("--hash-source".into());
+    }
+    if from_proxy {
+        args.push("--from-proxy".into());
     }
     let worker_state = Arc::clone(state);
     let worker_exe = exe.to_path_buf();

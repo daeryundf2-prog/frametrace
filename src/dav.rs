@@ -451,7 +451,7 @@ pub fn remux_dav_to_mp4(
 /// do not yield one (what ffmpeg assumes for an elementary stream).
 pub const ASSUMED_ES_FPS: f64 = 25.0;
 
-/// Extracts the first video channel and remuxes it at its recorded rate.
+/// Extracts the first video channel and remuxes it at its estimated rate.
 fn remux_through_es(
     dav_path: &Path,
     mp4_output: &Path,
@@ -460,45 +460,102 @@ fn remux_through_es(
     // R5-P12: a fresh name next to the output (never an existing file).
     let es_path = crate::util::unique_available_path(&mp4_output.with_extension("es.bin"));
     extract_video_es(dav_path, &es_path)?;
-    let fps = pinned_channel_fps(dav_path)?.unwrap_or(ASSUMED_ES_FPS);
+    let fps = es_timing(dav_path)?.fps;
     let result = remux_es_to_mp4(&es_path, mp4_output, fps, timeout_secs);
     let _ = std::fs::remove_file(&es_path);
     result
 }
 
-/// The frame rate of the pinned (first) video channel from the frames'
-/// millisecond counters (wrapping at 65535, as FFmpeg reads them): the
-/// mean interval, recording pauses left out. `None` when the counters do
-/// not advance plausibly.
-pub fn pinned_channel_fps(dav_path: &Path) -> Result<Option<f64>, String> {
-    let mut last: Option<(u16, u16)> = None;
-    let mut steps: Vec<u16> = Vec::new();
+/// The timing of an extracted elementary stream, which itself has none:
+/// every picture gets the same interval.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EsTiming {
+    pub fps: f64,
+    /// `fps` was estimated from the frame counters; `false` =
+    /// [`ASSUMED_ES_FPS`].
+    pub estimated: bool,
+    /// The length of the clip at `fps`.
+    pub clip_seconds: f64,
+    /// First to last picture by the recorder's counters (or its dates when
+    /// they span more). `None` when neither advances.
+    pub recorded_seconds: Option<f64>,
+}
+
+impl EsTiming {
+    /// Recorded time the constant-rate clip does not show: pauses, or
+    /// stretches recorded at a lower rate that play too fast.
+    pub fn missing_seconds(&self) -> Option<f64> {
+        self.recorded_seconds
+            .map(|recorded| recorded - self.clip_seconds)
+            .filter(|missing| *missing > 0.5)
+    }
+}
+
+/// Counters of display times step back by a few frames at B-pictures; a
+/// larger step back is the counter wrapping.
+const MAX_REORDER_MS: i64 = 2000;
+
+/// Estimates the timing of the pinned (first) video channel. The rate is
+/// the usual interval (median, averaged over intervals up to twice it) of
+/// the frames' millisecond counters, which wrap at 65535 as FFmpeg reads
+/// them. It is an estimate: a recorder that changes its rate has no single
+/// one — see [`EsTiming::missing_seconds`].
+pub fn es_timing(dav_path: &Path) -> Result<EsTiming, String> {
+    let mut channel: Option<u16> = None;
+    let mut times: Vec<i64> = Vec::new();
+    let mut dates: Option<(i64, i64)> = None;
     for frame in frames(dav_path)? {
         let frame = frame?;
-        if !is_video_frame(frame.stream_type) {
+        if !is_video_frame(frame.stream_type)
+            || *channel.get_or_insert(frame.channel) != frame.channel
+        {
             continue;
         }
-        if let Some((channel, before)) = last {
-            if frame.channel != channel {
-                continue;
+        let counter = i64::from(frame.timestamp_ms);
+        times.push(match times.last() {
+            None => counter,
+            Some(&before) => {
+                let step = (counter - before).rem_euclid(65_535);
+                before
+                    + if step >= 65_535 - MAX_REORDER_MS {
+                        step - 65_535
+                    } else {
+                        step
+                    }
             }
-            // `+ 65535` on a step back, i.e. one less than a wrapping u16.
-            let step = frame.timestamp_ms.wrapping_sub(before);
-            steps.push(step - u16::from(frame.timestamp_ms < before));
+        });
+        if let Some(date) = crate::anomaly::packed_date_seconds(&frame) {
+            let (first, last) = dates.unwrap_or((date, date));
+            dates = Some((first.min(date), last.max(date)));
         }
-        last = Some((frame.channel, frame.timestamp_ms));
     }
-    if steps.is_empty() {
-        return Ok(None);
-    }
+    let count = times.len() as f64;
+    times.sort_unstable();
+    let mut steps: Vec<i64> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
     steps.sort_unstable();
-    let median = steps[steps.len() / 2];
-    if !(1..=2000).contains(&median) {
-        return Ok(None);
-    }
-    let regular = &steps[..steps.partition_point(|step| *step <= median * 2)];
-    let total: u64 = regular.iter().map(|step| u64::from(*step)).sum();
-    Ok(Some(regular.len() as f64 * 1000.0 / total as f64))
+    let usual = steps
+        .get(steps.len() / 2)
+        .copied()
+        .filter(|median| (1..=2000).contains(median))
+        .map(|median| {
+            let regular = &steps[..steps.partition_point(|step| *step <= median * 2)];
+            regular.iter().sum::<i64>() as f64 / regular.len() as f64 / 1000.0
+        });
+    let interval = usual.unwrap_or(1.0 / ASSUMED_ES_FPS);
+    let by_counter = match (usual, times.first(), times.last()) {
+        (Some(_), Some(first), Some(last)) => Some((last - first) as f64 / 1000.0),
+        _ => None,
+    };
+    // Dates have whole seconds: they only decide beyond that error.
+    let by_date = dates
+        .map(|(first, last)| (last - first) as f64)
+        .filter(|span| *span > by_counter.unwrap_or(0.0) + 1.0);
+    Ok(EsTiming {
+        fps: 1.0 / interval,
+        estimated: usual.is_some(),
+        clip_seconds: count * interval,
+        recorded_seconds: by_date.or(by_counter).map(|span| span + interval),
+    })
 }
 
 /// Remuxes an Annex-B elementary stream into MP4 at `fps` without
@@ -778,9 +835,9 @@ mod tests {
             }
             let path = std::env::temp_dir().join(format!("ft-dav-{name}-{}", std::process::id()));
             std::fs::write(&path, &bytes).unwrap();
-            let fps = pinned_channel_fps(&path).unwrap();
+            let timing = es_timing(&path).unwrap();
             let _ = std::fs::remove_file(&path);
-            fps
+            timing.estimated.then_some(timing.fps)
         };
         // 0, 67, 133, 200 … ms from 60 s on, across the counter's wrap, with
         // a ten-second pause in the middle.
@@ -792,6 +849,66 @@ mod tests {
         assert!((fps - 15.0).abs() < 0.01, "{fps}");
         assert_eq!(write("still", &mut (0..5).map(|_| 0)), None);
         assert_eq!(write("one", &mut (0..1).map(|_| 7)), None);
+    }
+
+    /// Review P2-4: the constant rate of the clip is an estimate; what it
+    /// cannot carry is stated.
+    #[test]
+    fn es_timing_states_the_time_the_clip_does_not_hold() {
+        let write = |name: &str, times: &[(u32, u32)]| {
+            let bytes: Vec<u8> = times
+                .iter()
+                .flat_map(|(ms, date)| {
+                    build_frame_with_date(STREAM_VIDEO_P, 1, *date, (ms % 65_535) as u16, b"V")
+                })
+                .collect();
+            let path = std::env::temp_dir().join(format!("ft-dav-{name}-{}", std::process::id()));
+            std::fs::write(&path, &bytes).unwrap();
+            let timing = es_timing(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            timing
+        };
+        // 8 s at 25 fps, then 99 s at 1 fps.
+        let slow: Vec<_> = (0..200)
+            .map(|n| n * 40)
+            .chain((1..100).map(|n| 7960 + n * 1000))
+            .map(|ms| (ms, 0))
+            .collect();
+        let timing = write("slow", &slow);
+        assert!(timing.estimated);
+        assert!((timing.fps - 25.0).abs() < 0.01, "{timing:?}");
+        assert!((timing.clip_seconds - 11.96).abs() < 0.01, "{timing:?}");
+        assert!(
+            (timing.recorded_seconds.unwrap() - 107.0).abs() < 0.1,
+            "{timing:?}"
+        );
+        assert!(
+            (timing.missing_seconds().unwrap() - 95.04).abs() < 0.1,
+            "{timing:?}"
+        );
+        // Counters holding display times of an I B B P stream, 25 fps.
+        let reordered: Vec<_> = (0..50u32)
+            .flat_map(|gop| [2, 0, 1].map(|n| ((gop * 3 + n) * 40, 0)))
+            .collect();
+        let timing = write("reordered", &reordered);
+        assert!((timing.fps - 25.0).abs() < 0.01, "{timing:?}");
+        assert_eq!(timing.missing_seconds(), None, "{timing:?}");
+        // A pause longer than the counter's 65 s wrap shows in the dates.
+        let date = |minute: u32| (26 << 26) | (9 << 22) | (8 << 17) | (14 << 12) | (minute << 6);
+        let pause: Vec<_> = (0..50)
+            .map(|n| (n * 40, date(if n < 25 { 0 } else { 10 })))
+            .collect();
+        let timing = write("pause", &pause);
+        assert!(
+            (timing.missing_seconds().unwrap() - 598.0).abs() < 1.5,
+            "{timing:?}"
+        );
+        // No usable counters: an assumed rate, nothing measured.
+        let timing = write("none", &[(0, 0), (0, 0)]);
+        assert!(
+            !timing.estimated && timing.recorded_seconds.is_none(),
+            "{timing:?}"
+        );
     }
 
     fn build_frame_with_date(

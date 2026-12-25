@@ -1171,6 +1171,7 @@ async function exportClip(btn, burn) {
   const tin = parseClipTime(ans.in), tout = parseClipTime(ans.out);
   if (!Number.isFinite(tin) || !Number.isFinite(tout) || tout <= tin) { toast(t("clip.badRange")); return; }
   const body = { id: record.id, path: record.path || "", start: tin.toFixed(3), duration: (tout - tin).toFixed(3) };
+  if (playsProxy(record)) body.from_proxy = "true";
   if (burn) { body.burn_in = "true"; body.exhibit = (ans.exhibit || "").trim(); }
   await withBusy(btn, async () => {
     let data;

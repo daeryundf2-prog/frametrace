@@ -47,6 +47,9 @@ pub struct ExportOptions {
     pub format: ExportFormat,
     pub start_seconds: Option<f64>,
     pub duration_seconds: Option<f64>,
+    /// `start_seconds` was read off the review proxy, which begins at 0
+    /// even when the source's own times do not.
+    pub from_proxy: bool,
     pub output_path: Option<PathBuf>,
     pub timeout_secs: Option<u64>,
     pub burn_in: Option<BurnInSpec>,
@@ -63,8 +66,8 @@ pub struct ExportResult {
     pub source_path: PathBuf,
     pub output_path: PathBuf,
     pub format: ExportFormat,
-    /// Seconds of the requested range the clip does not hold (damaged or
-    /// cut-off source, or a range running past its end).
+    /// Seconds at the end of the requested range for which the source has
+    /// no video (range past its end, sound running on, cut-off file).
     pub missing_seconds: Option<f64>,
 }
 
@@ -163,25 +166,23 @@ pub fn export_video(
     // version for a clip made with the old one.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let part = crate::join::pid_part_path(&output_path, std::process::id());
-    let encoded_seconds = run_ffmpeg_export(
+    let clock = SourceClock::of(&source_path, options.from_proxy);
+    run_ffmpeg_export(
         &ffmpeg,
         case_dir,
         &source_path,
         &output_path,
         &part,
         options,
+        clock,
         label_sha256,
         &codecs,
     )
     .inspect_err(|_| {
         let _ = crate::join::remove_file_retry(&part);
     })?;
-    // Half a second of slack: frame intervals and audio padding.
-    let missing_seconds = options
-        .duration_seconds
-        .zip(encoded_seconds)
-        .map(|(asked, got)| asked - got)
-        .filter(|missing| *missing > 0.5);
+    let video_end = video_end_check(&source_path, options, clock);
+    let missing_seconds = video_end.unwrap_or(None);
     match crate::join::publish_part_as(&part, &output_path) {
         Ok(true) => {}
         Ok(false) => {
@@ -206,8 +207,8 @@ pub fn export_video(
         export_sha256.as_deref(),
         &codecs,
         &ffmpeg_version,
-        encoded_seconds,
-        missing_seconds,
+        clock,
+        video_end,
     )?;
 
     Ok(ExportResult {
@@ -235,7 +236,101 @@ fn export_codecs(
     }
 }
 
-/// Encodes into `write_path`; returns the seconds ffmpeg says it wrote.
+/// How the times of a range relate to the source file.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SourceClock {
+    /// The file's own time of its first picture or sound.
+    file_start: f64,
+    /// What the range's times read there: the same in a player showing the
+    /// file itself, 0 for a proxy and for files only seen through one.
+    range_start: f64,
+}
+
+impl SourceClock {
+    fn of(source: &Path, from_proxy: bool) -> Self {
+        let probe = crate::ffprobe::probe(source);
+        let file_start = probe
+            .raw_json
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|json| json["format"]["start_time"].as_str()?.parse::<f64>().ok())
+            .filter(|start| start.is_finite())
+            .unwrap_or(0.0);
+        // Players show the times written in MP4 and Matroska/WebM files
+        // (a negative start as 0); other containers play as a proxy.
+        let played_directly = probe
+            .format_name
+            .is_some_and(|name| name.contains("mp4") || name.contains("matroska"));
+        Self {
+            file_start,
+            range_start: if played_directly && !from_proxy {
+                file_start.max(0.0)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// `(start, end)` in seconds from the file's first picture or sound,
+    /// as ffmpeg counts them.
+    fn range(self, options: &ExportOptions) -> (Option<f64>, Option<f64>) {
+        let start = options.start_seconds.map(|start| start - self.range_start);
+        let end = options
+            .duration_seconds
+            .map(|duration| (start.unwrap_or(0.0) + duration).max(0.0));
+        (start.map(|start| start.max(0.0)), end)
+    }
+}
+
+/// Whether the source has video up to the end of the range: `Some(None)` =
+/// yes, `Some(Some(s))` = its video ends `s` seconds earlier, `None` = not
+/// checked (no end asked for, or ffprobe could not tell).
+fn video_end_check(
+    source: &Path,
+    options: &ExportOptions,
+    clock: SourceClock,
+) -> Option<Option<f64>> {
+    let (start, end) = clock.range(options);
+    let start = start.unwrap_or(0.0) + clock.file_start;
+    let end = end? + clock.file_start;
+    // Near the end first; the whole range only when nothing is found there
+    // (a cut-off file whose index points past its last byte).
+    let near = video_covered_until(source, start.max(end - 10.0), end + 2.0);
+    let covered = match near {
+        Some(until) if until >= end => near,
+        _ => video_covered_until(source, start, end + 60.0)
+            .into_iter()
+            .chain(near)
+            .reduce(f64::max),
+    }?;
+    // Half a second of slack: frame intervals and audio padding.
+    Some(Some(end - covered).filter(|missing| *missing > 0.5))
+}
+
+/// Until when the pictures stored between two file times last.
+fn video_covered_until(source: &Path, from: f64, to: f64) -> Option<f64> {
+    let ffprobe = resolve_tool_binary("ffprobe", &["ffprobe"]).ok()?;
+    let mut command = Command::new(ffprobe);
+    command
+        .args(["-v", "error", "-select_streams", "v:0", "-of", "csv=p=0"])
+        .args(["-show_entries", "packet=pts_time,duration_time"])
+        .args(["-read_intervals", &format!("{from:.3}%{to:.3}")])
+        .arg(source);
+    let output = crate::util::run_with_timeout(&mut command, Some(600)).ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',');
+            let shown: f64 = fields.next()?.trim().parse().ok()?;
+            let lasts: f64 = fields
+                .next()
+                .and_then(|text| text.trim().parse().ok())
+                .unwrap_or(0.0);
+            Some(shown + lasts)
+        })
+        .reduce(f64::max)
+}
+
+/// Encodes the range into `write_path`.
 #[allow(clippy::too_many_arguments)]
 fn run_ffmpeg_export(
     ffmpeg: &str,
@@ -244,21 +339,27 @@ fn run_ffmpeg_export(
     output_path: &Path,
     write_path: &Path,
     options: &ExportOptions,
+    clock: SourceClock,
     source_sha256: Option<&str>,
     codecs: &crate::ffmpeg_encoders::CodecChoice,
-) -> Result<Option<f64>, String> {
+) -> Result<(), String> {
     let mut args = ffmpeg_export_args(
         case_dir,
         source_path,
         output_path,
         options,
+        clock,
         source_sha256,
         codecs,
     );
     // The container is named by `-f` (the `.part` name has no usable
     // extension); ffmpeg writes to the in-progress name.
     if let Some(last) = args.last_mut() {
-        *last = audit::path_string(write_path);
+        // Absolute: with a burn-in label ffmpeg runs in the clips folder.
+        *last = audit::path_string(
+            &std::path::absolute(write_path)
+                .map_err(|err| format!("failed to resolve the output path: {err}"))?,
+        );
     }
     let final_path = output_path;
     let output_path = write_path;
@@ -324,29 +425,21 @@ fn run_ffmpeg_export(
     }
     // A range past the end of the footage: ffmpeg exits 0 with a container
     // that holds no picture.
-    let progress = String::from_utf8_lossy(&output.stderr);
-    if last_progress(&progress, "frame=") == Some("0") {
+    if encoded_frames(&output.stderr) == Some(0) {
         let _ = std::fs::remove_file(output_path);
         return Err(
             "선택한 구간에 영상 프레임이 없습니다 — 시작 시각이 영상 끝을 지났는지 확인하십시오 (no video frame in the selected range)"
                 .to_string(),
         );
     }
-    Ok(last_progress(&progress, "time=").and_then(clock_seconds))
+    Ok(())
 }
 
-/// The value of `key` in ffmpeg's last progress line
-/// (`frame=   90 … time=00:00:03.00 …`).
-fn last_progress<'a>(stderr: &'a str, key: &str) -> Option<&'a str> {
-    let (_, last) = stderr.rsplit_once(key)?;
-    last.split_whitespace().next()
-}
-
-/// `HH:MM:SS.ss` → seconds; `None` for `N/A`.
-fn clock_seconds(text: &str) -> Option<f64> {
-    text.split(':').try_fold(0.0, |total, part| {
-        Some(total * 60.0 + part.parse::<f64>().ok()?)
-    })
+/// The video frame count of ffmpeg's last progress line (`frame=   90 …`).
+fn encoded_frames(stderr: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(stderr);
+    let (_, last) = text.rsplit_once("frame=")?;
+    last.split_whitespace().next()?.parse().ok()
 }
 
 fn ffmpeg_export_args(
@@ -354,6 +447,7 @@ fn ffmpeg_export_args(
     source_path: &Path,
     output_path: &Path,
     options: &ExportOptions,
+    clock: SourceClock,
     source_sha256: Option<&str>,
     codecs: &crate::ffmpeg_encoders::CodecChoice,
 ) -> Vec<String> {
@@ -367,17 +461,21 @@ fn ffmpeg_export_args(
         "-i".to_string(),
         audit::path_string(source_path),
     ];
-    // IN arrives in whole milliseconds, up to 0.5 ms after the frame it was
-    // set on (0.066733 → 0.067), and ffmpeg keeps only frames at or after
-    // `-ss`: start half a millisecond early, end where asked.
-    let early = options.start_seconds.map_or(0.0, |start| start.min(0.0005));
-    if let Some(start) = options.start_seconds {
+    let (start, end) = clock.range(options);
+    if let Some(start) = start {
+        // IN arrives in whole milliseconds, up to 0.5 ms after the frame it
+        // was set on (0.066733 → 0.067), and ffmpeg keeps only frames at or
+        // after `-ss`.
         args.push("-ss".to_string());
-        args.push(format!("{:.4}", start - early));
+        args.push(format!("{:.4}", (start - 0.0005).max(0.0)));
     }
-    if let Some(duration) = options.duration_seconds {
-        args.push("-t".to_string());
-        args.push(format!("{:.4}", duration + early));
+    let mut video_filters = Vec::new();
+    if let Some(end) = end {
+        // Not `-t`: ffmpeg counts that from the first frame it keeps, which
+        // moves the end of the clip whenever that is not exactly IN.
+        video_filters.push(format!("trim=end={end:.4}"));
+        args.push("-af".to_string());
+        args.push(format!("atrim=end={end:.4}"));
     }
     args.extend([
         "-map".to_string(),
@@ -391,16 +489,18 @@ fn ffmpeg_export_args(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        args.extend([
-            "-vf".to_string(),
-            burn_in_filter(
-                case_dir,
-                source_path,
-                burn_in,
-                Some(&label_name),
-                source_sha256,
-            ),
-        ]);
+        video_filters.push(burn_in_filter(
+            case_dir,
+            source_path,
+            burn_in,
+            Some(&label_name),
+            source_sha256,
+            clock.range_start,
+        ));
+    }
+    if !video_filters.is_empty() {
+        args.push("-vf".to_string());
+        args.push(video_filters.join(","));
     }
 
     match options.format {
@@ -436,16 +536,13 @@ fn ffmpeg_export_args(
 
 /// The UTF-8 sidecar that carries the burn-in info line to drawtext's
 /// `textfile=` option. Sits next to the exported clip inside the case dir.
+///
+/// Named by a hash of the clip's name: the name goes into a filter option,
+/// where `'`, `:` or `%` of the clip's own name would break it.
 fn burn_in_label_path(output_path: &Path) -> PathBuf {
-    let mut name = output_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "clip".to_string());
-    name.push_str(".burn-in.txt");
-    output_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(name)
+    let name = output_path.file_name().unwrap_or_default();
+    let hash = crate::sha256::digest_bytes(name.as_encoded_bytes());
+    output_path.with_file_name(format!("{}.burn-in.txt", &hash[..16]))
 }
 
 /// The human-readable burn-in info line: optional exhibit label, case id,
@@ -503,6 +600,7 @@ fn burn_in_filter(
     spec: &BurnInSpec,
     label_file: Option<&str>,
     source_sha256: Option<&str>,
+    clock_offset: f64,
 ) -> String {
     // The font is staged next to the clip and referenced by basename —
     // absolute font paths inside filter options silently fail to load on
@@ -527,7 +625,7 @@ fn burn_in_filter(
     };
     format!(
         "drawtext={label_arg}:x=12:y=10:fontsize=22:fontcolor=white:borderw=2:bordercolor=black@0.85{font_arg},\
-         drawtext=text='%{{pts\\:hms}}':x=12:y=h-th-12:fontsize=24:fontcolor=white:borderw=2:bordercolor=black@0.85{font_arg}"
+         drawtext=text='%{{pts\\:hms\\:{clock_offset:.3}}}':x=12:y=h-th-12:fontsize=24:fontcolor=white:borderw=2:bordercolor=black@0.85{font_arg}"
     )
 }
 
@@ -753,19 +851,27 @@ fn write_export_log(
     source_export_sha256: Option<&str>,
     codecs: &crate::ffmpeg_encoders::CodecChoice,
     ffmpeg_version: &str,
-    encoded_seconds: Option<f64>,
-    missing_seconds: Option<f64>,
+    clock: SourceClock,
+    video_end: Option<Option<f64>>,
 ) -> Result<(), String> {
     let path = case_dir.join("artifacts/clips/export-log.jsonl");
     let exported_unix = now_unix()?;
     let output_sha256 = audit::digest_file(output_path)?;
-    let args = ffmpeg_export_args(case_dir, source_path, output_path, options, None, codecs);
+    let args = ffmpeg_export_args(
+        case_dir,
+        source_path,
+        output_path,
+        options,
+        clock,
+        None,
+        codecs,
+    );
     let source_hash_mismatch = match (source_index_sha256, source_export_sha256) {
         (Some(indexed), Some(live)) => Some(indexed != live),
         _ => None,
     };
     let line = format!(
-        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"encoded_seconds\":{},\"missing_seconds\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
+        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"source_start_seconds\":{},\"from_proxy\":{},\"range_end_checked\":{},\"missing_seconds\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
         exported_unix,
         json_escape(selector),
         json_escape(&source_path.to_string_lossy()),
@@ -779,8 +885,10 @@ fn write_export_log(
         options.format.extension(),
         optional_f64(options.start_seconds),
         optional_f64(options.duration_seconds),
-        optional_f64(encoded_seconds),
-        optional_f64(missing_seconds),
+        optional_f64(Some(clock.file_start)),
+        options.from_proxy,
+        video_end.is_some(),
+        optional_f64(video_end.flatten()),
         options
             .burn_in
             .as_ref()
@@ -889,6 +997,7 @@ mod tests {
             format: ExportFormat::Mp4,
             start_seconds: Some(1.0),
             duration_seconds: Some(2.0),
+            from_proxy: false,
             output_path: None,
             timeout_secs: None,
             burn_in: None,
@@ -899,6 +1008,7 @@ mod tests {
             Path::new("in.mp4"),
             Path::new("out.mp4"),
             &options,
+            super::SourceClock::default(),
             None,
             &crate::ffmpeg_encoders::CodecChoice::legacy_h264(),
         );
@@ -923,6 +1033,7 @@ mod tests {
             format: ExportFormat::Mp4,
             start_seconds: None,
             duration_seconds: None,
+            from_proxy: false,
             output_path: None,
             timeout_secs: None,
             burn_in: None,
@@ -938,7 +1049,7 @@ mod tests {
             None,
             &crate::ffmpeg_encoders::CodecChoice::legacy_h264(),
             "ffmpeg version OLD-BUILD-before-install",
-            None,
+            super::SourceClock::default(),
             None,
         )
         .unwrap();
@@ -962,6 +1073,7 @@ mod tests {
             format: ExportFormat::Mp4,
             start_seconds: None,
             duration_seconds: None,
+            from_proxy: false,
             output_path: None,
             timeout_secs: None,
             burn_in: None,
@@ -976,6 +1088,7 @@ mod tests {
                 Path::new("in.mp4"),
                 Path::new("out.mp4"),
                 options,
+                super::SourceClock::default(),
                 None,
                 &codecs,
             )
@@ -997,6 +1110,7 @@ mod tests {
                 Path::new("in.mp4"),
                 Path::new("out.mp4"),
                 &options,
+                super::SourceClock::default(),
                 None,
                 &enc::CodecChoice::legacy_h264(),
             )
@@ -1137,6 +1251,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The label file is named inside a filter option, where `'` and `%`
+    /// of the clip's own name broke the export.
+    #[test]
+    fn burn_in_label_file_name_needs_no_escaping() {
+        let name = |clip: &str| {
+            let path = super::burn_in_label_path(&Path::new("clips").join(clip));
+            assert_eq!(path.parent(), Some(Path::new("clips")));
+            path.file_name().unwrap().to_str().unwrap().to_string()
+        };
+        let odd = name("50% '확인', a:b\\c.mp4");
+        assert!(
+            odd.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            "{odd}"
+        );
+        assert_ne!(name("가.mp4"), name("나.mp4"));
+    }
+
     #[test]
     fn burn_in_filter_stamps_label_hash_and_timecode() {
         let spec = super::BurnInSpec {
@@ -1148,9 +1280,13 @@ mod tests {
             &spec,
             Some("clip.burn-in.txt"),
             Some("0123456789abcdef"),
+            5.0,
         );
         assert!(filter.contains("drawtext"));
-        assert!(filter.contains("pts\\:hms"), "ms timecode: {filter}");
+        assert!(
+            filter.contains("pts\\:hms\\:5.000"),
+            "ms timecode: {filter}"
+        );
         assert!(
             filter.contains("textfile='clip.burn-in.txt'"),
             "label rides a UTF-8 sidecar so non-ASCII argv never mangles it: {filter}"
