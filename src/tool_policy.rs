@@ -126,6 +126,7 @@ pub fn require_case_without_outside_links(case_dir: &Path) -> Result<(), String>
             path.display()
         ))
     };
+    // `join_rel`: a verbatim (`\\?\`) Windows root does not take `/` inside a name.
     for folder in [
         "evidence",
         "evidence/logs",
@@ -134,7 +135,7 @@ pub fn require_case_without_outside_links(case_dir: &Path) -> Result<(), String>
         "review",
         "reports",
     ] {
-        check(&case_root.join(folder), true)?;
+        check(&crate::audit::join_rel(&case_root, folder), true)?;
     }
     for (folder, files_too) in [
         ("artifacts", false),
@@ -145,7 +146,7 @@ pub fn require_case_without_outside_links(case_dir: &Path) -> Result<(), String>
         ("review", true),
         ("reports", true),
     ] {
-        let Ok(entries) = std::fs::read_dir(case_root.join(folder)) else {
+        let Ok(entries) = std::fs::read_dir(crate::audit::join_rel(&case_root, folder)) else {
             continue; // not created yet
         };
         for entry in entries.flatten() {
@@ -153,7 +154,7 @@ pub fn require_case_without_outside_links(case_dir: &Path) -> Result<(), String>
         }
     }
     for lane in crate::audit::KNOWN_CHAIN_LANES {
-        check(&case_root.join(lane), true)?;
+        check(&crate::audit::join_rel(&case_root, lane), true)?;
     }
     Ok(())
 }
@@ -708,6 +709,38 @@ mod tests {
             "unexpected resolution: {resolved}"
         );
         let _ = std::fs::remove_file(&probe);
+    }
+
+    /// A link two folders deep: on Windows the case root is a verbatim path,
+    /// where a name joined with `/` finds nothing.
+    #[test]
+    fn a_nested_folder_linked_out_of_the_case_is_refused() {
+        let base = std::env::temp_dir().join(format!("frametrace-links-{}", std::process::id()));
+        let (case, outside) = (base.join("case"), base.join("outside"));
+        std::fs::create_dir_all(case.join("evidence")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(super::require_case_without_outside_links(&case).is_ok());
+        let link = case.join("evidence").join("logs");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()
+                .expect("run mklink")
+                .status
+                .success()
+        );
+        let result = super::require_case_without_outside_links(&case);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&link);
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(result.is_err());
     }
 
     #[test]
