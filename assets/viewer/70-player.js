@@ -42,6 +42,23 @@ function frameDuration() {
   return Number.isFinite(fps) && fps >= 1 && fps <= 1000 ? 1 / fps : 1 / 30;
 }
 
+// The media time of the picture each player last presented. currentTime is
+// only the seek position: usually somewhere inside that picture's interval,
+// and after a seek to a picture's exact start (truncated to microseconds)
+// often just before it, with the previous picture still on screen.
+const shownFrames = new WeakMap();
+function trackShownFrame(video) {
+  if (!video.requestVideoFrameCallback) return;
+  const next = () => video.requestVideoFrameCallback((_, meta) => { shownFrames.set(video, meta.mediaTime); next(); });
+  next();
+}
+// The start of the picture on screen; the seek position when unknown.
+function shownFrameTime(video) {
+  const shown = shownFrames.get(video);
+  const now = video.currentTime;
+  return video.seeking || shown === undefined || shown > now + 0.002 || now - shown > 1 ? now : shown;
+}
+
 function stopShuttle() {
   // Forward shuttle borrowed playbackRate; give it back so the rate chip
   // (state.layout.rate) and the real rate stay consistent.
@@ -59,7 +76,14 @@ function stepFrame(dir) {
   stopShuttle();
   if (!video.paused) video.pause();
   const max = Number.isFinite(video.duration) ? video.duration : 1e9;
-  video.currentTime = Math.max(0, Math.min(max, video.currentTime + dir * frameDuration()));
+  // Aim at the middle of the neighbouring picture: its exact start would
+  // often still show the current one.
+  const step = frameDuration();
+  const now = video.currentTime;
+  const shown = shownFrameTime(video);
+  const known = !video.seeking && shownFrames.has(video);
+  const target = known && (dir < 0 || now - shown < step) ? shown + (dir + 0.5) * step : now + dir * step;
+  video.currentTime = Math.max(0, Math.min(max, target));
 }
 
 function shuttleKey(dir) {
@@ -377,6 +401,12 @@ function refused(d){if(!d||!d.refused)return false;if(!d.none)applyDesc(d,false)
 function doMark(m){if(!cur)return;call("focus",cur.id,function(f){if(f===undefined){dead();return;}call("mark",m||null,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,true);});});}
 function doHist(op){call(op,null,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,false);note(op==="undo"?${jsLit(t("player.undone"))}:${jsLit(t("player.redone"))});});}
 function doTag(t){if(!cur)return;call("focus",cur.id,function(f){if(f===undefined){dead();return;}call("toggleTag",t,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,false);});});}
+// Same rule as the viewer's shownFrameTime().
+var shownAt=null;
+function trackShown(){if(v.requestVideoFrameCallback)v.requestVideoFrameCallback(function(n,m){shownAt=m.mediaTime;trackShown();});}
+trackShown();
+v.addEventListener("loadstart",function(){shownAt=null;});
+function shownT(){var now=v.currentTime;return v.seeking||shownAt===null||shownAt>now+0.002||now-shownAt>1?now:shownAt;}
 function skip(d){v.currentTime=Math.max(0,Math.min(v.duration||1e9,v.currentTime+d));}
 function stepRate(d){var i=RATES.indexOf(Number(rate.value));var n=RATES[Math.max(0,Math.min(RATES.length-1,(i<0?3:i)+d))];rate.value=String(n);v.playbackRate=n;}
 document.getElementById("b10").onclick=function(){skip(-10)};
@@ -394,7 +424,7 @@ if(!v.videoWidth){note(${jsLit(t("player.noVideo"))});return;}
 var c=document.createElement("canvas");c.width=v.videoWidth;c.height=v.videoHeight;
 c.getContext("2d").drawImage(v,0,0);
 var du=c.toDataURL("image/jpeg",0.92);
-var arg={id:cur?cur.id:"unknown",image:du.slice(du.indexOf(",")+1),time:v.currentTime.toFixed(2),rid:TOKEN+"-"+Date.now().toString(36)+"-"+(++capN)};
+var arg={id:cur?cur.id:"unknown",image:du.slice(du.indexOf(",")+1),time:shownT().toFixed(6),rid:TOKEN+"-"+Date.now().toString(36)+"-"+(++capN)};
 capture(arg);
 };
 // R7 U6: the opener path (a direct __ftBridge call) has the same time

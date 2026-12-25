@@ -934,7 +934,7 @@ async function captureCurrentFrame(videoEl, recordId, btn) {
   const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
   const b64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
   await withBusy(btn, async () => {
-    const data = await viewerPost("/api/capture-frame", { id: recordId, image: b64, time: videoEl.currentTime.toFixed(2) });
+    const data = await viewerPost("/api/capture-frame", { id: recordId, image: b64, time: shownFrameTime(videoEl).toFixed(6) });
     if (!data.ok) throw new Error(data.error || "");
     toast(tf("toast.captureSaved", { path: data.path }));
   }, { fail: err => (err instanceof TypeError || err instanceof SyntaxError) ? t("toast.captureOffline") : tf("toast.captureFail", { err: err?.message || "" }) });
@@ -964,7 +964,8 @@ function setRangePoint(which) {
   if (refuseLockedEdit()) return; // R5 U1
   const video = currentVideo();
   const record = selectedRecord();
-  const now = video ? Number(video.currentTime) : NaN;
+  // IN is the start of the picture on screen, so the clip begins with it.
+  const now = !video ? NaN : Number(which === "in" ? shownFrameTime(video) : video.currentTime);
   if (!video || !record || !Number.isFinite(now)) { toast(t("toast.pickEvidence")); return; }
   const existing = state.ranges[record.id] || { in: null, out: null };
   const range = { in: existing.in ?? null, out: existing.out ?? null };

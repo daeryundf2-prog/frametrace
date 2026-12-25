@@ -57,6 +57,7 @@ const htmlNull = buildViewer({}, true);
 const htmlNoCaseX = buildViewer({}, false, { nullManifest: true, caseDir: 'C:/cases/case-x' });
 const htmlNoCaseY = buildViewer({}, false, { nullManifest: true, caseDir: 'C:/cases/case-y' });
 let captures = 0;
+let lastCapture = null;
 // '401' (R5 U8) | 'slow' (R6 U7: answers 200 after 1.5 s) | 'hang' (R7 U6).
 let capMode = '401';
 const hungCaptures = [];
@@ -64,6 +65,9 @@ const server = createServer((req, res) => {
   // R5 U8: the frame-capture POST is refused (401) like a stale cookie.
   if (req.url.startsWith('/api/capture-frame')) {
     captures += 1;
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', () => { try { lastCapture = JSON.parse(body); } catch { lastCapture = null; } });
     res.setHeader('Content-Type', 'application/json');
     if (capMode === 'hang') {
       // R7 U6: the capture POST never answers (until released).
@@ -271,6 +275,44 @@ try {
       const g1 = await time();
       check(`${label} steps ${want.toFixed(4)} s`, Math.abs(g1 - g0 - want) < 0.005, `${g0} -> ${g1}`);
     }
+  }
+  // 29.97 fps footage in the viewer's own player: one key press is one
+  // picture, and IN / the capture record name the picture on screen (the
+  // seek position alone pointed at its neighbour).
+  {
+    const pg = await browser.newPage();
+    pg.on('pageerror', (e) => errors.push('ntsc: ' + String(e)));
+    const clip = readFileSync(join(root, 'tests/fixtures/ntsc-2997.webm'));
+    await pg.route((url) => /\.mp4|\/media/.test(url.href), (route) => {
+      const from = Number(/bytes=(\d+)/.exec(route.request().headers().range || 'bytes=0')[1]);
+      route.fulfill({ status: 206, body: clip.subarray(from), headers: { 'Content-Type': 'video/webm', 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${from}-${clip.length - 1}/${clip.length}` } });
+    });
+    await pg.goto(base);
+    await pg.locator('.card[data-id="vid_e"]').click();
+    await pg.waitForFunction(() => document.querySelector('#mediaStage video')?.readyState >= 2, null, { timeout: 15000 });
+    await pg.evaluate(() => {
+      document.activeElement?.blur();
+      const v = document.querySelector('#mediaStage video');
+      window.__shown = 0;
+      const next = () => v.requestVideoFrameCallback((_, m) => { window.__shown = m.mediaTime; next(); });
+      next();
+    });
+    const frame = async () => { await pg.waitForTimeout(250); return Math.round(await pg.evaluate(() => window.__shown) * 30000 / 1001); };
+    const seen = [];
+    for (const k of ['.', '.', '.', '.', '.', '.', ',', ',', ',']) { await pg.keyboard.press(k); seen.push(await frame()); }
+    check('29.97 fps: each "." / "," moves exactly one picture', seen.join() === '1,2,3,4,5,6,5,4,3', seen.join());
+    lastCapture = null;
+    await pg.evaluate(() => document.getElementById('btnCaptureFrame').click());
+    for (let i = 0; i < 40 && !lastCapture; i++) await pg.waitForTimeout(50);
+    check('29.97 fps: the capture records the time of the picture on screen', Math.abs(Number(lastCapture?.time) - 3 * 1001 / 30000) < 0.001, String(lastCapture?.time));
+    captures = 0;
+    await pg.keyboard.press('i');
+    await pg.keyboard.press('.'); await frame();
+    await pg.keyboard.press('o');
+    await pg.evaluate(() => document.getElementById('btnExportClip').click());
+    const inField = await pg.locator('input[type="text"][id$="f0"]').first().inputValue({ timeout: 5000 }).catch((e) => String(e));
+    check('29.97 fps: IN is the picture on screen', inField === '0.100', inField);
+    await pg.close();
   }
   // R5 U8: the pop-out's capture goes through the viewer's common POST door:
   // a 401 reads as the authorization refusal (and tells the host), never
