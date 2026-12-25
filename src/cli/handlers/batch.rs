@@ -633,7 +633,7 @@ pub fn export_marks(case_dir: &Path, output: Option<&Path>) -> Result<(), String
         .iter()
         .map(|mark| {
             format!(
-                "{{\"id\":\"{}\",\"status\":\"{}\",\"marked_unix\":{}{}{}}}",
+                "{{\"id\":\"{}\",\"status\":\"{}\",\"marked_unix\":{}{}{}{}}}",
                 crate::util::json_escape(&mark.record_id),
                 crate::util::json_escape(&mark.status),
                 mark.marked_unix,
@@ -644,6 +644,9 @@ pub fn export_marks(case_dir: &Path, output: Option<&Path>) -> Result<(), String
                 mark.note
                     .as_deref()
                     .map(|note| format!(",\"note\":\"{}\"", crate::util::json_escape(note)))
+                    .unwrap_or_default(),
+                mark.range
+                    .map(|range| format!(",\"range\":{}", serde_json::json!(range)))
                     .unwrap_or_default(),
             )
         })

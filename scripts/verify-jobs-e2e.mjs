@@ -311,6 +311,8 @@ try {
       await new Promise((r) => { video.addEventListener('seeked', r, { once: true }); video.currentTime = t; });
       document.getElementById(btn).click();
     }, [t, btn]);
+    // The point is stored once the player has reported its picture.
+    await v.waitForTimeout(1000);
   }
   // Toasts vanish after ~3 s; keep every one shown from here on so a
   // missing summary can be explained (e.g. "server unreachable", failure).

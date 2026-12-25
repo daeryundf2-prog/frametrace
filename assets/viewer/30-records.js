@@ -1801,7 +1801,7 @@ function nextDraftSeq() {
 }
 function draftNormRange(r) {
   return r && typeof r === "object" && (Number.isFinite(r.in) || Number.isFinite(r.out))
-    ? { in: Number.isFinite(r.in) ? r.in : null, out: Number.isFinite(r.out) ? r.out : null }
+    ? { in: Number.isFinite(r.in) ? r.in : null, out: Number.isFinite(r.out) ? r.out : null, ...(r.clock === "proxy" || r.clock === "source" ? { clock: r.clock } : {}) }
     : null;
 }
 function draftRangeOf(id) {

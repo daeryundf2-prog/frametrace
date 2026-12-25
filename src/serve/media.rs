@@ -25,6 +25,10 @@ pub(crate) fn api_capture_frame(request: &Request, state: &SharedState) -> Strin
     if !time.is_empty() && !time.parse::<f64>().is_ok_and(|t| t.is_finite() && t >= 0.0) {
         return api_err("재생 시각 값이 올바르지 않습니다.");
     }
+    // Whether that position is the proxy's (from 0) or the file's own.
+    let clock = body_value(&request.body, "clock")
+        .and_then(|text| crate::case_db::RangeClock::parse(&text))
+        .map(crate::case_db::RangeClock::as_str);
     let image_b64 = body_value(&request.body, "image").unwrap_or_default();
     // The route's request cap is MAX_CAPTURE_FRAME_BODY (http.rs): a 4K
     // JPEG's base64 easily exceeds the generic 4 MiB MAX_BODY.
@@ -75,11 +79,12 @@ pub(crate) fn api_capture_frame(request: &Request, state: &SharedState) -> Strin
     let logged = audit::append_chained_jsonl(
         &case_dir.join("evidence/logs/capture-log.jsonl"),
         &format!(
-            "{{\"event\":\"frame-capture\",\"record_id\":{},\"output\":{},\"sha256\":{},\"video_time_seconds\":{},\"unix\":{stamp}}}",
+            "{{\"event\":\"frame-capture\",\"record_id\":{},\"output\":{},\"sha256\":{},\"video_time_seconds\":{},\"video_time_clock\":{},\"unix\":{stamp}}}",
             json_string(&id),
             json_string(&rel),
             json_string(&digest),
-            json_string(&time)
+            json_string(&time),
+            clock.map_or_else(|| "null".to_string(), json_string)
         ),
     );
     if let Err(err) = logged {

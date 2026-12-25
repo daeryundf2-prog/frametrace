@@ -227,6 +227,7 @@ fn signoff_content_json_unchanged_by_revision_table() {
             range: Some(crate::case_db::RangeSpan {
                 start: Some(1.5),
                 end: Some(4.0),
+                clock: None,
             }),
         },
     ];

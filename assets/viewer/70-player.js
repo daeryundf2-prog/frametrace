@@ -42,37 +42,109 @@ function frameDuration() {
   return Number.isFinite(fps) && fps >= 1 && fps <= 1000 ? 1 / fps : 1 / 30;
 }
 
-// What each player shows: `time` = the media time of the picture last
-// presented, `fresh` = no seek since then. currentTime is only the seek
-// position: usually somewhere inside that picture's interval (seconds past
-// its start in variable-rate footage), and after a seek to a picture's
-// exact start (truncated to microseconds) often just before it.
-// The pop-out carries copies of these two functions (their source text).
+// Which picture each player shows. currentTime is only the seek position:
+// usually somewhere inside that picture's interval (seconds past its start
+// in variable-rate footage), and after a seek to a picture's exact start
+// (truncated to microseconds) often just before it. The browser reports
+// every presented picture's own time, once per seek, but at any moment:
+// even before the seek counts as finished. `time` is the last report and
+// `known` whether it is certainly the picture on screen (`moves` counts the
+// seeks not made by a frame step, `steps` those still to be reported):
+// - a seek begun on a known, resting picture has one picture in flight, so
+//   the next report is its own, however early it comes;
+// - otherwise (a seek overtaken by another, playback just stopped) reports
+//   of either may still come: the last one counts once they have ceased.
+// Nothing is ever estimated: whoever needs the picture waits for it
+// (pictureShown). The pop-out carries copies of these two functions (their
+// source text).
 const shownFrames = new WeakMap();
 function trackShownFrame(video) {
   if (!video.requestVideoFrameCallback) return;
-  const shown = { time: null, fresh: false, seeks: 0 };
+  const shown = { time: null, known: false, waiting: [], moves: 0, steps: 0 };
   shownFrames.set(video, shown);
+  let resting = true; // the running seek began on a known, resting picture
+  let reports = 0; // since the last seek
+  let at = 0; // where the known picture was reached
+  let timer = 0;
+  const settle = () => {
+    clearTimeout(timer);
+    shown.known = true;
+    at = video.currentTime;
+    shown.waiting.splice(0).forEach(done => done(shown.time));
+  };
+  const settleWhenQuiet = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (!video.seeking && shown.time !== null && !video.ownerDocument.hidden) settle();
+    }, reports ? 400 : 3000);
+  };
   const next = () => video.requestVideoFrameCallback((_, meta) => {
-    shown.time = meta.mediaTime;
-    shown.fresh = !video.seeking;
     next();
+    shown.time = meta.mediaTime;
+    reports += 1;
+    if (resting || (!video.paused && !video.seeking && reports > 1)) settle();
+    else settleWhenQuiet();
   });
   next();
-  video.addEventListener("seeking", () => { shown.fresh = false; shown.seeks += 1; });
-  video.addEventListener("loadstart", () => { shown.fresh = false; shown.time = null; });
-  // A seek that changes nothing (past the end) presents nothing.
-  video.addEventListener("seeked", () => {
-    const seek = shown.seeks;
-    setTimeout(() => { if (seek === shown.seeks && !video.seeking && shown.time !== null) shown.fresh = true; }, 500);
+  video.addEventListener("loadstart", () => {
+    clearTimeout(timer);
+    shown.time = null;
+    shown.known = false;
+    resting = true;
+    reports = 0;
   });
+  video.addEventListener("seeking", () => {
+    clearTimeout(timer);
+    if (shown.steps) shown.steps -= 1; else shown.moves += 1;
+    resting = shown.known && video.paused;
+    shown.known = false;
+    reports = 0;
+  });
+  video.addEventListener("seeked", () => {
+    if (video.seeking) return;
+    // Known: the picture came first, and whoever asked since then waits.
+    // A seek to where the player already is presents nothing.
+    if (shown.known || (resting && video.currentTime === at)) settle();
+    else settleWhenQuiet();
+  });
+  video.addEventListener("play", () => { resting = false; });
+  // One more picture may be on its way when playback stops.
+  video.addEventListener("pause", () => { shown.known = false; resting = false; settleWhenQuiet(); });
   // A hidden page plays on without presenting pictures.
-  video.addEventListener("timeupdate", () => { if (video.ownerDocument.hidden && !video.paused) shown.fresh = false; });
+  video.addEventListener("timeupdate", () => { if (video.ownerDocument.hidden && !video.paused) { shown.known = false; shown.time = null; reports = 0; } });
 }
-// The start of the picture on screen; the seek position when unknown.
-function shownFrameTime(video) {
+// The time of the picture on screen, as a promise: at once when known, else
+// when the player has reported it; null if it does not within 5 s. While
+// playing, the picture is the next one, drawable right when this resolves.
+// A player that opened no file has no picture, only a position.
+function pictureShown(video) {
   const shown = shownFrames.get(video);
-  return shown && shown.fresh ? shown.time : video.currentTime;
+  if (!shown || !video.readyState) return Promise.resolve(video.currentTime);
+  if (shown.known && !video.seeking && video.paused) return Promise.resolve(shown.time);
+  return new Promise(done => {
+    shown.waiting.push(done);
+    setTimeout(() => done(null), 5000);
+  });
+}
+
+// Frame steps, IN / OUT and captures act in the order they were asked for,
+// each on the picture the one before left on screen. `act(picture)` gets
+// null when that picture cannot be told: another one was loaded or sought
+// meanwhile, or the player does not report it.
+let playerQueue = Promise.resolve();
+let playerQueued = 0;
+function onShownPicture(video, act) {
+  const shown = shownFrames.get(video);
+  const moves = shown ? shown.moves : 0;
+  return inPlayerOrder(async () => {
+    const picture = currentVideo() === video ? await pictureShown(video) : null;
+    return act(currentVideo() === video && (!shown || shown.moves === moves) ? picture : null);
+  });
+}
+function inPlayerOrder(action) {
+  playerQueued += 1;
+  playerQueue = playerQueue.then(action).catch(err => { console.error(err); toast(t("toast.pictureUnknown")); }).finally(() => { playerQueued -= 1; });
+  return playerQueue;
 }
 
 function stopShuttle() {
@@ -87,77 +159,78 @@ function stopShuttle() {
 }
 
 // The shortest interval between pictures to expect. Variable-rate footage
-// has a higher r_frame_rate than average; absurd values are timestamps
-// ticks, not rates.
+// has a higher r_frame_rate than average; absurd values are timestamp
+// ticks, not rates. `sure` only when the file states one: the 1/30 s
+// default would skip every other picture of 60 fps footage.
 function finestFrame() {
   const rec = typeof selectedRecord === "function" ? selectedRecord() : null;
   const tick = Number(rec?.tickRate);
   const average = frameDuration();
-  return { step: tick <= 240 ? Math.min(average, 1 / tick) : average, sure: !(tick > 240) };
+  return { step: tick <= 240 ? Math.min(average, 1 / tick) : average, sure: tick <= 240 };
 }
 
+// Null = moved elsewhere meanwhile, or not reported: the step ends there.
 async function showAt(video, time) {
   const shown = shownFrames.get(video);
-  shown.fresh = false;
+  const moves = shown.moves;
+  shown.steps += 1;
   video.currentTime = time;
-  for (let i = 0; i < 100 && !shown.fresh; i++) await new Promise(done => setTimeout(done, 10));
-  return shown.time;
+  const picture = await pictureShown(video);
+  return shown.moves === moves ? picture : null;
 }
 
 // Shows the picture before / after the one on screen, whatever the
 // interval: the times come from the pictures, the rate is only a guess.
 async function showNeighbour(video, dir) {
-  const from = shownFrameTime(video);
+  const from = await pictureShown(video);
+  if (from === null) return;
   if (dir < 0) { await showAt(video, Math.max(0, from - 0.002)); return; }
   const max = Number.isFinite(video.duration) ? video.duration : 1e9;
   const { step, sure } = finestFrame();
   let same = from; // the latest time known to still show `from`
   let probe = Math.min(max, from + 1.5 * step);
   let next = await showAt(video, probe);
+  if (next === null) return;
   const first = next;
   for (let reach = 3 * step; next <= from && probe < max; reach *= 2) {
     same = probe;
     probe = Math.min(max, from + reach);
     next = await showAt(video, probe);
+    if (next === null) return;
   }
   if (next <= from) return; // the last picture
   if (sure && next === first && Math.abs(next - from - step) < 0.002) return;
   // Something may lie in between: look right before it, then halve.
   for (probe = next - 0.002; next - same > 0.003; probe = (same + next) / 2) {
     const seen = await showAt(video, probe);
+    if (seen === null) return;
     if (seen > from) next = seen;
     else same = probe;
   }
   await showAt(video, Math.min(max, next + 0.001));
 }
 
-const pendingSteps = { video: null, count: 0, busy: false };
-async function stepFrame(dir) {
+// `held`: a key repeating faster than pictures can be found; its extra
+// repeats are dropped, a press never is.
+function stepFrame(dir, held) {
   const video = playableVideo();
   if (!video) { toast(t("toast.noVideo")); return; }
+  if (held && playerQueued) return;
   stopShuttle();
-  if (!video.paused) video.pause();
-  if (!shownFrames.get(video)?.fresh && !(pendingSteps.busy && pendingSteps.video === video)) {
+  const shown = shownFrames.get(video);
+  if (!video.paused) {
+    video.pause();
+    if (shown) shown.known = false; // the pause event comes too late for the step below
+  }
+  if (!shown) {
     // This browser does not say which picture it shows.
     const max = Number.isFinite(video.duration) ? video.duration : 1e9;
     video.currentTime = Math.max(0, Math.min(max, video.currentTime + dir * frameDuration()));
     return;
   }
-  if (pendingSteps.video !== video) { pendingSteps.video = video; pendingSteps.count = 0; }
-  // A held key repeats faster than pictures can be found.
-  pendingSteps.count = Math.max(-5, Math.min(5, pendingSteps.count + dir));
-  if (pendingSteps.busy) return;
-  pendingSteps.busy = true;
-  try {
-    while (pendingSteps.count && pendingSteps.video === currentVideo() && pendingSteps.video.paused) {
-      const now = Math.sign(pendingSteps.count);
-      pendingSteps.count -= now;
-      await showNeighbour(pendingSteps.video, now);
-    }
-  } finally {
-    pendingSteps.count = 0;
-    pendingSteps.busy = false;
-  }
+  inPlayerOrder(async () => {
+    if (currentVideo() === video && video.paused) await showNeighbour(video, dir);
+  });
 }
 
 function shuttleKey(dir) {
@@ -216,6 +289,7 @@ function playerDescriptor() {
     status: record.status,
     statusLabel: statusLabel(record.status),
     src: mediaSrcFor(record),
+    clock: playsProxy(record) ? "proxy" : "source",
     mark: state.marks[record.id]?.status || "",
     tags: tagListFor(record),
     warnings: record.warnings || [],
@@ -287,7 +361,7 @@ const viewerBridge = {
     if (rid && seen.has(rid)) return seen.get(rid);
     const run = (async () => {
       try {
-        const body = arg && typeof arg === "object" ? { id: String(arg.id || "unknown"), image: String(arg.image || ""), time: String(arg.time || "") } : {};
+        const body = arg && typeof arg === "object" ? { id: String(arg.id || "unknown"), image: String(arg.image || ""), time: String(arg.time || ""), clock: String(arg.clock || "") } : {};
         const data = await viewerPost("/api/capture-frame", body);
         return data && typeof data === "object" ? data : { ok: false, error: "?" };
       } catch (err) {
@@ -477,7 +551,7 @@ function doHist(op){call(op,null,function(d){if(d===undefined){dead();return;}if
 function doTag(t){if(!cur)return;call("focus",cur.id,function(f){if(f===undefined){dead();return;}call("toggleTag",t,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,false);});});}
 var shownFrames=new WeakMap();
 ${trackShownFrame}
-${shownFrameTime}
+${pictureShown}
 trackShownFrame(v);
 function skip(d){v.currentTime=Math.max(0,Math.min(v.duration||1e9,v.currentTime+d));}
 function stepRate(d){var i=RATES.indexOf(Number(rate.value));var n=RATES[Math.max(0,Math.min(RATES.length-1,(i<0?3:i)+d))];rate.value=String(n);v.playbackRate=n;}
@@ -493,11 +567,15 @@ document.querySelectorAll(".mk").forEach(function(b){b.onclick=function(){doMark
 document.querySelectorAll(".tg").forEach(function(b){b.onclick=function(){doTag(b.dataset.tag)}});
 document.getElementById("cap").onclick=function(){
 if(!v.videoWidth){note(${jsLit(t("player.noVideo"))});return;}
+var rec=cur,seen=shownFrames.get(v),moves=seen?seen.moves:0;
+pictureShown(v).then(function(at){
+if(at===null||cur!==rec||(seen&&seen.moves!==moves)){note(${jsLit(t("toast.pictureUnknown"))});return;}
 var c=document.createElement("canvas");c.width=v.videoWidth;c.height=v.videoHeight;
 c.getContext("2d").drawImage(v,0,0);
 var du=c.toDataURL("image/jpeg",0.92);
-var arg={id:cur?cur.id:"unknown",image:du.slice(du.indexOf(",")+1),time:shownFrameTime(v).toFixed(6),rid:TOKEN+"-"+Date.now().toString(36)+"-"+(++capN)};
+var arg={id:cur?cur.id:"unknown",image:du.slice(du.indexOf(",")+1),time:at.toFixed(6),clock:cur?cur.clock:"",rid:TOKEN+"-"+Date.now().toString(36)+"-"+(++capN)};
 capture(arg);
+});
 };
 // R7 U6: the opener path (a direct __ftBridge call) has the same time
 // limit as the channel path — a capture promise that never settles no
@@ -513,7 +591,7 @@ capture(arg);
 var capN=0,CAP_MS=30000,PING_MS=1500;
 function shown(d){note(d.ok?${jsLit(t("player.savedPfx"))}+" "+d.path:d.auth?String(d.error||${jsLit(t("net.authRefused"))}):${jsLit(t("player.capFailPfx"))}+" "+(d.error||""));}
 function alive(cb){call("ping",null,function(d){cb(!!(d&&d.alive));},PING_MS);}
-function capDirect(arg){var body={id:arg.id,image:arg.image,time:arg.time};
+function capDirect(arg){var body={id:arg.id,image:arg.image,time:arg.time,clock:arg.clock};
 fetch("/api/capture-frame",{method:"POST",headers:{"Content-Type":"text/plain"},body:JSON.stringify(body)}).then(function(r){if(r.status===401)return{ok:false,auth:true,error:${jsLit(t("net.authRefused"))}};return r.json().catch(function(){return{ok:false,error:"HTTP "+r.status};});}).then(shown).catch(function(){note(${jsLit(t("player.capOffline"))})});}
 function capVia(arg,tries){call("capture",arg,function(d){if(d){shown(d);return;}alive(function(ok){if(ok&&tries<4)capVia(arg,tries+1);else note(ok?${jsLit(t("player.capSlow"))}:${jsLit(t("player.capUnsure"))});});},CAP_MS);}
 function capture(arg){alive(function(ok){if(ok)capVia(arg,0);else capDirect(arg);});}
