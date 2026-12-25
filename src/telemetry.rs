@@ -45,6 +45,8 @@ struct PointSink {
     total: usize,
     /// NMEA sentences dropped because their own checksum does not match.
     bad_checksum: usize,
+    /// NMEA points whose sentence carried no checksum that can be checked.
+    unchecked: usize,
 }
 
 impl PointSink {
@@ -110,15 +112,17 @@ pub struct TelemetryReport {
 }
 
 /// Whether `sentence` agrees with its own `*hh` checksum (XOR of the bytes
-/// between `$` and `*`). A sentence without one cannot be checked.
-fn checksum_ok(sentence: &str) -> bool {
-    let Some((body, sum)) = sentence.trim().split_once('*') else {
-        return true;
-    };
+/// between `$` and `*`). `None` = it carries none that can be checked: no
+/// `*`, not two hex digits, or the `00` some recorders write as a filler.
+fn checksum_ok(sentence: &str) -> Option<bool> {
+    let (body, sum) = sentence.split_once('*')?;
+    let digits = sum.get(..2)?;
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let stated = u8::from_str_radix(digits, 16).ok()?;
     let computed = body.bytes().skip(1).fold(0u8, |acc, byte| acc ^ byte);
-    sum.get(..2)
-        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-        == Some(computed)
+    (stated != 0 || computed == 0).then_some(stated == computed)
 }
 
 /// Parses one NMEA sentence (RMC or GGA, any `$G?` talker). Returns a
@@ -224,7 +228,8 @@ fn rmc_unix(time: &str, date: &str) -> Option<f64> {
 /// Scans raw bytes for NMEA sentences ($G?RMC / $G?GGA). Sentences are
 /// located anywhere in the byte stream — dashcams often embed them
 /// mid-record between binary fields, so no line-start alignment is
-/// assumed; each candidate is bounded by the next CR/LF or 200 bytes.
+/// assumed; each candidate ends at the first byte that is not printable
+/// ASCII, at the next sentence, or after 200 bytes.
 fn scan_nmea_bytes(bytes: &[u8], points: &mut PointSink) {
     let mut pos = 0usize;
     while pos + 1 < bytes.len() {
@@ -233,10 +238,10 @@ fn scan_nmea_bytes(bytes: &[u8], points: &mut PointSink) {
         };
         let start = pos + off;
         let hard_end = (start + 200).min(bytes.len());
-        let end = bytes[start..hard_end]
+        let end = bytes[start + 1..hard_end]
             .iter()
-            .position(|b| *b == b'\n' || *b == b'\r')
-            .map(|e| start + e)
+            .position(|b| !matches!(b, b' '..=b'~') || *b == b'$')
+            .map(|e| start + 1 + e)
             .unwrap_or(hard_end);
         let line = String::from_utf8_lossy(&bytes[start..end]);
         if line.len() > 10
@@ -244,9 +249,11 @@ fn scan_nmea_bytes(bytes: &[u8], points: &mut PointSink) {
                 .get(3..)
                 .is_some_and(|rest| rest.starts_with("RMC,") || rest.starts_with("GGA,"))
         {
-            if !checksum_ok(&line) {
+            let checked = checksum_ok(&line);
+            if checked == Some(false) {
                 points.bad_checksum += 1;
             } else if let Some(p) = parse_nmea(&line) {
+                points.unchecked += usize::from(checked.is_none());
                 points.push(p);
             }
         }
@@ -621,7 +628,7 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
     }
     let total_points = points.total;
     let truncated = points.truncated();
-    let bad_checksum = points.bad_checksum;
+    let (bad_checksum, unchecked) = (points.bad_checksum, points.unchecked);
     let source = if sources.is_empty() {
         "none".to_string()
     } else {
@@ -664,6 +671,7 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
             has_camm,
             truncated.then_some(total_points),
             bad_checksum,
+            unchecked,
         ),
     })
 }
@@ -688,6 +696,7 @@ fn build_note(
     has_camm: bool,
     truncated_total: Option<usize>,
     bad_checksum: usize,
+    unchecked: usize,
 ) -> String {
     let mut parts = Vec::new();
     if let Some(total) = truncated_total {
@@ -698,6 +707,11 @@ fn build_note(
     if bad_checksum > 0 {
         parts.push(format!(
             "{bad_checksum} NMEA sentence(s) failed their own checksum (damaged data) and are not in the track."
+        ));
+    }
+    if unchecked > 0 {
+        parts.push(format!(
+            "{unchecked} NMEA point(s) come from sentences without a usable checksum (damage could not be checked)."
         ));
     }
     if source == "none" {
@@ -842,6 +856,29 @@ mod tests {
         assert_eq!(points.points.len(), 1);
         assert!((points.points[0].lat - 37.386666).abs() < 0.001);
         assert_eq!(points.bad_checksum, 1);
+    }
+
+    /// Review P1-2: recorders that write no (or no usable) checksum, with
+    /// binary data right behind the sentence, are not damaged files.
+    #[test]
+    fn a_sentence_without_a_usable_checksum_is_kept() {
+        let rmc = "$GPRMC,120000.00,A,3723.2000,N,12658.0000,E,30.0,0.0,010124,0,E";
+        let gga = sentence("GPGGA,120001.00,3723.2,N,12658.0,E,1,08,0.9,50,M,,M,,");
+        for (tail, points_expected) in [
+            (&b"\0\x01\x2a\x7f\x03\xff"[..], 1),
+            (&[b"\0", gga.as_bytes()].concat(), 2),
+            (gga.as_bytes(), 2),
+            (b"*00\r\n", 1),
+            (b"*\r\n", 1),
+            (b"*7\r\n", 1),
+            (b"\xb0\xa1*41", 1),
+        ] {
+            let mut points = PointSink::default();
+            scan_nmea_bytes(&[rmc.as_bytes(), tail].concat(), &mut points);
+            assert_eq!(points.points.len(), points_expected, "{tail:?}");
+            assert!(points.points[0].speed_kmh.is_some(), "{tail:?}");
+            assert_eq!(points.bad_checksum, 0, "{tail:?}");
+        }
     }
 
     /// GGA fix quality 0 = the receiver had no fix; latitudes beyond the
@@ -1138,7 +1175,7 @@ mod tests {
         assert_eq!(points.points.len(), MAX_POINTS);
         assert_eq!(points.total, MAX_POINTS + 5);
         assert!(points.truncated());
-        let note = build_note("nmea-data-stream", false, Some(points.total), 0);
+        let note = build_note("nmea-data-stream", false, Some(points.total), 0, 0);
         assert!(note.starts_with("TRUNCATED: 20005 points"), "{note}");
         // The report serializes both fields.
         let report = TelemetryReport {
