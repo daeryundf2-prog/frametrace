@@ -1270,7 +1270,12 @@ mod tests {
             assert_eq!(path.parent(), Some(Path::new("clips")));
             path.file_name().unwrap().to_str().unwrap().to_string()
         };
-        let odd = name("50% '확인', a:b\\c.mp4");
+        // A backslash is part of a name only where it is not a separator.
+        let odd = name(if cfg!(windows) {
+            "50% '확인', a.mp4"
+        } else {
+            "50% '확인', a:b\\c.mp4"
+        });
         assert!(
             odd.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
