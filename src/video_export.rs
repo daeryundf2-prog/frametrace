@@ -63,6 +63,9 @@ pub struct ExportResult {
     pub source_path: PathBuf,
     pub output_path: PathBuf,
     pub format: ExportFormat,
+    /// Seconds of the requested range the clip does not hold (damaged or
+    /// cut-off source, or a range running past its end).
+    pub missing_seconds: Option<f64>,
 }
 
 pub fn export_video(
@@ -160,7 +163,7 @@ pub fn export_video(
     // version for a clip made with the old one.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let part = crate::join::pid_part_path(&output_path, std::process::id());
-    if let Err(err) = run_ffmpeg_export(
+    let encoded_seconds = run_ffmpeg_export(
         &ffmpeg,
         case_dir,
         &source_path,
@@ -169,10 +172,16 @@ pub fn export_video(
         options,
         label_sha256,
         &codecs,
-    ) {
+    )
+    .inspect_err(|_| {
         let _ = crate::join::remove_file_retry(&part);
-        return Err(err);
-    }
+    })?;
+    // Half a second of slack: frame intervals and audio padding.
+    let missing_seconds = options
+        .duration_seconds
+        .zip(encoded_seconds)
+        .map(|(asked, got)| asked - got)
+        .filter(|missing| *missing > 0.5);
     match crate::join::publish_part_as(&part, &output_path) {
         Ok(true) => {}
         Ok(false) => {
@@ -197,12 +206,15 @@ pub fn export_video(
         export_sha256.as_deref(),
         &codecs,
         &ffmpeg_version,
+        encoded_seconds,
+        missing_seconds,
     )?;
 
     Ok(ExportResult {
         source_path,
         output_path,
         format: options.format,
+        missing_seconds,
     })
 }
 
@@ -223,6 +235,7 @@ fn export_codecs(
     }
 }
 
+/// Encodes into `write_path`; returns the seconds ffmpeg says it wrote.
 #[allow(clippy::too_many_arguments)]
 fn run_ffmpeg_export(
     ffmpeg: &str,
@@ -233,7 +246,7 @@ fn run_ffmpeg_export(
     options: &ExportOptions,
     source_sha256: Option<&str>,
     codecs: &crate::ffmpeg_encoders::CodecChoice,
-) -> Result<(), String> {
+) -> Result<Option<f64>, String> {
     let mut args = ffmpeg_export_args(
         case_dir,
         source_path,
@@ -309,7 +322,31 @@ fn run_ffmpeg_export(
             output_path.display()
         ));
     }
-    Ok(())
+    // A range past the end of the footage: ffmpeg exits 0 with a container
+    // that holds no picture.
+    let progress = String::from_utf8_lossy(&output.stderr);
+    if last_progress(&progress, "frame=") == Some("0") {
+        let _ = std::fs::remove_file(output_path);
+        return Err(
+            "선택한 구간에 영상 프레임이 없습니다 — 시작 시각이 영상 끝을 지났는지 확인하십시오 (no video frame in the selected range)"
+                .to_string(),
+        );
+    }
+    Ok(last_progress(&progress, "time=").and_then(clock_seconds))
+}
+
+/// The value of `key` in ffmpeg's last progress line
+/// (`frame=   90 … time=00:00:03.00 …`).
+fn last_progress<'a>(stderr: &'a str, key: &str) -> Option<&'a str> {
+    let (_, last) = stderr.rsplit_once(key)?;
+    last.split_whitespace().next()
+}
+
+/// `HH:MM:SS.ss` → seconds; `None` for `N/A`.
+fn clock_seconds(text: &str) -> Option<f64> {
+    text.split(':').try_fold(0.0, |total, part| {
+        Some(total * 60.0 + part.parse::<f64>().ok()?)
+    })
 }
 
 fn ffmpeg_export_args(
@@ -330,13 +367,17 @@ fn ffmpeg_export_args(
         "-i".to_string(),
         audit::path_string(source_path),
     ];
+    // IN arrives in whole milliseconds, up to 0.5 ms after the frame it was
+    // set on (0.066733 → 0.067), and ffmpeg keeps only frames at or after
+    // `-ss`: start half a millisecond early, end where asked.
+    let early = options.start_seconds.map_or(0.0, |start| start.min(0.0005));
     if let Some(start) = options.start_seconds {
         args.push("-ss".to_string());
-        args.push(format!("{start:.3}"));
+        args.push(format!("{:.4}", start - early));
     }
     if let Some(duration) = options.duration_seconds {
         args.push("-t".to_string());
-        args.push(format!("{duration:.3}"));
+        args.push(format!("{:.4}", duration + early));
     }
     args.extend([
         "-map".to_string(),
@@ -472,7 +513,8 @@ fn burn_in_filter(
         ""
     };
     let label_arg = match label_file {
-        Some(name) => format!("textfile='{}'", escape_drawtext(name)),
+        // The sidecar is examiner text, not a drawtext template.
+        Some(name) => format!("textfile='{}':expansion=none", escape_drawtext(name)),
         None => format!(
             "text='{}'",
             escape_drawtext(&burn_in_info_text(
@@ -711,6 +753,8 @@ fn write_export_log(
     source_export_sha256: Option<&str>,
     codecs: &crate::ffmpeg_encoders::CodecChoice,
     ffmpeg_version: &str,
+    encoded_seconds: Option<f64>,
+    missing_seconds: Option<f64>,
 ) -> Result<(), String> {
     let path = case_dir.join("artifacts/clips/export-log.jsonl");
     let exported_unix = now_unix()?;
@@ -721,7 +765,7 @@ fn write_export_log(
         _ => None,
     };
     let line = format!(
-        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
+        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"encoded_seconds\":{},\"missing_seconds\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
         exported_unix,
         json_escape(selector),
         json_escape(&source_path.to_string_lossy()),
@@ -735,6 +779,8 @@ fn write_export_log(
         options.format.extension(),
         optional_f64(options.start_seconds),
         optional_f64(options.duration_seconds),
+        optional_f64(encoded_seconds),
+        optional_f64(missing_seconds),
         options
             .burn_in
             .as_ref()
@@ -892,6 +938,8 @@ mod tests {
             None,
             &crate::ffmpeg_encoders::CodecChoice::legacy_h264(),
             "ffmpeg version OLD-BUILD-before-install",
+            None,
+            None,
         )
         .unwrap();
         let log = std::fs::read_to_string(clips.join("export-log.jsonl")).unwrap();
@@ -1106,6 +1154,13 @@ mod tests {
         assert!(
             filter.contains("textfile='clip.burn-in.txt'"),
             "label rides a UTF-8 sidecar so non-ASCII argv never mangles it: {filter}"
+        );
+        // "할인율 50%" in the label: with text expansion on, drawtext meets a
+        // stray `%` and draws nothing at all — no exhibit, case id or hash —
+        // while ffmpeg still exits 0.
+        assert!(
+            filter.contains("textfile='clip.burn-in.txt':expansion=none"),
+            "{filter}"
         );
         let info = super::burn_in_info_text(
             Path::new("."),

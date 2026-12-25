@@ -441,20 +441,72 @@ pub fn remux_dav_to_mp4(
     let native_err = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let _ = std::fs::remove_file(mp4_output);
 
-    // R5-P12: a fresh name next to the output (never an existing file).
-    let es_path = crate::util::unique_available_path(&mp4_output.with_extension("es.bin"));
-    let _ = extract_video_es(dav_path, &es_path)?;
-    remux_es_to_mp4(&es_path, mp4_output, timeout_secs).map_err(|err| {
+    remux_through_es(dav_path, mp4_output, timeout_secs).map_err(|err| {
         format!("ffmpeg native demux failed ({native_err}); ES remux also failed: {err}")
     })?;
-    let _ = std::fs::remove_file(&es_path);
     Ok("es-extract-remux")
 }
 
-/// Remuxes an Annex-B elementary stream into MP4 without re-encoding.
+/// The frame rate given to an extracted stream whose frames' own counters
+/// do not yield one (what ffmpeg assumes for an elementary stream).
+pub const ASSUMED_ES_FPS: f64 = 25.0;
+
+/// Extracts the first video channel and remuxes it at its recorded rate.
+fn remux_through_es(
+    dav_path: &Path,
+    mp4_output: &Path,
+    timeout_secs: Option<u64>,
+) -> Result<(), String> {
+    // R5-P12: a fresh name next to the output (never an existing file).
+    let es_path = crate::util::unique_available_path(&mp4_output.with_extension("es.bin"));
+    extract_video_es(dav_path, &es_path)?;
+    let fps = pinned_channel_fps(dav_path)?.unwrap_or(ASSUMED_ES_FPS);
+    let result = remux_es_to_mp4(&es_path, mp4_output, fps, timeout_secs);
+    let _ = std::fs::remove_file(&es_path);
+    result
+}
+
+/// The frame rate of the pinned (first) video channel from the frames'
+/// millisecond counters (wrapping at 65535, as FFmpeg reads them): the
+/// mean interval, recording pauses left out. `None` when the counters do
+/// not advance plausibly.
+pub fn pinned_channel_fps(dav_path: &Path) -> Result<Option<f64>, String> {
+    let mut last: Option<(u16, u16)> = None;
+    let mut steps: Vec<u16> = Vec::new();
+    for frame in frames(dav_path)? {
+        let frame = frame?;
+        if !is_video_frame(frame.stream_type) {
+            continue;
+        }
+        if let Some((channel, before)) = last {
+            if frame.channel != channel {
+                continue;
+            }
+            // `+ 65535` on a step back, i.e. one less than a wrapping u16.
+            let step = frame.timestamp_ms.wrapping_sub(before);
+            steps.push(step - u16::from(frame.timestamp_ms < before));
+        }
+        last = Some((frame.channel, frame.timestamp_ms));
+    }
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    steps.sort_unstable();
+    let median = steps[steps.len() / 2];
+    if !(1..=2000).contains(&median) {
+        return Ok(None);
+    }
+    let regular = &steps[..steps.partition_point(|step| *step <= median * 2)];
+    let total: u64 = regular.iter().map(|step| u64::from(*step)).sum();
+    Ok(Some(regular.len() as f64 * 1000.0 / total as f64))
+}
+
+/// Remuxes an Annex-B elementary stream into MP4 at `fps` without
+/// re-encoding.
 pub fn remux_es_to_mp4(
     es_path: &Path,
     mp4_output: &Path,
+    fps: f64,
     timeout_secs: Option<u64>,
 ) -> Result<(), String> {
     let ffmpeg = crate::tool_policy::resolve_tool_binary("ffmpeg", &["ffmpeg"])
@@ -464,19 +516,11 @@ pub fn remux_es_to_mp4(
             .map_err(|err| format!("failed to create export directory: {err}"))?;
     }
     let mut last_error = String::new();
-    for format in ["h264", "hevc"] {
-        let mut command = Command::new(&ffmpeg);
-        command
-            .args(["-y", "-v", "error", "-f", format, "-i"])
-            .arg(es_path)
-            .args(["-c", "copy", "-movflags", "+faststart"])
-            .arg(mp4_output);
-        let output = run_with_timeout(&mut command, timeout_secs)?;
-        if output.status.success() && mp4_output.exists() {
-            return Ok(());
+    for hevc in [false, true] {
+        match crate::es_remux::remux(&ffmpeg, es_path, hevc, fps, mp4_output, timeout_secs) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_error = err,
         }
-        last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let _ = std::fs::remove_file(mp4_output);
     }
     Err(format!(
         "DAV elementary stream could not be remuxed as h264 or hevc: {last_error}"
@@ -714,6 +758,40 @@ mod tests {
         assert_eq!(frames[0].timestamp_ms, 42);
         assert_eq!(frames[0].date_breakdown(), (2026, 9, 8, 14, 3, 7));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A 15 fps recording without usable native demux used to become a
+    /// 25 fps MP4: played 1.7 times too fast, every time in it wrong.
+    #[test]
+    fn es_remux_keeps_the_recorded_frame_rate() {
+        let write = |name: &str, times: &mut dyn Iterator<Item = u16>| {
+            let mut bytes = Vec::new();
+            for (n, ms) in times.enumerate() {
+                let kind = if n == 0 {
+                    STREAM_VIDEO_I
+                } else {
+                    STREAM_VIDEO_P
+                };
+                bytes.extend(build_frame_with_date(kind, 1, 0, ms, b"V"));
+                // The second channel runs at its own pace.
+                bytes.extend(build_frame_with_date(kind, 2, 0, ms / 2, b"W"));
+            }
+            let path = std::env::temp_dir().join(format!("ft-dav-{name}-{}", std::process::id()));
+            std::fs::write(&path, &bytes).unwrap();
+            let fps = pinned_channel_fps(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            fps
+        };
+        // 0, 67, 133, 200 … ms from 60 s on, across the counter's wrap, with
+        // a ten-second pause in the middle.
+        let clock = |n: u32| {
+            let ms = 60_000 + (n * 200 + 1) / 3 + if n >= 100 { 10_000 } else { 0 };
+            (ms % 65_535) as u16
+        };
+        let fps = write("fps", &mut (0..200).map(clock)).unwrap();
+        assert!((fps - 15.0).abs() < 0.01, "{fps}");
+        assert_eq!(write("still", &mut (0..5).map(|_| 0)), None);
+        assert_eq!(write("one", &mut (0..1).map(|_| 7)), None);
     }
 
     fn build_frame_with_date(

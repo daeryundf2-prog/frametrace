@@ -1,0 +1,272 @@
+//! Raw H.264/H.265 elementary stream → MP4 without re-encoding.
+//!
+//! An elementary stream stores its pictures in decoding order and carries
+//! no times. Remuxed directly, ffmpeg guesses the presentation times of
+//! streams with B-frames wrong: the first pictures fall out and the rest
+//! shift. Here the display order comes from the decoder and is written as
+//! the MP4's composition offsets (`ctts`).
+
+use crate::util::run_with_timeout;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// Remuxes `es` into `output` at a constant `fps`, every picture kept in
+/// display order. Overwrites `output`; the caller owns that name.
+pub(crate) fn remux(
+    ffmpeg: &str,
+    es: &Path,
+    hevc: bool,
+    fps: f64,
+    output: &Path,
+    timeout_secs: Option<u64>,
+) -> Result<(), String> {
+    let mut decode_order = output.as_os_str().to_os_string();
+    decode_order.push(".decode-order.part");
+    let decode_order = PathBuf::from(decode_order);
+    let result = remux_through(ffmpeg, es, hevc, fps, &decode_order, output, timeout_secs);
+    let _ = fs::remove_file(&decode_order);
+    if result.is_err() {
+        let _ = fs::remove_file(output);
+    }
+    result
+}
+
+fn remux_through(
+    ffmpeg: &str,
+    es: &Path,
+    hevc: bool,
+    fps: f64,
+    decode_order: &Path,
+    output: &Path,
+    timeout_secs: Option<u64>,
+) -> Result<(), String> {
+    let (scale, delta) = frame_rate_fraction(fps)?;
+    // Pass 1: picture n (decoding order) at n·delta; no edit list, because
+    // the composition offsets below move the track's end.
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(["-y", "-v", "error", "-r", &format!("{scale}/{delta}")])
+        .args(["-f", if hevc { "hevc" } else { "h264" }, "-i"])
+        .arg(es)
+        .args(["-map", "0:v:0", "-c", "copy", "-bsf:v"])
+        .arg(format!("setts=ts=N*{delta}/{scale}/TB"))
+        .args(["-use_editlist", "0", "-video_track_timescale"])
+        .arg(scale.to_string())
+        .args(["-f", "mp4"])
+        .arg(decode_order);
+    checked(
+        run_with_timeout(&mut command, timeout_secs)?,
+        "ffmpeg remux",
+    )?;
+
+    let shown = display_order(decode_order, delta, timeout_secs)?;
+    if !shown.is_sorted() {
+        write_composition_offsets(decode_order, &shown, delta)?;
+    }
+
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(["-y", "-v", "error", "-i"])
+        .arg(decode_order)
+        .args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4"])
+        .arg(output);
+    checked(
+        run_with_timeout(&mut command, timeout_secs)?,
+        "ffmpeg remux",
+    )?;
+    Ok(())
+}
+
+fn checked(output: Output, what: &str) -> Result<Vec<u8>, String> {
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    Err(format!(
+        "{what} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+/// `(timescale, ticks per frame)`; NTSC rates (29.97…) exactly n·1000/1001.
+fn frame_rate_fraction(fps: f64) -> Result<(u32, u32), String> {
+    if !(0.01..=1000.0).contains(&fps) {
+        return Err(format!("implausible frame rate {fps}"));
+    }
+    let ntsc = (fps * 1.001).round() * 1000.0;
+    if (ntsc / 1001.0 - fps).abs() < 0.0005 {
+        return Ok((ntsc as u32, 1001));
+    }
+    Ok(((fps * 1000.0).round() as u32, 1000))
+}
+
+/// The pictures of `video` (picture n at n·delta) in the order the decoder
+/// shows them. Empty when the stream does not reorder pictures.
+fn display_order(video: &Path, delta: u32, timeout_secs: Option<u64>) -> Result<Vec<u32>, String> {
+    let ffprobe = crate::tool_policy::resolve_tool_binary("ffprobe", &["ffprobe"])
+        .map_err(|err| format!("{err} (needed for the picture order of the rebuilt video)"))?;
+    let probe = |args: &[&str]| -> Result<String, String> {
+        let mut command = Command::new(&ffprobe);
+        command
+            .args(["-v", "error", "-select_streams", "v:0", "-of", "csv=p=0"])
+            .args(args)
+            .arg(video);
+        let stdout = checked(run_with_timeout(&mut command, timeout_secs)?, "ffprobe")?;
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    };
+    if probe(&["-show_entries", "stream=has_b_frames"])?.trim() == "0" {
+        return Ok(Vec::new());
+    }
+    // `-strict strict`: a stream that does not state its reorder depth is
+    // buffered to the full depth instead of guessed from its first pictures.
+    let frames = probe(&["-strict", "strict", "-show_entries", "frame=pts"])?;
+    Ok(frames
+        .lines()
+        .filter_map(|line| line.split(',').next()?.trim().parse::<u32>().ok())
+        .map(|pts| pts / delta)
+        .collect())
+}
+
+/// Composition offsets, in frames, for `count` pictures of which `shown`
+/// lists the decodable ones in display order. An undecodable picture goes
+/// right behind the picture decoded before it.
+fn composition_offsets(shown: &[u32], count: u32) -> Vec<u32> {
+    let mut place: Vec<Option<usize>> = vec![None; count as usize];
+    for (rank, &picture) in shown.iter().enumerate() {
+        if let Some(slot) = place.get_mut(picture as usize) {
+            slot.get_or_insert(rank);
+        }
+    }
+    let mut last = 0;
+    let mut order: Vec<(usize, u32)> = (0..count)
+        .map(|picture| {
+            if let Some(rank) = place[picture as usize] {
+                last = rank;
+            }
+            (last, picture)
+        })
+        .collect();
+    order.sort_unstable();
+    let mut offsets = vec![0i64; count as usize];
+    for (display, &(_, picture)) in order.iter().enumerate() {
+        offsets[picture as usize] = display as i64 - i64::from(picture);
+    }
+    // No picture may be shown before it is decoded.
+    let delay = -offsets.iter().copied().min().unwrap_or(0);
+    offsets
+        .into_iter()
+        .map(|offset| (offset + delay) as u32)
+        .collect()
+}
+
+/// Adds the `ctts` box for `shown` to the single video track of `video`, an
+/// MP4 whose `moov` is its last box (so no media offset moves).
+fn write_composition_offsets(video: &Path, shown: &[u32], delta: u32) -> Result<(), String> {
+    let io = |err: std::io::Error| format!("failed to edit {}: {err}", video.display());
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(video)
+        .map_err(io)?;
+    let moov_at = last_box(&mut file, b"moov").map_err(io)?;
+    let mut moov = Vec::new();
+    file.seek(SeekFrom::Start(moov_at)).map_err(io)?;
+    file.read_to_end(&mut moov).map_err(io)?;
+
+    let malformed = || format!("unexpected MP4 layout in {}", video.display());
+    // The box starts from moov down to stbl; every one grows by the ctts.
+    let mut parents = vec![0usize];
+    let (mut start, mut end) = (8, moov.len());
+    for kind in [b"trak", b"mdia", b"minf", b"stbl"] {
+        let (at, size) = find_box(&moov, start, end, kind).ok_or_else(malformed)?;
+        parents.push(at);
+        (start, end) = (at + 8, at + size);
+    }
+    let (stsz, _) = find_box(&moov, start, end, b"stsz").ok_or_else(malformed)?;
+    let count = be32(&moov, stsz + 16).ok_or_else(malformed)?;
+
+    let size = 16 + count * 8;
+    let mut ctts = Vec::with_capacity(size as usize);
+    ctts.extend_from_slice(&size.to_be_bytes());
+    ctts.extend_from_slice(b"ctts\0\0\0\0");
+    ctts.extend_from_slice(&count.to_be_bytes());
+    for offset in composition_offsets(shown, count) {
+        ctts.extend_from_slice(&1u32.to_be_bytes());
+        ctts.extend_from_slice(&(offset * delta).to_be_bytes());
+    }
+    for at in parents {
+        let grown = be32(&moov, at).ok_or_else(malformed)? + size;
+        moov[at..at + 4].copy_from_slice(&grown.to_be_bytes());
+    }
+    moov.splice(end..end, ctts);
+    file.seek(SeekFrom::Start(moov_at)).map_err(io)?;
+    file.write_all(&moov).map_err(io)
+}
+
+fn be32(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// `(start, size)` of the first `kind` box in `data[start..end]`.
+fn find_box(data: &[u8], mut start: usize, end: usize, kind: &[u8; 4]) -> Option<(usize, usize)> {
+    while start + 8 <= end {
+        let size = be32(data, start)? as usize;
+        if size < 8 || start + size > end {
+            return None;
+        }
+        if &data[start + 4..start + 8] == kind {
+            return Some((start, size));
+        }
+        start += size;
+    }
+    None
+}
+
+/// The offset of the file's last box, which must be of `kind`.
+fn last_box(file: &mut File, kind: &[u8; 4]) -> std::io::Result<u64> {
+    let len = file.seek(SeekFrom::End(0))?;
+    let mut at = 0;
+    loop {
+        file.seek(SeekFrom::Start(at))?;
+        let mut head = [0u8; 16];
+        file.read_exact(&mut head)?;
+        let size = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
+            1 => u64::from_be_bytes(head[8..].try_into().expect("8 bytes")),
+            size => u64::from(size),
+        };
+        if at + size == len && &head[4..8] == kind {
+            return Ok(at);
+        }
+        if size < 8 || at + size >= len {
+            return Err(std::io::Error::other("its moov is not the last box"));
+        }
+        at += size;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ntsc_rates_are_exact_fractions() {
+        assert_eq!(frame_rate_fraction(29.97).unwrap(), (30000, 1001));
+        assert_eq!(
+            frame_rate_fraction(24000.0 / 1001.0).unwrap(),
+            (24000, 1001)
+        );
+        assert_eq!(frame_rate_fraction(25.0).unwrap(), (25000, 1000));
+        assert_eq!(frame_rate_fraction(14.925).unwrap(), (14925, 1000));
+        assert!(frame_rate_fraction(f64::NAN).is_err());
+        assert!(frame_rate_fraction(0.0).is_err());
+    }
+
+    #[test]
+    fn offsets_reorder_and_keep_undecodable_pictures() {
+        // Decoded I P B B, shown I B B P.
+        assert_eq!(composition_offsets(&[0, 2, 3, 1], 4), [1, 3, 0, 0]);
+        // Picture 2 does not decode: it follows picture 1, nothing is lost.
+        assert_eq!(composition_offsets(&[0, 3, 1], 4), [2, 3, 3, 0]);
+    }
+}

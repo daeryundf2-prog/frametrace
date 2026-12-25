@@ -127,11 +127,23 @@ fn export_dav_with(
         ),
     };
     let null = || "null".to_string();
+    // The ES fallback has no time table: say which rate its frames got.
+    let es_frame_rate = if method == "ffmpeg-dhav-demux" {
+        null()
+    } else {
+        match crate::dav::pinned_channel_fps(dav_file) {
+            Ok(Some(fps)) => format!("{{\"fps\":{fps:.3},\"basis\":\"dhav-frame-counters\"}}"),
+            _ => format!(
+                "{{\"fps\":{:.3},\"basis\":\"assumed — the frame counters give no rate; playback speed not verified\"}}",
+                crate::dav::ASSUMED_ES_FPS
+            ),
+        }
+    };
     let frame_count_error = frame_count_error
         .map(|err| format!("\"{}\"", json_escape(&err)))
         .unwrap_or_else(null);
     let line = format!(
-        "{{\"schema_version\":1,\"event\":\"export-dav\",\"selector\":\"{}\",\"source_path\":\"{}\",\"format\":\"mp4\",\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"remux_method\":\"{}\",\"video_frames\":{},\"video_frames_by_channel\":{},\"audio_frames\":{},\"channel\":{},\"exported_video_frames\":{},\"exported_frames_note\":\"{}\",\"frame_count_error\":{},\"container_validation\":\"{}\"}}",
+        "{{\"schema_version\":1,\"event\":\"export-dav\",\"selector\":\"{}\",\"source_path\":\"{}\",\"format\":\"mp4\",\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"remux_method\":\"{}\",\"video_frames\":{},\"video_frames_by_channel\":{},\"audio_frames\":{},\"channel\":{},\"exported_video_frames\":{},\"exported_frames_note\":\"{}\",\"frame_count_error\":{},\"es_frame_rate\":{},\"container_validation\":\"{}\"}}",
         json_escape(stem),
         json_escape(&dav_file.to_string_lossy()),
         json_escape(&requested_raw.to_string_lossy()),
@@ -153,6 +165,7 @@ fn export_dav_with(
         exported_video_frames,
         json_escape(exported_note),
         frame_count_error,
+        es_frame_rate,
         json_escape(validation),
     );
     audit::append_chained_jsonl(&case_dir.join("artifacts/clips/export-log.jsonl"), &line)?;
@@ -254,6 +267,11 @@ pub fn export_video(case_dir: &Path, selector: &str, options: ExportOptions) -> 
     println!("source: {}", result.source_path.display());
     println!("output: {}", result.output_path.display());
     println!("format: {}", result.format.extension());
+    if let Some(missing) = result.missing_seconds {
+        println!(
+            "warning: 선택한 구간보다 {missing:.1}초 짧습니다 — 원본이 손상·잘렸거나 구간이 영상 끝을 지났습니다 (export-log missing_seconds)"
+        );
+    }
     Ok(())
 }
 
