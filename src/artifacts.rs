@@ -403,41 +403,47 @@ pub fn proxy_listing(case_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// D5: the cached proxy of `selector`, if one exists: a path-free
-/// `proxy_<record id>_<hash8>[_NNN].mp4`, or — backward compatible — a
-/// proxy written before D5 under `<sanitize(selector)>_proxy_*.mp4`. The
-/// newest of them wins ([`proxy_names`]).
+/// D5: the cached proxy of `selector`, if one exists: the newest of
+/// [`existing_proxies`].
 pub fn find_existing_proxy(case_dir: &Path, selector: &str) -> Option<PathBuf> {
-    let dir = case_dir.join("artifacts/proxies");
+    existing_proxies(case_dir, selector).into_iter().next()
+}
+
+/// Every proxy of `selector`, in the order of [`proxy_names`]: a path-free
+/// `proxy_<record id>_<hash8>[_NNN].mp4`, or — backward compatible — a
+/// proxy written before D5 under `<sanitize(selector)>_proxy_*.mp4`.
+pub fn existing_proxies(case_dir: &Path, selector: &str) -> Vec<PathBuf> {
     let names = proxy_names(case_dir);
     if names.is_empty() {
-        return None;
+        return Vec::new();
     }
-    if let Ok(source_path) = resolve_video_source(case_dir, selector) {
-        let record_id = artifact_record_id(case_dir, selector, &source_path);
-        let stem = format!(
-            "proxy_{}_{}",
-            sanitize_filename(&record_id),
-            source_hash8(&source_path)
-        );
-        if let Some(name) = names.iter().find(|name| {
-            name.strip_prefix(&stem)
-                .and_then(|rest| rest.strip_suffix(".mp4"))
-                .is_some_and(|rest| {
-                    rest.is_empty()
-                        || rest
-                            .strip_prefix('_')
-                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                })
-        }) {
-            return Some(dir.join(name));
-        }
-    }
+    let stem = resolve_video_source(case_dir, selector)
+        .ok()
+        .map(|source_path| {
+            let record_id = artifact_record_id(case_dir, selector, &source_path);
+            format!(
+                "proxy_{}_{}",
+                sanitize_filename(&record_id),
+                source_hash8(&source_path)
+            )
+        });
+    let path_free = |name: &str| {
+        stem.as_deref()
+            .and_then(|stem| name.strip_prefix(stem)?.strip_suffix(".mp4"))
+            .is_some_and(|rest| {
+                rest.is_empty()
+                    || rest
+                        .strip_prefix('_')
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+    };
     let legacy = format!("{}_proxy_", sanitize_filename(selector));
+    let dir = case_dir.join("artifacts/proxies");
     names
         .iter()
-        .find(|name| name.starts_with(&legacy))
+        .filter(|name| path_free(name) || name.starts_with(&legacy))
         .map(|name| dir.join(name))
+        .collect()
 }
 
 fn proxy_ffmpeg_args(

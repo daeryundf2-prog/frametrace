@@ -74,9 +74,12 @@ pub struct ExportResult {
     /// How the clip's pictures differ from the source's in that range;
     /// `None` = they do not, or it could not be told.
     pub picture_difference: Option<PictureCheck>,
-    /// The range was marked on a proxy that shows other pictures at its
-    /// times than the source (made before proxies kept uneven intervals).
-    pub outdated_proxy: bool,
+    /// The range was marked on a proxy, and these proxies show other
+    /// pictures at its times than the source (made before proxies kept
+    /// uneven intervals).
+    pub outdated_proxies: Vec<String>,
+    /// The newest proxy is one of them.
+    pub newest_proxy_outdated: bool,
 }
 
 /// The pictures of a clip against those of the source range.
@@ -110,11 +113,17 @@ impl ExportResult {
                 "원본의 영상 프레임이 선택한 구간의 끝보다 {missing:.1}초 먼저 끝납니다 — 구간이 영상 끝을 지났거나, 소리만 더 길거나, 원본이 손상·잘린 경우입니다 (export-log missing_seconds)"
             ));
         }
-        if self.outdated_proxy {
+        if self.newest_proxy_outdated {
             out.push(
-                "이 구간을 찍은 검토용 프록시는 장면의 시각이 원본과 다릅니다 — 구간이 다른 장면을 가리킬 수 있습니다. frametrace make-proxy <사건 폴더> <영상 ID>로 프록시를 다시 만들고, 뷰어를 새로 고친 뒤 구간을 다시 찍으십시오"
+                "이 구간을 찍은 검토용 프록시는 장면의 시각이 원본과 다릅니다 — 구간이 다른 장면을 가리킬 수 있습니다. frametrace make-proxy <사건 폴더> <영상 ID>로 프록시를 다시 만들고, 뷰어를 새로 고친 뒤 구간을 다시 찍으십시오 (export-log outdated_proxies)"
                     .to_string(),
             );
+        } else if !self.outdated_proxies.is_empty() {
+            // A saved range does not tell which proxy it was marked on.
+            out.push(format!(
+                "장면의 시각이 원본과 다른 옛 프록시가 있습니다: {} — 이 구간을 프록시를 다시 만들기 전에 찍었다면 다른 장면을 가리킬 수 있으니 다시 찍으십시오. 그 뒤에 찍은 구간이면 맞습니다 (export-log outdated_proxies)",
+                self.outdated_proxies.join(", ")
+            ));
         }
         if let Some(check) = self.picture_difference {
             let what = match check.max_time_error {
@@ -280,6 +289,10 @@ pub fn export_video(
             return Err(err);
         }
     }
+    let proxies = options
+        .from_proxy
+        .then(|| outdated_proxies(case_dir, selector, &source_path, options, clock))
+        .flatten();
     write_export_log(
         case_dir,
         selector,
@@ -294,10 +307,10 @@ pub fn export_video(
         &timing,
         video_end,
         pictures,
+        proxies.as_ref(),
     )?;
 
-    let outdated_proxy =
-        options.from_proxy && proxy_is_outdated(case_dir, selector, &source_path, options, clock);
+    let newest_proxy_outdated = proxies.as_ref().is_some_and(|proxies| proxies.newest);
     Ok(ExportResult {
         source_path,
         output_path,
@@ -306,7 +319,8 @@ pub fn export_video(
         missing_at_start_seconds: clock.before_file(options),
         // Container ticks may round a time by a millisecond at each end.
         picture_difference: pictures.filter(|check| !check.same(0.002)),
-        outdated_proxy,
+        outdated_proxies: proxies.map_or_else(Vec::new, |proxies| proxies.names),
+        newest_proxy_outdated,
     })
 }
 
@@ -471,6 +485,9 @@ fn stored_pictures(video: &Path, from: Option<f64>, to: Option<f64>) -> Option<V
         command.args(["-read_intervals", &format!("{}%{}", time(from), time(to))]);
     }
     let output = crate::util::run_with_timeout(command.arg(video), Some(600)).ok()?;
+    if !output.status.success() {
+        return None;
+    }
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| line.contains("_time="))
@@ -521,48 +538,72 @@ fn source_picture_times(
     Some(times)
 }
 
-/// Whether the proxy the range was marked on lacks a picture of the source
-/// at that picture's time. `false` when it cannot be told.
-fn proxy_is_outdated(
+/// The proxies of the record, newest first, that lack a picture of the
+/// source range at that picture's time.
+struct OutdatedProxies {
+    names: Vec<String>,
+    /// The newest proxy is one of them.
+    newest: bool,
+}
+
+/// `None` when the source's pictures cannot be listed.
+fn outdated_proxies(
     case_dir: &Path,
     selector: &str,
     source: &Path,
     options: &ExportOptions,
     clock: SourceClock,
-) -> bool {
-    let Some(proxy) = crate::artifacts::find_existing_proxy(case_dir, selector) else {
-        return false;
+) -> Option<OutdatedProxies> {
+    let file_name = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
     };
     // One made with the source's times differs only where the source is
     // damaged; making it again would change nothing.
-    let keeps_times =
+    let keep_times: std::collections::HashSet<String> =
         crate::audit::read_lane_rows(&case_dir.join("artifacts/proxies/proxy-log.jsonl"))
-            .is_ok_and(|lane| {
-                lane.usable_values().iter().rev().any(|entry| {
-                    entry["output_path"]
-                        .as_str()
-                        .is_some_and(|path| Path::new(path).file_name() == proxy.file_name())
-                        && entry["command_args"]
-                            .as_array()
-                            .is_some_and(|args| args.iter().any(|arg| arg == "-enc_time_base:v"))
-                })
-            });
-    if keeps_times {
-        return false;
-    }
-    let (Some(file_start), Some(wanted), Some(shown)) = (
-        clock.file_start,
-        source_picture_times(source, options, clock),
-        stored_pictures(&proxy, None, None).map(in_shown_order),
-    ) else {
-        return false;
+            .map(|lane| lane.usable_values())
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| {
+                entry["command_args"]
+                    .as_array()
+                    .is_some_and(|args| args.iter().any(|arg| arg == "-enc_time_base:v"))
+            })
+            .filter_map(|entry| file_name(Path::new(entry["output_path"].as_str()?)))
+            .collect();
+    let mut out = OutdatedProxies {
+        names: Vec::new(),
+        newest: false,
     };
-    // The proxy counts from the file's first picture or sound.
-    wanted.iter().any(|time| {
-        let time = time - file_start;
-        let next = shown.partition_point(|shown| *shown < time - 0.002);
-        shown.get(next).is_none_or(|shown| *shown > time + 0.002)
-    })
+    let mut wanted = None;
+    for (age, proxy) in crate::artifacts::existing_proxies(case_dir, selector)
+        .iter()
+        .enumerate()
+    {
+        let Some(name) = file_name(proxy).filter(|name| !keep_times.contains(name)) else {
+            continue;
+        };
+        let file_start = clock.file_start?;
+        let wanted = match &mut wanted {
+            Some(times) => times,
+            none => none.insert(source_picture_times(source, options, clock)?),
+        };
+        let Some(shown) = stored_pictures(proxy, None, None).map(in_shown_order) else {
+            continue;
+        };
+        // The proxy counts from the file's first picture or sound.
+        let differs = wanted.iter().any(|time| {
+            let time = time - file_start;
+            let next = shown.partition_point(|shown| *shown < time - 0.002);
+            shown.get(next).is_none_or(|shown| *shown > time + 0.002)
+        });
+        if differs {
+            out.newest |= age == 0;
+            out.names.push(name);
+        }
+    }
+    Some(out)
 }
 
 /// Compares the clip's pictures with those the source stores in the range.
@@ -1118,6 +1159,7 @@ fn write_export_log(
     timing: &[String],
     video_end: Option<Option<f64>>,
     pictures: Option<PictureCheck>,
+    proxies: Option<&OutdatedProxies>,
 ) -> Result<(), String> {
     let path = case_dir.join("artifacts/clips/export-log.jsonl");
     let exported_unix = now_unix()?;
@@ -1137,7 +1179,7 @@ fn write_export_log(
         _ => None,
     };
     let line = format!(
-        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"source_start_seconds\":{},\"from_proxy\":{},\"range_end_checked\":{},\"missing_seconds\":{},\"missing_at_start_seconds\":{},\"source_pictures\":{},\"clip_pictures\":{},\"max_picture_time_error_seconds\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
+        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"source_start_seconds\":{},\"from_proxy\":{},\"range_end_checked\":{},\"missing_seconds\":{},\"missing_at_start_seconds\":{},\"source_pictures\":{},\"clip_pictures\":{},\"max_picture_time_error_seconds\":{},\"outdated_proxies\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
         exported_unix,
         json_escape(selector),
         json_escape(&source_path.to_string_lossy()),
@@ -1159,6 +1201,10 @@ fn write_export_log(
         optional_count(pictures.map(|check| check.source)),
         optional_count(pictures.map(|check| check.clip)),
         optional_f64(pictures.and_then(|check| check.max_time_error)),
+        proxies.map_or_else(
+            || "null".to_string(),
+            |proxies| audit::json_string_array(&proxies.names)
+        ),
         options
             .burn_in
             .as_ref()
@@ -1326,6 +1372,7 @@ mod tests {
             "ffmpeg version OLD-BUILD-before-install",
             super::SourceClock::default(),
             &[],
+            None,
             None,
             None,
         )

@@ -1045,6 +1045,15 @@ pub fn output_frame(
     scaled_frame(width, height, max_width)
 }
 
+/// Whether the `-version` line is of an ffmpeg without `-fps_mode` and the
+/// `duration` option of the `setts` filter, which both came with 5.1.
+pub fn before_5_1(ffmpeg_version: &str) -> bool {
+    ffmpeg_version
+        .strip_prefix("ffmpeg version ")
+        .map(|rest| rest.trim_start_matches('n'))
+        .is_some_and(|rest| ["3.", "4.", "5.0"].iter().any(|old| rest.starts_with(old)))
+}
+
 /// ffmpeg arguments that give every picture of an MP4 its own source time.
 /// Left alone, ffmpeg puts them on an even grid (up to version 6 also
 /// doubling and dropping pictures of footage with uneven intervals).
@@ -1055,13 +1064,6 @@ pub fn source_timing_args(
     time_base: Option<(u32, u32)>,
     video: VideoEncoder,
 ) -> [String; 4] {
-    // `-fps_mode` came with 5.1; `-vsync` is gone in current versions.
-    let old = ffmpeg_version
-        .strip_prefix("ffmpeg version ")
-        .map(|rest| rest.trim_start_matches('n'))
-        .is_some_and(|rest| {
-            rest.starts_with("4.") || rest.starts_with("5.0") || rest.starts_with("3.")
-        });
     let (num, den) = match time_base.unwrap_or((1, 90_000)) {
         // A cut need not fall on a coarse tick: divide it (exactly).
         (1, den) if den < 10_000 => (1, den * 10_000u32.div_ceil(den)),
@@ -1076,7 +1078,13 @@ pub fn source_timing_args(
         (num, den)
     };
     [
-        if old { "-vsync" } else { "-fps_mode" }.to_string(),
+        // `-vsync` is gone in current versions.
+        if before_5_1(ffmpeg_version) {
+            "-vsync"
+        } else {
+            "-fps_mode"
+        }
+        .to_string(),
         "passthrough".to_string(),
         "-enc_time_base:v".to_string(),
         format!("{num}/{den}"),

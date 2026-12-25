@@ -72,13 +72,15 @@ fn remux_through(
     command
         .args(["-y", "-v", "error", "-i"])
         .arg(decode_order)
-        // Some versions halve the last picture's duration (field ticks).
-        .args([
-            "-c",
-            "copy",
-            "-bsf:v",
-            &format!("setts=pts=PTS:dts=DTS:duration={delta}"),
-        ])
+        .args(["-c", "copy"]);
+    // Some versions (6.0) halve the last picture's duration (field ticks).
+    let version = crate::tool_policy::command_version(ffmpeg, &["ffmpeg"], "-version");
+    if !crate::ffmpeg_encoders::before_5_1(&version) {
+        command
+            .arg("-bsf:v")
+            .arg(format!("setts=pts=PTS:dts=DTS:duration={delta}"));
+    }
+    command
         .args(["-movflags", "+faststart", "-f", "mp4"])
         .arg(output);
     checked(

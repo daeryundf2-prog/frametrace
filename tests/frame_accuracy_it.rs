@@ -802,7 +802,14 @@ fn a_range_is_refused_when_the_files_clock_is_unknown() {
     assert!(out.status.success(), "{out:?}");
     let log = std::fs::read_to_string(case.dir.join("artifacts/clips/export-log.jsonl")).unwrap();
     let entry: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
-    assert!(entry["source_start_seconds"].is_null(), "{entry}");
+    for unknown in [
+        "source_start_seconds",
+        "source_pictures",
+        "clip_pictures",
+        "max_picture_time_error_seconds",
+    ] {
+        assert!(entry[unknown].is_null(), "{unknown}: {entry}");
+    }
 }
 
 /// Exports six pictures from the middle of picture `first - 1` on, OUT
@@ -873,8 +880,8 @@ fn a_clip_of_an_avi_keeps_the_picture_out_is_in() {
 }
 
 /// Proxies made before uneven footage kept its times show other pictures at
-/// a given time than the source: a range marked there says so, until the
-/// proxy is made again.
+/// a given time than the source. A saved range does not tell which proxy it
+/// was marked on: it says so also after the proxy is made again.
 #[test]
 #[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
 fn a_range_marked_on_an_old_proxy_of_uneven_footage_says_so() {
@@ -902,15 +909,32 @@ fn a_range_marked_on_an_old_proxy_of_uneven_footage_says_so() {
             .unwrap();
         assert!(old.success());
 
-        let warns = |clip: &str| {
-            let (_, said, _) = case.clip(&source, clip, ["1.000", "1.000"], &["--from-proxy"]);
-            said.contains("make-proxy")
+        let old = named.file_name().unwrap().to_str().unwrap();
+        let expected = if outdated {
+            serde_json::json!([old])
+        } else {
+            serde_json::json!([])
         };
-        assert_eq!(warns(&format!("{name}.old.mp4")), outdated, "{name}");
+        let export = |clip: &str, extra: &[&str]| {
+            let (_, said, entry) = case.clip(&source, clip, ["1.000", "1.000"], extra);
+            (said, entry["outdated_proxies"].clone())
+        };
+        let (said, logged) = export(&format!("{name}.old.mp4"), &["--from-proxy"]);
+        assert_eq!(said.contains("make-proxy"), outdated, "{said}");
+        assert_eq!(logged, expected, "{name}");
+
         assert!(case.run(&["make-proxy"], &[text]).status.success());
+        let (said, logged) = export(&format!("{name}.new.mp4"), &["--from-proxy"]);
         assert!(
-            !warns(&format!("{name}.new.mp4")),
-            "{name}: proxy made again"
+            !said.contains("make-proxy"),
+            "nothing to make again: {said}"
         );
+        assert_eq!(said.contains(old), outdated, "{said}");
+        assert_eq!(logged, expected, "{name}");
+
+        // Marked on the source itself: no proxy matters.
+        let (said, logged) = export(&format!("{name}.source.mp4"), &[]);
+        assert!(!said.contains("warning: "), "{said}");
+        assert!(logged.is_null(), "{logged}");
     }
 }
