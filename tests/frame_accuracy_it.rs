@@ -804,3 +804,113 @@ fn a_range_is_refused_when_the_files_clock_is_unknown() {
     let entry: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert!(entry["source_start_seconds"].is_null(), "{entry}");
 }
+
+/// Exports six pictures from the middle of picture `first - 1` on, OUT
+/// `past` seconds into the last one. The clip must be right and be called so.
+fn six_pictures(case: &Case, source: &Path, at: &[f64], first: usize, past: f64) {
+    let base = if source.extension().is_some_and(|ext| ext == "mp4") {
+        0.0
+    } else {
+        at[0]
+    };
+    let start = (at[first] - base - 0.002).max(0.0);
+    let duration = at[first + 5] - base + past - start;
+    let name = source.file_name().unwrap().to_string_lossy();
+    let (clip, said, entry) = case.clip(
+        source,
+        &format!("{name}.{first}.{past}.mp4"),
+        [&format!("{start:.4}"), &format!("{duration:.4}")],
+        &[],
+    );
+    assert_eq!(
+        shown_pictures(source, &clip),
+        (first..first + 6).collect::<Vec<_>>(),
+        "{name}: IN on {first}, OUT {past} s into the last picture"
+    );
+    assert!(!said.contains("warning: "), "{name}, IN on {first}: {said}");
+    assert_eq!(entry["source_pictures"], 6, "{name}, IN on {first}");
+}
+
+/// ffprobe asked to start reading where the file starts skips its first
+/// pictures: right clips were reported as differing from the source.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn a_right_clip_near_the_start_of_the_file_is_not_called_wrong() {
+    let case = Case::new("clip_start");
+    let whole = case.footage("whole.mp4", &["-c:v", "libx264", "-g", "15"]);
+    let whole = whole.to_str().unwrap();
+    for (name, args) in [
+        // Cut without re-encoding: an edit list hides the first pictures.
+        ("cut.mp4", &["-ss", "0.7", "-i", whole, "-c", "copy"][..]),
+        ("cut.ts", &["-i", whole, "-c", "copy"]),
+    ] {
+        let source = case.make(name, args);
+        let at = picture_times(&source);
+        for first in [0, 1, 3, 10, 28, 50] {
+            six_pictures(&case, &source, &at, first, 0.015);
+        }
+    }
+}
+
+/// AVI counts time in whole pictures: OUT was rounded to one of them, often
+/// losing the picture it lies in.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn a_clip_of_an_avi_keeps_the_picture_out_is_in() {
+    let case = Case::new("avi_out");
+    for (name, rate) in [("ntsc.avi", "30000/1001"), ("slow.avi", "15")] {
+        let input = format!("testsrc2=s=320x240:r={rate}:d=3");
+        let source = case.make(
+            name,
+            &["-f", "lavfi", "-i", &input, "-c:v", "mpeg4", "-q:v", "2"],
+        );
+        let at = picture_times(&source);
+        for first in [0, 1, 2, 7, 20, 33] {
+            six_pictures(&case, &source, &at, first, 0.002);
+            six_pictures(&case, &source, &at, first, 0.016);
+        }
+    }
+}
+
+/// Proxies made before uneven footage kept its times show other pictures at
+/// a given time than the source: a range marked there says so, until the
+/// proxy is made again.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn a_range_marked_on_an_old_proxy_of_uneven_footage_says_so() {
+    let case = Case::new("old_proxy");
+    let elsewhere = Case::new("old_proxy_name");
+    for (name, times, outdated) in [
+        ("uneven.mkv", "N*33-30*mod(N,2)", true),
+        ("even.mkv", "N*1000/30", false),
+    ] {
+        let source = case.uneven(name, times, &[]);
+        let text = source.to_str().unwrap();
+        // The name the proxy gets.
+        let before = files_under(&elsewhere.dir.join("artifacts/proxies"));
+        assert!(elsewhere.run(&["make-proxy"], &[text]).status.success());
+        let named = files_under(&elsewhere.dir.join("artifacts/proxies"))
+            .into_iter()
+            .find(|path| path.extension().is_some_and(|ext| ext == "mp4") && !before.contains(path))
+            .unwrap();
+        let proxies = case.dir.join("artifacts/proxies");
+        std::fs::create_dir_all(&proxies).unwrap();
+        let old = Command::new("ffmpeg")
+            .args(["-v", "error", "-i", text, "-c:v", "libx264"])
+            .arg(proxies.join(named.file_name().unwrap()))
+            .status()
+            .unwrap();
+        assert!(old.success());
+
+        let warns = |clip: &str| {
+            let (_, said, _) = case.clip(&source, clip, ["1.000", "1.000"], &["--from-proxy"]);
+            said.contains("make-proxy")
+        };
+        assert_eq!(warns(&format!("{name}.old.mp4")), outdated, "{name}");
+        assert!(case.run(&["make-proxy"], &[text]).status.success());
+        assert!(
+            !warns(&format!("{name}.new.mp4")),
+            "{name}: proxy made again"
+        );
+    }
+}

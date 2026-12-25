@@ -1664,23 +1664,10 @@ fn collect_index_videos(index_json: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Absolute paths of every generated review proxy under
-/// artifacts/proxies, as a JSON array literal for the data bundle.
+/// Every generated review proxy, as a JSON array literal for the data bundle.
 fn collect_proxies_json(case_dir: &Path) -> String {
-    let mut paths: Vec<String> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(case_dir.join("artifacts/proxies")) {
-        for entry in entries.flatten() {
-            // Canonicalize so the bundle carries absolute paths — a
-            // relative case_dir arg would otherwise produce file://-broken
-            // relative URLs in the standalone viewer.
-            let path = crate::audit::canonical_or_original(&entry.path());
-            if path.extension().and_then(|ext| ext.to_str()) == Some("mp4") {
-                paths.push(crate::audit::path_string(&path));
-            }
-        }
-    }
-    paths.sort();
-    serde_json::to_string(&paths).unwrap_or_else(|_| "[]".to_string())
+    serde_json::to_string(&crate::artifacts::proxy_listing(case_dir))
+        .unwrap_or_else(|_| "[]".to_string())
 }
 
 /// Generates proxies for every record the viewer can list but a browser

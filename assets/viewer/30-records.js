@@ -335,9 +335,9 @@ function sanitizeSelector(value) {
 }
 
 function proxyPathFor(record) {
-  // Session-stored choice wins; otherwise fall back to a proxy that already
-  // existed on disk when the review bundle was generated.
-  return state.proxies?.[record.id] || record.proxyPath || "";
+  // The case's listing names the newest proxy; one this browser remembers
+  // may have been made again since.
+  return record.proxyPath || state.proxies?.[record.id] || "";
 }
 
 // When the viewer is served by the local examiner workstation (http://127.0.0.1),

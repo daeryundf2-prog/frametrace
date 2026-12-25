@@ -717,6 +717,9 @@ async function unitTests() {
   assert.equal(runMedia('mediaSrcFor(avi)'), '', 'unplayable without proxy yields no src');
   avi.proxyPath = 'D:\\case\\artifacts\\proxies\\v1_proxy_9.mp4';
   assert.equal(runMedia('mediaSrcFor(avi)'), '/media?path=' + encodeURIComponent('D:\\case\\artifacts\\proxies\\v1_proxy_9.mp4'), 'proxy wins for avi');
+  media.state.proxies = { v1: 'D:\\case\\artifacts\\proxies\\v1_proxy_1.mp4' };
+  assert.equal(runMedia('proxyPathFor(avi)'), avi.proxyPath, 'the listed (newest) proxy wins over one remembered by the browser');
+  media.state.proxies = {};
   const mp4 = { id: 'v2', kind: 'video', path: 'D:/e/x.mp4', fileUrl: 'file:///D:/e/x.mp4', ext: 'mp4', container: 'mov,mp4', codec: 'h264', probeOk: true, proxyPath: 'D:\\p\\x.mp4' };
   media.mp4 = mp4;
   assert.equal(runMedia('needsProxy(mp4)'), '', 'mp4 playable');

@@ -1021,6 +1021,7 @@ async function requestReviewProxy(record) {
   const data = await viewerPost("/api/proxy", { id: record.id, path: record.path || "" });
   if (!data.ok) throw new Error(data.error || "proxy failed");
   state.proxies[record.id] = data.path;
+  record.proxyPath = data.path;
   storageSet(PROXIES_KEY, state.proxies);
   mediaRenderedFor = null;
   render();
