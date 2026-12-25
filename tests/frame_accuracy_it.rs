@@ -938,3 +938,33 @@ fn a_range_marked_on_an_old_proxy_of_uneven_footage_says_so() {
         assert!(logged.is_null(), "{logged}");
     }
 }
+
+/// An old proxy that cannot be read is not logged as a good one; what is
+/// known of the others is still said.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn an_unreadable_old_proxy_is_not_logged_as_good() {
+    let case = Case::new("unread_proxy");
+    let source = case.uneven("uneven.mkv", "N*33-30*mod(N,2)", &[]);
+    let text = source.to_str().unwrap();
+    let proxies = case.dir.join("artifacts/proxies");
+    std::fs::create_dir_all(&proxies).unwrap();
+    let named = |time: u32| {
+        let selector = frametrace::util::sanitize_filename(text);
+        proxies.join(format!("{selector}_proxy_{time}.mp4"))
+    };
+    std::fs::write(named(1), b"not a video").unwrap();
+    let export = |clip: &str| {
+        let (_, said, entry) = case.clip(&source, clip, ["1.000", "1.000"], &["--from-proxy"]);
+        assert!(entry["outdated_proxies"].is_null(), "{entry}");
+        said.contains("make-proxy")
+    };
+    assert!(!export("unread.mp4"));
+    let old = Command::new("ffmpeg")
+        .args(["-v", "error", "-i", text, "-c:v", "libx264"])
+        .arg(named(2))
+        .status()
+        .unwrap();
+    assert!(old.success());
+    assert!(export("both.mp4"), "the readable one is outdated");
+}

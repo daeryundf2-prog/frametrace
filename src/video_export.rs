@@ -544,6 +544,8 @@ struct OutdatedProxies {
     names: Vec<String>,
     /// The newest proxy is one of them.
     newest: bool,
+    /// Every proxy could be read; otherwise `names` may lack some.
+    complete: bool,
 }
 
 /// `None` when the source's pictures cannot be listed.
@@ -575,6 +577,7 @@ fn outdated_proxies(
     let mut out = OutdatedProxies {
         names: Vec::new(),
         newest: false,
+        complete: true,
     };
     let mut wanted = None;
     for (age, proxy) in crate::artifacts::existing_proxies(case_dir, selector)
@@ -590,6 +593,7 @@ fn outdated_proxies(
             none => none.insert(source_picture_times(source, options, clock)?),
         };
         let Some(shown) = stored_pictures(proxy, None, None).map(in_shown_order) else {
+            out.complete = false;
             continue;
         };
         // The proxy counts from the file's first picture or sound.
@@ -1201,7 +1205,7 @@ fn write_export_log(
         optional_count(pictures.map(|check| check.source)),
         optional_count(pictures.map(|check| check.clip)),
         optional_f64(pictures.and_then(|check| check.max_time_error)),
-        proxies.map_or_else(
+        proxies.filter(|proxies| proxies.complete).map_or_else(
             || "null".to_string(),
             |proxies| audit::json_string_array(&proxies.names)
         ),
