@@ -43,15 +43,15 @@ fn remux_through(
     timeout_secs: Option<u64>,
 ) -> Result<(), String> {
     let (scale, delta) = frame_rate_fraction(fps)?;
-    // Pass 1: picture n (decoding order) at n·delta; no edit list, because
-    // the composition offsets below move the track's end.
+    // Pass 1: the pictures in decoding order, their times written below; no
+    // edit list, because the composition offsets move the track's end.
     let mut command = Command::new(ffmpeg);
     command
         .args(["-y", "-v", "error", "-r", &format!("{scale}/{delta}")])
         .args(["-f", if hevc { "hevc" } else { "h264" }, "-i"])
         .arg(es)
         .args(["-map", "0:v:0", "-c", "copy", "-bsf:v"])
-        .arg(format!("setts=ts=N*{delta}/{scale}/TB"))
+        .arg("setts=pts=DTS")
         .args(["-use_editlist", "0", "-video_track_timescale"])
         .arg(scale.to_string())
         .args(["-f", "mp4"])
@@ -61,16 +61,25 @@ fn remux_through(
         "ffmpeg remux",
     )?;
 
+    // Picture n at n·delta.
+    write_picture_times(decode_order, delta, None)?;
     let shown = display_order(decode_order, delta, timeout_secs)?;
     if !shown.is_sorted() {
-        write_composition_offsets(decode_order, &shown, delta)?;
+        write_picture_times(decode_order, delta, Some(&shown))?;
     }
 
     let mut command = Command::new(ffmpeg);
     command
         .args(["-y", "-v", "error", "-i"])
         .arg(decode_order)
-        .args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4"])
+        // Some versions halve the last picture's duration (field ticks).
+        .args([
+            "-c",
+            "copy",
+            "-bsf:v",
+            &format!("setts=pts=PTS:dts=DTS:duration={delta}"),
+        ])
+        .args(["-movflags", "+faststart", "-f", "mp4"])
         .arg(output);
     checked(
         run_with_timeout(&mut command, timeout_secs)?,
@@ -174,9 +183,10 @@ fn composition_offsets(shown: &[u32], count: u32) -> Vec<u32> {
         .collect()
 }
 
-/// Adds the `ctts` box for `shown` to the single video track of `video`, an
-/// MP4 whose `moov` is its last box (so no media offset moves).
-fn write_composition_offsets(video: &Path, shown: &[u32], delta: u32) -> Result<(), String> {
+/// Gives the pictures of `video`'s single track one interval, `delta`
+/// ticks (`stts`), and shows them in the order `shown` (`ctts`). `video` is
+/// an MP4 whose `moov` is its last box, so no media offset moves.
+fn write_picture_times(video: &Path, delta: u32, shown: Option<&[u32]>) -> Result<(), String> {
     let io = |err: std::io::Error| format!("failed to edit {}: {err}", video.display());
     let mut file = OpenOptions::new()
         .read(true)
@@ -189,33 +199,62 @@ fn write_composition_offsets(video: &Path, shown: &[u32], delta: u32) -> Result<
     file.read_to_end(&mut moov).map_err(io)?;
 
     let malformed = || format!("unexpected MP4 layout in {}", video.display());
-    // The box starts from moov down to stbl; every one grows by the ctts.
+    // The box starts from moov down to stbl; every one changes size.
     let mut parents = vec![0usize];
+    let mut media = 0;
     let (mut start, mut end) = (8, moov.len());
     for kind in [b"trak", b"mdia", b"minf", b"stbl"] {
         let (at, size) = find_box(&moov, start, end, kind).ok_or_else(malformed)?;
         parents.push(at);
         (start, end) = (at + 8, at + size);
+        if kind == b"mdia" {
+            (media, _) = find_box(&moov, start, end, b"mdhd").ok_or_else(malformed)?;
+        }
     }
     let (stsz, _) = find_box(&moov, start, end, b"stsz").ok_or_else(malformed)?;
     let count = be32(&moov, stsz + 16).ok_or_else(malformed)?;
+    let (stts, stts_size) = find_box(&moov, start, end, b"stts").ok_or_else(malformed)?;
 
-    let size = 16 + count * 8;
-    let mut ctts = Vec::with_capacity(size as usize);
-    ctts.extend_from_slice(&size.to_be_bytes());
-    ctts.extend_from_slice(b"ctts\0\0\0\0");
-    ctts.extend_from_slice(&count.to_be_bytes());
-    for offset in composition_offsets(shown, count) {
-        ctts.extend_from_slice(&1u32.to_be_bytes());
-        ctts.extend_from_slice(&(offset * delta).to_be_bytes());
+    // The track's length: ffmpeg takes the last picture's duration from it.
+    let length = u64::from(count) * u64::from(delta);
+    if moov[media + 8] == 1 {
+        moov[media + 32..media + 40].copy_from_slice(&length.to_be_bytes());
+    } else {
+        let length = u32::try_from(length).map_err(|_| malformed())?;
+        moov[media + 24..media + 28].copy_from_slice(&length.to_be_bytes());
+    }
+
+    let mut times = pairs_box(b"stts", &[(count, delta)]);
+    if let Some(shown) = shown {
+        let offsets: Vec<(u32, u32)> = composition_offsets(shown, count)
+            .into_iter()
+            .map(|offset| (1, offset * delta))
+            .collect();
+        times.extend(pairs_box(b"ctts", &offsets));
     }
     for at in parents {
-        let grown = be32(&moov, at).ok_or_else(malformed)? + size;
-        moov[at..at + 4].copy_from_slice(&grown.to_be_bytes());
+        let size = be32(&moov, at).ok_or_else(malformed)? + times.len() as u32 - stts_size as u32;
+        moov[at..at + 4].copy_from_slice(&size.to_be_bytes());
     }
-    moov.splice(end..end, ctts);
+    moov.splice(stts..stts + stts_size, times);
     file.seek(SeekFrom::Start(moov_at)).map_err(io)?;
-    file.write_all(&moov).map_err(io)
+    file.write_all(&moov).map_err(io)?;
+    file.set_len(moov_at + moov.len() as u64).map_err(io)
+}
+
+/// A version-0 box holding a counted list of number pairs.
+fn pairs_box(kind: &[u8; 4], pairs: &[(u32, u32)]) -> Vec<u8> {
+    let size = 16 + pairs.len() * 8;
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(&(size as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(pairs.len() as u32).to_be_bytes());
+    for (first, second) in pairs {
+        out.extend_from_slice(&first.to_be_bytes());
+        out.extend_from_slice(&second.to_be_bytes());
+    }
+    out
 }
 
 fn be32(data: &[u8], at: usize) -> Option<u32> {
