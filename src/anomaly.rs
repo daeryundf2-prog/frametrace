@@ -1345,11 +1345,12 @@ fn dav_frame_gap_findings(case_dir: &Path, rows: &[IndexedRow]) -> Vec<Finding> 
         {
             continue;
         }
-        // `walk_frames` stops at the first frame it cannot parse. Never drop
-        // the file silently: record that its frame-interval check did not
-        // run, the same way invalid dates become a coverage limitation.
-        let frames = match crate::dav::walk_frames(path) {
-            Ok(frames) => frames,
+        // The walk streams (one frame header in memory) and stops at the
+        // first frame it cannot parse. Never drop the file silently: record
+        // how far its frame-interval check ran, the same way invalid dates
+        // become a coverage limitation.
+        let walk = match crate::dav::frames(path) {
+            Ok(walk) => walk,
             Err(err) => {
                 out.push(Finding {
                     kind: "dav-parse-limitation",
@@ -1362,38 +1363,99 @@ fn dav_frame_gap_findings(case_dir: &Path, rows: &[IndexedRow]) -> Vec<Finding> 
                 continue;
             }
         };
-
-        out.extend(dav_sequence_findings(row, &frames));
+        let mut scan = DavSequenceScan::default();
+        let mut stopped = None;
+        for frame in walk {
+            match frame {
+                Ok(frame) => scan.push(&frame),
+                Err(err) => {
+                    stopped = Some(err);
+                    break;
+                }
+            }
+        }
+        out.extend(scan.finish(row));
+        if let Some(err) = stopped {
+            out.push(Finding {
+                kind: "dav-parse-limitation",
+                selector: row.id.clone(),
+                source_path: row.source_path.clone(),
+                detail: format!(
+                    "DAV frame walk stopped: {err}; frame-interval (gap/regression) checks cover only the frames before it — a parser limitation, not a finding about the recording"
+                ),
+            });
+        }
     }
     out
 }
 
-fn dav_sequence_findings(row: &IndexedRow, frames: &[crate::dav::DavFrame]) -> Vec<Finding> {
-    let mut out = Vec::new();
-    let mut predecessors = std::collections::HashMap::<u16, (u64, i64)>::new();
-    for frame in frames.iter().filter(|frame| {
-        matches!(
+/// Individual gap / regression findings kept per channel and kind; the
+/// rest of that channel's are counted in one summary finding.
+const DAV_INTERVAL_FINDINGS_PER_CHANNEL: u64 = 20;
+
+/// How often something happened on one channel: count, first and last
+/// byte offsets.
+#[derive(Clone, Copy)]
+struct OffsetRun {
+    count: u64,
+    first: u64,
+    last: u64,
+}
+
+impl OffsetRun {
+    fn add(run: &mut Option<OffsetRun>, offset: u64) {
+        match run {
+            Some(run) => {
+                run.count += 1;
+                run.last = offset;
+            }
+            None => {
+                *run = Some(OffsetRun {
+                    count: 1,
+                    first: offset,
+                    last: offset,
+                })
+            }
+        }
+    }
+}
+
+/// Hunt 1228 P2-1: frame-interval findings of one DAV, fed one frame at a
+/// time. A file whose dates are invalid on every frame (zeroed, corrupt,
+/// hostile) used to give one audit-logged finding per frame; invalid
+/// dates are now one finding per channel with the count, and gap /
+/// regression findings beyond [`DAV_INTERVAL_FINDINGS_PER_CHANNEL`] per
+/// channel are counted in one more.
+#[derive(Default)]
+struct DavSequenceScan {
+    predecessors: std::collections::HashMap<u16, (u64, i64)>,
+    findings: Vec<(&'static str, String)>,
+    invalid_dates: std::collections::BTreeMap<u16, Option<OffsetRun>>,
+    kept: std::collections::HashMap<(u16, &'static str), u64>,
+    suppressed: std::collections::BTreeMap<(u16, &'static str), Option<OffsetRun>>,
+}
+
+impl DavSequenceScan {
+    fn push(&mut self, frame: &crate::dav::DavFrame) {
+        if !matches!(
             frame.stream_type,
             crate::dav::STREAM_VIDEO_P | crate::dav::STREAM_VIDEO_I
-        )
-    }) {
+        ) {
+            return;
+        }
         let Some(seconds) = packed_date_seconds(frame) else {
-            predecessors.remove(&frame.channel);
-            out.push(Finding {
-                kind: "dav-date-coverage-limitation",
-                selector: row.id.clone(),
-                source_path: row.source_path.clone(),
-                detail: format!(
-                    "skipped invalid Gregorian date at byte offset {} on channel {}; adjacent interval comparisons unavailable",
-                    frame.offset, frame.channel
-                ),
-            });
-            continue;
+            self.predecessors.remove(&frame.channel);
+            OffsetRun::add(
+                self.invalid_dates.entry(frame.channel).or_default(),
+                frame.offset,
+            );
+            return;
         };
-        let Some((prev_offset, prev_seconds)) =
-            predecessors.insert(frame.channel, (frame.offset, seconds))
+        let Some((prev_offset, prev_seconds)) = self
+            .predecessors
+            .insert(frame.channel, (frame.offset, seconds))
         else {
-            continue;
+            return;
         };
         let delta = seconds - prev_seconds;
         let kind = if delta < 0 {
@@ -1401,19 +1463,72 @@ fn dav_sequence_findings(row: &IndexedRow, frames: &[crate::dav::DavFrame]) -> V
         } else if delta > DAV_FRAME_GAP_SECS {
             "dav-frame-gap"
         } else {
-            continue;
+            return;
         };
-        out.push(Finding {
+        let kept = self.kept.entry((frame.channel, kind)).or_insert(0);
+        if *kept >= DAV_INTERVAL_FINDINGS_PER_CHANNEL {
+            OffsetRun::add(
+                self.suppressed.entry((frame.channel, kind)).or_default(),
+                frame.offset,
+            );
+            return;
+        }
+        *kept += 1;
+        self.findings.push((
             kind,
-            selector: row.id.clone(),
-            source_path: row.source_path.clone(),
-            detail: format!(
+            format!(
                 "channel {} video frames at byte offsets {} -> {} have packed civil-time span {delta}s (gap threshold {DAV_FRAME_GAP_SECS}s); 1-second resolution, timezone unknown, free-running counter not used as wall-clock milliseconds; candidate clock discontinuity, not proof of dropped frames",
                 frame.channel, prev_offset, frame.offset
             ),
-        });
+        ));
     }
-    out
+
+    fn finish(self, row: &IndexedRow) -> Vec<Finding> {
+        let mut out: Vec<Finding> = self
+            .findings
+            .into_iter()
+            .map(|(kind, detail)| Finding {
+                kind,
+                selector: row.id.clone(),
+                source_path: row.source_path.clone(),
+                detail,
+            })
+            .collect();
+        for ((channel, kind), run) in self.suppressed {
+            let Some(run) = run else { continue };
+            out.push(Finding {
+                kind,
+                selector: row.id.clone(),
+                source_path: row.source_path.clone(),
+                detail: format!(
+                    "{} more on channel {channel} between byte offsets {} and {} not listed one by one (the first {DAV_INTERVAL_FINDINGS_PER_CHANNEL} are); candidate clock discontinuities, not proof of dropped frames",
+                    run.count, run.first, run.last
+                ),
+            });
+        }
+        for (channel, run) in self.invalid_dates {
+            let Some(run) = run else { continue };
+            out.push(Finding {
+                kind: "dav-date-coverage-limitation",
+                selector: row.id.clone(),
+                source_path: row.source_path.clone(),
+                detail: format!(
+                    "skipped {} video frame(s) with an invalid Gregorian date on channel {channel} (byte offsets {} to {}); adjacent interval comparisons unavailable",
+                    run.count, run.first, run.last
+                ),
+            });
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+fn dav_sequence_findings(row: &IndexedRow, frames: &[crate::dav::DavFrame]) -> Vec<Finding> {
+    let mut scan = DavSequenceScan::default();
+    for frame in frames {
+        scan.push(frame);
+    }
+    scan.finish(row)
 }
 
 pub(crate) fn packed_date_seconds(frame: &crate::dav::DavFrame) -> Option<i64> {
@@ -1736,6 +1851,84 @@ mod tests {
             assert_eq!(findings.len(), 1);
             assert_eq!(findings[0].kind, "dav-date-coverage-limitation");
         }
+    }
+
+    /// Hunt 1228 P2-1: a DAV whose date is invalid on every frame gave one
+    /// audit-logged finding per frame (scan time and log size growing with
+    /// the file). It is now one finding per channel with the count; gaps
+    /// beyond the first ones per channel are counted, not listed.
+    #[test]
+    fn dav_per_frame_findings_are_aggregated() {
+        let dir = std::env::temp_dir().join(format!("ft-hunt-davflood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        let frame = |number: u32, date: u32| {
+            let payload = b"\x00\x00\x00\x01\x09\xf0";
+            let length = (24 + payload.len() + 8) as u32;
+            let mut out = b"DHAV\xFD\x00\x00\x00".to_vec();
+            out.extend_from_slice(&number.to_le_bytes());
+            out.extend_from_slice(&length.to_le_bytes());
+            out.extend_from_slice(&date.to_le_bytes());
+            out.extend_from_slice(&((number * 40) as u16).to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(b"dhav");
+            out.extend_from_slice(&length.to_le_bytes());
+            out
+        };
+        let zero: Vec<u8> = (0..2000).flat_map(|n| frame(n, 0)).collect();
+        let zero_path = dir.join("zero-date.dav");
+        std::fs::write(&zero_path, &zero).unwrap();
+        // Dates jumping by 10 minutes on every frame: a gap each time.
+        let minute = |n: u32| (26 << 26) | (1 << 22) | (1 << 17) | ((n % 6 * 10) << 6);
+        let jumpy: Vec<u8> = (0..500).flat_map(|n| frame(n, minute(n))).collect();
+        let jumpy_path = dir.join("jumpy.dav");
+        std::fs::write(&jumpy_path, &jumpy).unwrap();
+        std::fs::write(
+            dir.join("db/videos.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"id": "vid_000001", "source_path": zero_path.to_string_lossy()}),
+                serde_json::json!({"id": "vid_000002", "source_path": jumpy_path.to_string_lossy()}),
+            ),
+        )
+        .unwrap();
+        let result = scan_case(&dir, false).unwrap();
+        let of = |selector: &str, kind: &str| {
+            result
+                .findings
+                .iter()
+                .filter(|f| f.selector == selector && f.kind == kind)
+                .collect::<Vec<_>>()
+        };
+        let dates = of("vid_000001", "dav-date-coverage-limitation");
+        assert_eq!(dates.len(), 1, "{:?}", result.findings);
+        assert!(
+            dates[0].detail.contains("skipped 2000 video frame(s)")
+                && dates[0].detail.contains("byte offsets 0 to "),
+            "{}",
+            dates[0].detail
+        );
+        // 499 intervals: 5 of every 6 step forward by 10 minutes, the 6th
+        // steps back by 50.
+        let gaps = of("vid_000002", "dav-frame-gap");
+        assert_eq!(gaps.len() as u64, DAV_INTERVAL_FINDINGS_PER_CHANNEL + 1);
+        let gap_total = 499 - 499 / 6;
+        assert!(
+            gaps.last().unwrap().detail.starts_with(&format!(
+                "{} more on channel 0",
+                gap_total - DAV_INTERVAL_FINDINGS_PER_CHANNEL as u32
+            )),
+            "{}",
+            gaps.last().unwrap().detail
+        );
+        let log = std::fs::read_to_string(&result.log_path).unwrap();
+        assert!(
+            log.lines().count() < 60,
+            "{} log lines",
+            log.lines().count()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

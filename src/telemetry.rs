@@ -20,7 +20,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const EDGE_SCAN_BYTES: usize = 4 * 1024 * 1024;
+/// Bytes read per window of the free-box NMEA file scan.
+const FILE_SCAN_WINDOW: usize = 4 * 1024 * 1024;
+/// Longest NMEA sentence candidate [`scan_nmea_bytes`] reads.
+const NMEA_MAX_SENTENCE: usize = 200;
+/// Chained audit lane of telemetry extracts (hunt 1228 P2-4).
+pub const TELEMETRY_LOG_REL: &str = "evidence/logs/telemetry-log.jsonl";
 const MAX_POINTS: usize = 20_000;
 const TOOL_TIMEOUT: u64 = 60;
 
@@ -199,8 +204,14 @@ fn parse_coord(raw: &str, hemi: &str) -> Option<f64> {
     Some(out)
 }
 
-/// hhmmss.ss + ddmmyy → unix epoch (UTC assumption, documented).
+/// hhmmss.ss + ddmmyy → unix epoch (UTC assumption, documented). Only
+/// those digit forms: `-1.00` or `nan` parse as numbers but are not times.
 fn rmc_unix(time: &str, date: &str) -> Option<f64> {
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    let (whole, fraction) = time.split_once('.').unwrap_or((time, ""));
+    if whole.len() != 6 || !digits(whole) || !digits(fraction) || date.len() != 6 || !digits(date) {
+        return None;
+    }
     let t: f64 = time.parse().ok()?;
     let d: i64 = date.parse().ok()?;
     let (sec, min, hour) = (
@@ -231,13 +242,22 @@ fn rmc_unix(time: &str, date: &str) -> Option<f64> {
 /// assumed; each candidate ends at the first byte that is not printable
 /// ASCII, at the next sentence, or after 200 bytes.
 fn scan_nmea_bytes(bytes: &[u8], points: &mut PointSink) {
+    scan_nmea_starts(bytes, bytes.len(), points);
+}
+
+/// [`scan_nmea_bytes`] for the sentences that start before `start_limit`
+/// (a window of a longer stream: the rest is scanned with the next one).
+fn scan_nmea_starts(bytes: &[u8], start_limit: usize, points: &mut PointSink) {
     let mut pos = 0usize;
     while pos + 1 < bytes.len() {
         let Some(off) = bytes[pos..].windows(2).position(|w| w == b"$G") else {
             return;
         };
         let start = pos + off;
-        let hard_end = (start + 200).min(bytes.len());
+        if start >= start_limit {
+            return;
+        }
+        let hard_end = (start + NMEA_MAX_SENTENCE).min(bytes.len());
         let end = bytes[start + 1..hard_end]
             .iter()
             .position(|b| !matches!(b, b' '..=b'~') || *b == b'$')
@@ -258,6 +278,40 @@ fn scan_nmea_bytes(bytes: &[u8], points: &mut PointSink) {
             }
         }
         pos = start + 2;
+    }
+}
+
+/// Hunt 1228 P2-2: the free-box fallback reads the WHOLE file, one window
+/// at a time (memory stays one window), carrying the last
+/// [`NMEA_MAX_SENTENCE`] bytes over each boundary so a sentence split by
+/// it is read once. It used to stop after the first 4 MiB that held a
+/// point, presenting that slice as the file's track. `Err` = where the
+/// scan stopped and why: the track covers only the bytes before it.
+fn scan_nmea_file(path: &Path, points: &mut PointSink) -> Result<(), String> {
+    use std::io::Read;
+    let mut file =
+        fs::File::open(path).map_err(|err| format!("the file could not be opened: {err}"))?;
+    let mut buf = vec![0u8; FILE_SCAN_WINDOW + NMEA_MAX_SENTENCE];
+    let (mut kept, mut read_total) = (0usize, 0u64);
+    loop {
+        let n = match file.read(&mut buf[kept..]) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                scan_nmea_bytes(&buf[..kept], points);
+                return Err(format!("reading stopped after {read_total} bytes: {err}"));
+            }
+        };
+        read_total += n as u64;
+        let len = kept + n;
+        if n == 0 {
+            scan_nmea_bytes(&buf[..len], points);
+            return Ok(());
+        }
+        let limit = len.saturating_sub(NMEA_MAX_SENTENCE);
+        scan_nmea_starts(&buf[..len], limit, points);
+        buf.copy_within(limit..len, 0);
+        kept = len - limit;
     }
 }
 
@@ -604,24 +658,12 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
     }
 
     // Pass 2 (fallback): free-box / in-mdat NMEA strings — some recorders
-    // embed sentences without declaring a data stream at all. Only the
-    // head and tail are read: a multi-GB evidence file never enters
-    // memory whole.
+    // embed sentences without declaring a data stream at all. The whole
+    // file is scanned in windows: a multi-GB evidence file never enters
+    // memory whole, and no part of it is left unread.
+    let mut file_scan_stopped = None;
     if points.total == 0 {
-        use std::io::{Read, Seek, SeekFrom};
-        if let Ok(mut f) = fs::File::open(path) {
-            let mut head = vec![0u8; EDGE_SCAN_BYTES];
-            let n = f.read(&mut head).unwrap_or(0);
-            scan_nmea_bytes(&head[..n], &mut points);
-            if points.total == 0 {
-                let mut tail = vec![0u8; EDGE_SCAN_BYTES];
-                if f.seek(SeekFrom::End(-(EDGE_SCAN_BYTES as i64))).is_ok()
-                    && f.read_exact(&mut tail).is_ok()
-                {
-                    scan_nmea_bytes(&tail, &mut points);
-                }
-            }
-        }
+        file_scan_stopped = scan_nmea_file(path, &mut points).err();
         if points.total > 0 {
             sources.push("nmea-file-scan");
         }
@@ -672,6 +714,7 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
             truncated.then_some(total_points),
             bad_checksum,
             unchecked,
+            file_scan_stopped.as_deref(),
         ),
     })
 }
@@ -697,8 +740,14 @@ fn build_note(
     truncated_total: Option<usize>,
     bad_checksum: usize,
     unchecked: usize,
+    file_scan_stopped: Option<&str>,
 ) -> String {
     let mut parts = Vec::new();
+    if let Some(why) = file_scan_stopped {
+        parts.push(format!(
+            "INCOMPLETE: the NMEA file scan did not read the whole file ({why}); the track, first/last timestamps and maximum speed cover only the part read."
+        ));
+    }
     if let Some(total) = truncated_total {
         parts.push(format!(
             "TRUNCATED: {total} points were decoded but only the first {MAX_POINTS} are kept; the track, first/last timestamps and maximum speed cover the kept points only."
@@ -746,15 +795,49 @@ pub fn extract_telemetry(
     let source = resolve_video_source(case_dir, selector)?;
     let mut report = extract_file(&source)?;
     report.selector = selector.to_string();
-    let dir = case_dir.join("artifacts/telemetry");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let out = dir.join(format!("{}.json", sanitize_filename(selector)));
-    crate::util::write_text_atomic(
-        &out,
-        &serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let out = artifact_path(case_dir, selector);
+    save_extract(case_dir, &out, &source, &report)?;
     Ok((out, report))
+}
+
+/// Hunt 1228 P2-4: writes the extract `artifact` (under
+/// `artifacts/telemetry/`) and logs it to [`TELEMETRY_LOG_REL`] with the
+/// SHA-256 of its source and of the extract, as every other derived
+/// artifact is logged. An extract that cannot be logged is removed: it
+/// would reach the report unverifiable.
+pub fn save_extract(
+    case_dir: &Path,
+    artifact: &Path,
+    source: &Path,
+    report: &TelemetryReport,
+) -> Result<(), String> {
+    let source_sha256 = crate::audit::digest_file(source)?;
+    let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
+    if let Some(dir) = artifact.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    crate::util::write_text_atomic(artifact, &text).map_err(|e| e.to_string())?;
+    let name = artifact
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let line = serde_json::json!({
+        "schema_version": 1,
+        "event": "telemetry-extract",
+        "selector": report.selector,
+        "source_path": report.source_path,
+        "source_sha256": source_sha256,
+        "output_path": format!("artifacts/telemetry/{name}"),
+        "output_sha256": crate::sha256::digest_bytes(text.as_bytes()),
+        "telemetry_source": report.source,
+        "point_count": report.point_count,
+        "total_points": report.total_points,
+        "truncated": report.truncated,
+    })
+    .to_string();
+    crate::audit::append_chained_jsonl(&case_dir.join(TELEMETRY_LOG_REL), &line).inspect_err(|_| {
+        let _ = fs::remove_file(artifact);
+    })
 }
 
 /// Artifact path for a selector, whether or not it exists yet.
@@ -766,6 +849,12 @@ pub fn artifact_path(case_dir: &Path, selector: &str) -> PathBuf {
 
 /// Collects every telemetry artifact into the viewer data map
 /// (`{ sanitized_id: report }`) — same convention as the deepfake map.
+///
+/// Hunt 1228 P2-4: each extract carries the per-entry `trust` code of its
+/// newest [`TELEMETRY_LOG_REL`] entry (with `source_sha256`) when that
+/// entry is usable and records the extract's exact SHA-256; otherwise
+/// `trust: "unauth"` and a `trust_note` saying why (not logged, changed
+/// after logging, or the entry not usable here).
 pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
     let dir = case_dir.join("artifacts/telemetry");
     let mut map = serde_json::Map::new();
@@ -773,6 +862,7 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
         Ok(entries) => entries,
         Err(_) => return serde_json::Value::Object(map),
     };
+    let lane = crate::audit::read_lane_rows(&case_dir.join(TELEMETRY_LOG_REL));
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -786,6 +876,54 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
         };
         if json.get("event").and_then(|e| e.as_str()) != Some("telemetry-extract") {
             continue;
+        }
+        let mut json = json;
+        let rel = format!(
+            "artifacts/telemetry/{}",
+            entry.file_name().to_string_lossy()
+        );
+        let logged = lane.as_ref().ok().and_then(|lane| {
+            lane.rows.iter().rev().find(|row| {
+                row.value.get("event").and_then(|e| e.as_str()) == Some("telemetry-extract")
+                    && row.value.get("output_path").and_then(|p| p.as_str()) == Some(rel.as_str())
+            })
+        });
+        let sha256 = crate::sha256::digest_bytes(text.as_bytes());
+        let (trust, note) = match (&lane, logged) {
+            (Err(err), _) => (
+                "unauth".to_string(),
+                Some(format!("텔레메트리 감사 레인을 읽지 못함: {err}")),
+            ),
+            (Ok(_), None) => (
+                "unauth".to_string(),
+                Some(
+                    "감사 레인에 기록되지 않은 추출 — 원본 해시가 없고 추출 뒤 바뀌었는지 확인할 수 없음 (다시 추출하십시오)"
+                        .to_string(),
+                ),
+            ),
+            (Ok(_), Some(row)) if !row.usable() => ("unauth".to_string(), Some(row.note())),
+            (Ok(_), Some(row))
+                if row.value.get("output_sha256").and_then(|s| s.as_str())
+                    != Some(sha256.as_str()) =>
+            {
+                (
+                    "unauth".to_string(),
+                    Some(
+                        "감사 레인에 기록된 뒤 추출 파일이 바뀜 (SHA-256 불일치) — 이 값을 쓰지 마십시오 (다시 추출하십시오)"
+                            .to_string(),
+                    ),
+                )
+            }
+            (Ok(_), Some(row)) => {
+                if let Some(source) = row.value.get("source_sha256") {
+                    json["source_sha256"] = source.clone();
+                }
+                (row.code(), None)
+            }
+        };
+        json["trust"] = serde_json::Value::String(trust);
+        if let Some(note) = note {
+            json["trust_note"] = serde_json::Value::String(note);
         }
         let stem = path
             .file_stem()
@@ -843,6 +981,125 @@ mod tests {
     fn sentence(body: &str) -> String {
         let sum = body.bytes().fold(0u8, |acc, byte| acc ^ byte);
         format!("${body}*{sum:02X}\r\n")
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ft-hunt-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Hunt 1228 P2-2: the free-box scan read only the first 4 MiB once it
+    /// found a point there — a 12 MiB file with a sentence every 256 KiB
+    /// gave 16 of its 48 points, not truncated, with nothing in the note.
+    /// The whole file is read now; a sentence split by a window boundary
+    /// counts once.
+    #[test]
+    fn file_scan_reads_the_whole_file() {
+        let dir = scratch("telemetry-whole");
+        let path = dir.join("dashcam.bin");
+        let mut bytes = vec![0u8; 12 * 1024 * 1024];
+        let mut at: Vec<usize> = (0..bytes.len())
+            .step_by(256 * 1024)
+            .map(|a| a + 16)
+            .collect();
+        // Across the end of the first window's sentence starts, and across
+        // the end of its read (carried over to the next window).
+        at.push(FILE_SCAN_WINDOW - 60);
+        at.push(FILE_SCAN_WINDOW + NMEA_MAX_SENTENCE - 30);
+        for (n, at) in at.iter().enumerate() {
+            let line = sentence(&format!(
+                "GPRMC,10{:02}{:02}.00,A,3730.{n:04},N,12700.0000,E,10.0,0.0,011226,,,A",
+                n / 60,
+                n % 60
+            ));
+            bytes[*at..*at + line.len()].copy_from_slice(line.as_bytes());
+        }
+        fs::write(&path, &bytes).unwrap();
+        let report = extract_file(&path).unwrap();
+        assert_eq!(report.source, "nmea-file-scan");
+        assert_eq!(report.total_points, at.len(), "{}", report.note);
+        assert!(!report.truncated);
+        assert!(!report.note.contains("INCOMPLETE"), "{}", report.note);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Hunt 1228 P3-1: an RMC time of `-1.00` (valid checksum) was dated
+    /// one second before its own day; `nan` gave a NaN time. Neither is a
+    /// time.
+    #[test]
+    fn rmc_time_must_be_hhmmss_digits() {
+        for time in ["-1.00", "nan", "+12000.00", "1200", "120000.-5", "12000a"] {
+            let point = parse_nmea(&sentence(&format!(
+                "GPRMC,{time},A,3730.0000,N,12700.0000,E,10.0,0.0,011226,,,A"
+            )))
+            .unwrap();
+            assert_eq!(point.ts_unix, None, "{time}");
+        }
+        assert_eq!(rmc_unix("000000", "011226"), Some(1_796_083_200.0));
+        assert_eq!(rmc_unix("235959.5", "011226"), Some(1_796_169_599.5));
+        assert_eq!(rmc_unix("000000", "-11226"), None);
+    }
+
+    /// Hunt 1228 P2-4: an extract wrote no audit entry and carried no
+    /// source hash, so an edited extract reached the report unflagged. It
+    /// is logged now (source and extract SHA-256), and an extract the lane
+    /// does not vouch for is `unauth` with the reason.
+    #[test]
+    fn telemetry_extract_is_logged_and_checked_against_its_lane() {
+        let root = scratch("telemetry-audit");
+        let case_dir = root.join("case");
+        fs::create_dir_all(case_dir.join("db")).unwrap();
+        let source = root.join("drive.bin");
+        fs::write(
+            &source,
+            sentence("GPRMC,100000.00,A,3730.0000,N,12700.0000,E,10.0,0.0,011226,,,A"),
+        )
+        .unwrap();
+        let selector = source.to_string_lossy().to_string();
+        let (artifact, report) = extract_telemetry(&case_dir, &selector).unwrap();
+        assert_eq!(report.total_points, 1);
+        let lane = crate::audit::read_lane_rows(&case_dir.join(TELEMETRY_LOG_REL)).unwrap();
+        assert!(crate::audit::is_known_chain_lane(TELEMETRY_LOG_REL));
+        assert_eq!(lane.rows.len(), 1);
+        let entry = &lane.rows[0].value;
+        let name = artifact.file_name().unwrap().to_string_lossy();
+        assert_eq!(entry["output_path"], format!("artifacts/telemetry/{name}"));
+        assert_eq!(
+            entry["source_sha256"],
+            crate::audit::digest_file(&source).unwrap()
+        );
+        assert_eq!(
+            entry["output_sha256"],
+            crate::audit::digest_file(&artifact).unwrap()
+        );
+        let stem = artifact.file_stem().unwrap().to_string_lossy().to_string();
+        let collected = collect_reports(&case_dir);
+        let trust = collected[&stem]["trust"].as_str().unwrap().to_string();
+        assert!(trust == "auth" || trust == "sc", "{collected}");
+        assert_eq!(collected[&stem]["source_sha256"], entry["source_sha256"]);
+
+        // Edited the way anyone with file access could.
+        let text = fs::read_to_string(&artifact).unwrap();
+        fs::write(&artifact, text.replace("18.52", "184.0")).unwrap();
+        let collected = collect_reports(&case_dir);
+        assert_eq!(collected[&stem]["trust"], "unauth", "{collected}");
+        assert!(
+            collected[&stem]["trust_note"]
+                .as_str()
+                .unwrap()
+                .contains("SHA-256 불일치")
+        );
+        let report_json: serde_json::Value =
+            serde_json::from_str(&crate::cli::handlers::report_telemetry_json(&case_dir)).unwrap();
+        assert_eq!(report_json[&stem]["trust"], "unauth");
+
+        // An extract that never went through the lane.
+        fs::write(case_dir.join("artifacts/telemetry/other.json"), &text).unwrap();
+        let collected = collect_reports(&case_dir);
+        assert_eq!(collected["other"]["trust"], "unauth");
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A damaged file: one flipped digit moves the car by kilometres. The

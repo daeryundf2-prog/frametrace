@@ -53,22 +53,32 @@ pub fn strip_imkh_header(source: &Path, stripped_output: &Path) -> Result<u64, S
     let mut output = File::create(stripped_output)
         .map_err(|err| format!("failed to create stripped output: {err}"))?;
     let written = std::io::copy(&mut input, &mut output)
-        .map_err(|err| format!("failed to copy stripped payload: {err}"))?;
-    output
-        .flush()
-        .and_then(|_| output.sync_all())
-        .map_err(|err| format!("failed to finalize stripped output: {err}"))?;
-    if written == 0 {
-        return Err("Hikvision export has no payload after the IMKH header".to_string());
+        .map_err(|err| format!("failed to copy stripped payload: {err}"))
+        .and_then(|written| {
+            output
+                .flush()
+                .and_then(|_| output.sync_all())
+                .map_err(|err| format!("failed to finalize stripped output: {err}"))?;
+            if written == 0 {
+                return Err("Hikvision export has no payload after the IMKH header".to_string());
+            }
+            Ok(written)
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(stripped_output);
     }
-    Ok(written)
+    written
 }
 
 /// Prefer stripping IMKH then remuxing; fall back to direct ffmpeg open.
+///
+/// Hunt 1228 P3-2: the stripped payload is a full copy of the evidence.
+/// It is a temporary `.ft<pid>.part` beside the MP4 (swept if the process
+/// dies) and removed whatever the outcome — it used to stay in
+/// `artifacts/carved/`, unhashed and unlogged, after a failed export.
 pub fn remux_imkh_to_mp4(
     source: &Path,
     mp4_output: &Path,
-    stripped_output: &Path,
     timeout_secs: Option<u64>,
 ) -> Result<&'static str, String> {
     let ffmpeg = crate::tool_policy::resolve_tool_binary("ffmpeg", &["ffmpeg"])
@@ -77,9 +87,24 @@ pub fn remux_imkh_to_mp4(
         std::fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create export directory: {err}"))?;
     }
+    let stripped = crate::join::pid_part_path(
+        &mp4_output.with_extension("imkh-stripped.bin"),
+        std::process::id(),
+    );
+    let result = remux_through_strip(&ffmpeg, source, mp4_output, &stripped, timeout_secs);
+    let _ = std::fs::remove_file(&stripped);
+    result
+}
 
-    let written = strip_imkh_header(source, stripped_output)?;
-    let mut command = Command::new(&ffmpeg);
+fn remux_through_strip(
+    ffmpeg: &Path,
+    source: &Path,
+    mp4_output: &Path,
+    stripped_output: &Path,
+    timeout_secs: Option<u64>,
+) -> Result<&'static str, String> {
+    strip_imkh_header(source, stripped_output)?;
+    let mut command = Command::new(ffmpeg);
     command
         .args([
             "-y",
@@ -94,13 +119,12 @@ pub fn remux_imkh_to_mp4(
         .arg(mp4_output);
     let output = run_with_timeout(&mut command, timeout_secs)?;
     if output.status.success() && mp4_output.exists() {
-        let _ = written;
         return Ok("imkh-strip-remux");
     }
     let strip_err = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let _ = std::fs::remove_file(mp4_output);
 
-    let mut direct = Command::new(&ffmpeg);
+    let mut direct = Command::new(ffmpeg);
     direct
         .args([
             "-y",
@@ -169,6 +193,48 @@ mod tests {
         assert!(err.contains("no payload"), "{err}");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// Hunt 1228 P3-2: a failed export left the stripped payload (a full
+    /// copy of the evidence) in `artifacts/carved/`, unhashed and unlogged.
+    /// No copy outlives the export now, and nothing is logged for it.
+    #[test]
+    fn failed_export_leaves_no_stripped_copy() {
+        if crate::tool_policy::resolve_tool_binary("ffmpeg", &["ffmpeg"]).is_err() {
+            eprintln!("skipping: ffmpeg not on PATH");
+            return;
+        }
+        let case = std::env::temp_dir().join(format!("ft-hunt-hik-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&case);
+        std::fs::create_dir_all(case.join("db")).unwrap();
+        std::fs::write(case.join("case.json"), b"{\"case_id\":\"hik\"}").unwrap();
+        let conn = crate::case_db::open_case_db(&case).unwrap();
+        crate::case_db::init_schema(&conn).unwrap();
+        drop(conn);
+        let source = case.join("CH01.mp4");
+        let mut bytes = b"IMKH".to_vec();
+        bytes.extend(std::iter::repeat_n(0u8, 36));
+        bytes.extend(std::iter::repeat_n(0x5Au8, 200_000)); // nothing ffmpeg can remux
+        std::fs::write(&source, &bytes).unwrap();
+        let err = crate::cli::handlers::export_hik(&case, &source, None, Some(60)).unwrap_err();
+        assert!(err.contains("remux failed"), "{err}");
+        let mut left = Vec::new();
+        let mut stack = vec![case.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path != source
+                    && path != case.join("case.json")
+                    && !path.starts_with(case.join("db"))
+                {
+                    left.push(path);
+                }
+            }
+        }
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&case);
     }
 
     #[test]

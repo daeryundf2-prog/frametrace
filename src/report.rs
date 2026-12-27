@@ -1044,7 +1044,7 @@ document.getElementById("join-caveat-order").hidden = !joinLog.some(item => item
       <td>${{escapeHtml(pointsText(t))}}</td>
       <td>${{fmtUnix(t.first_ts_unix)}}</td>
       <td>${{fmtUnix(t.last_ts_unix)}}</td>
-      <td>${{escapeHtml(t.note || "-")}}</td>
+      <td>${{usableEntry(t) ? "" : `<strong>인증 안 됨 — 결과·근거로 보지 마십시오: ${{escapeHtml(t.trust_note || "-")}}</strong> `}}${{escapeHtml(t.note || "-")}}</td>
     </tr>`).join("")}}
   </tbody>
 </table>` : emptyOr("telemetry", "<p>위치·텔레메트리 추출 기록이 없습니다.</p>");
@@ -3076,6 +3076,18 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("<td>12점</td>"), "{html}");
+        assert!(!html.contains("인증 안 됨"), "{html}");
+        // Hunt 1228 P2-4: an extract its audit lane does not vouch for is
+        // flagged, with the reason.
+        let edited = r#"{"t1":{"selector":"vid_1","point_count":1,"total_points":1,"truncated":false,"trust":"unauth","trust_note":"SHA-256 불일치"}}"#;
+        let html = rendered_elements(&[("telemetry", edited)])["telemetry"]["innerHTML"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            html.contains("인증 안 됨 — 결과·근거로 보지 마십시오: SHA-256 불일치"),
+            "{html}"
+        );
         let empty = rendered_elements(&[])["telemetry"]["innerHTML"]
             .as_str()
             .unwrap()

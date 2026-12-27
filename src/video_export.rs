@@ -169,6 +169,7 @@ pub fn export_video(
         }
     }
     let source_path = resolve_video_source(case_dir, selector)?;
+    crate::dav::refuse_mixed_channels(&source_path, "클립")?;
     let export_unix = now_unix()?;
     let output_path = if let Some(output_path) = &options.output_path {
         require_case_output_path(case_dir, output_path, "video export")?;

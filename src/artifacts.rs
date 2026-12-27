@@ -64,6 +64,7 @@ pub fn generate_proxy(
         return Err("--max-width must be at least 160".to_string());
     }
     let source_path = resolve_video_source(case_dir, selector)?;
+    crate::dav::refuse_mixed_channels(&source_path, "프록시")?;
     let created_unix = now_unix()?;
     let output_path = if let Some(output_path) = &options.output_path {
         require_case_output_path(case_dir, output_path, "proxy")?;

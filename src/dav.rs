@@ -7,8 +7,12 @@
 //! - video types `0xFD` (key) / `0xFC` (non-key); audio `0xF0`; skip `0xF1`
 //! - each frame ends with footer `dhav` + 4-byte back-pointer
 //!
-//! Remux prefers FFmpeg's native DHAV demuxer (`ffmpeg -i file.dav -c copy`).
-//! Elementary-stream extraction remains for carved fragments and unit fixtures.
+//! Remux prefers FFmpeg's native DHAV demuxer (`ffmpeg -i file.dav -c copy`)
+//! for a single-camera file. That demuxer has one video stream index, so a
+//! multi-channel recording would come out as one stream alternating the
+//! cameras: such a file is exported one channel at a time through the
+//! elementary-stream path, and proxies/clips refuse it
+//! ([`refuse_mixed_channels`]).
 //! Real recorder exports still need examiner intake via
 //! `scripts/validate-dav-samples.ps1` before claiming field validation.
 
@@ -329,10 +333,59 @@ fn is_video_frame(stream_type: u8) -> bool {
     matches!(stream_type, STREAM_VIDEO_P | STREAM_VIDEO_I)
 }
 
+/// Video channels seen by a streaming walk that stops at the first frame
+/// error: what a decoder fed the whole file would mix.
+fn video_channels_seen(path: &Path) -> Result<BTreeMap<u16, u64>, String> {
+    let mut channels = BTreeMap::new();
+    for frame in frames(path)? {
+        let Ok(frame) = frame else { break };
+        if is_video_frame(frame.stream_type) {
+            *channels.entry(frame.channel).or_insert(0u64) += 1;
+        }
+    }
+    Ok(channels)
+}
+
+/// `channel 0: 10 frames, channel 1: 10 frames`.
+pub fn describe_channels(channels: &BTreeMap<u16, u64>) -> String {
+    channels
+        .iter()
+        .map(|(channel, count)| format!("channel {channel}: {count} frames"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Refuses a DAV source (by its DHAV/DAHUA magic, whatever its name) that
+/// holds more than one video channel. FFmpeg's `dhav` demuxer puts every
+/// channel's frames into its single video stream, so a proxy or clip made
+/// from it would alternate the cameras (and predict one camera's P-frames
+/// from the other's pictures). Not a DAV, or not walkable: left to ffmpeg.
+pub fn refuse_mixed_channels(source: &Path, purpose: &str) -> Result<(), String> {
+    let mut head = [0u8; 5];
+    let read = File::open(source)
+        .and_then(|mut file| file.read(&mut head))
+        .unwrap_or(0);
+    if !is_dav_header(&head[..read]) {
+        return Ok(());
+    }
+    let Ok(channels) = video_channels_seen(source) else {
+        return Ok(());
+    };
+    if channels.len() < 2 {
+        return Ok(());
+    }
+    Err(format!(
+        "이 DAV 파일에는 카메라 {}대의 영상이 섞여 있습니다 ({}) — ffmpeg로 바로 {purpose}을(를) 만들면 카메라가 번갈아 나오는 한 영상이 됩니다. `export-dav`로 채널마다 MP4를 따로 내보낸 뒤 그 파일로 만드십시오 (multi-channel DAV refused: FFmpeg's dhav demuxer mixes the channels into one stream)",
+        channels.len(),
+        describe_channels(&channels),
+    ))
+}
+
 /// Copies the video-frame payloads of a single channel into an Annex-B
 /// elementary stream. Multi-channel recorders interleave frames per
 /// channel; concatenating across channels produces an unplayable mix, so
-/// the first video frame's channel is pinned for the whole stream.
+/// one channel is kept for the whole stream: `channel`, or the first video
+/// frame's channel when `None`.
 ///
 /// One streaming pass (E10): frames are copied as the walk reaches them,
 /// so memory stays bounded by one 64 KiB copy buffer regardless of the
@@ -342,6 +395,7 @@ fn is_video_frame(stream_type: u8) -> bool {
 pub fn extract_video_es(
     dav_path: &Path,
     es_output: &Path,
+    channel: Option<u16>,
 ) -> Result<(u64, usize, Option<u16>), String> {
     let walk = frames(dav_path)?;
     if let Some(parent) = es_output.parent() {
@@ -361,7 +415,7 @@ pub fn extract_video_es(
                 es_output.display()
             )
         })?;
-    let result = copy_pinned_channel(walk, dav_path, output);
+    let result = copy_pinned_channel(walk, dav_path, output, channel);
     if result.is_err() {
         let _ = std::fs::remove_file(es_output);
     }
@@ -372,10 +426,10 @@ fn copy_pinned_channel(
     walk: DavFrames,
     dav_path: &Path,
     mut output: File,
+    mut channel: Option<u16>,
 ) -> Result<(u64, usize, Option<u16>), String> {
     let mut input =
         BufReader::new(File::open(dav_path).map_err(|err| format!("failed to open DAV: {err}"))?);
-    let mut channel: Option<u16> = None;
     let mut copied_frames = 0usize;
     let mut written = 0u64;
     let mut chunk = vec![0u8; 64 * 1024];
@@ -406,7 +460,10 @@ fn copy_pinned_channel(
         copied_frames += 1;
     }
     if copied_frames == 0 {
-        return Err("DAV contains no video frames".to_string());
+        return Err(match channel {
+            Some(channel) => format!("DAV contains no video frames on channel {channel}"),
+            None => "DAV contains no video frames".to_string(),
+        });
     }
     output
         .flush()
@@ -415,12 +472,20 @@ fn copy_pinned_channel(
     Ok((written, copied_frames, channel))
 }
 
-/// Prefer FFmpeg's native DHAV demuxer; fall back to ES extract + remux.
+/// `channel: None` (a single-camera file): prefer FFmpeg's native DHAV
+/// demuxer, fall back to ES extract + remux of the first channel.
+/// `Some(channel)`: that channel alone through the ES path — the native
+/// demuxer cannot keep channels apart.
 pub fn remux_dav_to_mp4(
     dav_path: &Path,
     mp4_output: &Path,
+    channel: Option<u16>,
     timeout_secs: Option<u64>,
 ) -> Result<&'static str, String> {
+    if channel.is_some() {
+        remux_through_es(dav_path, mp4_output, channel, timeout_secs)?;
+        return Ok("es-extract-remux");
+    }
     let ffmpeg = crate::tool_policy::resolve_tool_binary("ffmpeg", &["ffmpeg"])
         .map_err(|err| format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)"))?;
     if let Some(parent) = mp4_output.parent() {
@@ -441,7 +506,7 @@ pub fn remux_dav_to_mp4(
     let native_err = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let _ = std::fs::remove_file(mp4_output);
 
-    remux_through_es(dav_path, mp4_output, timeout_secs).map_err(|err| {
+    remux_through_es(dav_path, mp4_output, None, timeout_secs).map_err(|err| {
         format!("ffmpeg native demux failed ({native_err}); ES remux also failed: {err}")
     })?;
     Ok("es-extract-remux")
@@ -451,16 +516,28 @@ pub fn remux_dav_to_mp4(
 /// do not yield one (what ffmpeg assumes for an elementary stream).
 pub const ASSUMED_ES_FPS: f64 = 25.0;
 
-/// Extracts the first video channel and remuxes it at its estimated rate.
+/// Extracts one video channel (the first when `None`) and remuxes it at
+/// its estimated rate.
 fn remux_through_es(
     dav_path: &Path,
     mp4_output: &Path,
+    channel: Option<u16>,
     timeout_secs: Option<u64>,
 ) -> Result<(), String> {
     // R5-P12: a fresh name next to the output (never an existing file).
     let es_path = crate::util::unique_available_path(&mp4_output.with_extension("es.bin"));
-    extract_video_es(dav_path, &es_path)?;
-    let fps = es_timing(dav_path)?.fps;
+    if let Some(parent) = es_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create export directory: {err}"))?;
+    }
+    extract_video_es(dav_path, &es_path, channel)?;
+    let fps = match es_timing(dav_path, channel) {
+        Ok(timing) => timing.fps,
+        Err(err) => {
+            let _ = std::fs::remove_file(&es_path);
+            return Err(err);
+        }
+    };
     let result = remux_es_to_mp4(&es_path, mp4_output, fps, timeout_secs);
     let _ = std::fs::remove_file(&es_path);
     result
@@ -504,13 +581,12 @@ const MAX_REORDER_MS: i64 = 2000;
 /// Where the frames' millisecond counter starts over, as FFmpeg reads it.
 const COUNTER_WRAP_MS: i64 = 65_535;
 
-/// Estimates the timing of the pinned (first) video channel. The rate is
+/// Estimates the timing of one video channel (the first when `None`). The rate is
 /// the usual interval (median, averaged over intervals up to twice it) of
 /// the frames' millisecond counters, which wrap at 65535 as FFmpeg reads
 /// them. It is an estimate: a recorder that changes its rate has no single
 /// one — see [`EsTiming::missing_seconds`].
-pub fn es_timing(dav_path: &Path) -> Result<EsTiming, String> {
-    let mut channel: Option<u16> = None;
+pub fn es_timing(dav_path: &Path, mut channel: Option<u16>) -> Result<EsTiming, String> {
     let mut times: Vec<i64> = Vec::new();
     let mut dates: Option<(i64, i64)> = None;
     let mut dates_ascend = true;
@@ -711,7 +787,7 @@ mod tests {
     fn extract_concatenates_only_video_payloads() {
         let path = fixture_path("ft-dav-extract");
         let es = std::env::temp_dir().join(format!("ft-dav-es-{}.bin", std::process::id()));
-        let (written, frames, channel) = extract_video_es(&path, &es).unwrap();
+        let (written, frames, channel) = extract_video_es(&path, &es, None).unwrap();
         assert_eq!(
             written,
             (b"VIDEO_PAYLOAD_ONE".len() + b"VIDEO_PAYLOAD_TWO".len()) as u64
@@ -736,12 +812,30 @@ mod tests {
         let path = std::env::temp_dir().join(format!("ft-dav-mc-{}", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         let es = std::env::temp_dir().join(format!("ft-dav-mc-es-{}.bin", std::process::id()));
-        let (written, frames, channel) = extract_video_es(&path, &es).unwrap();
+        let (written, frames, channel) = extract_video_es(&path, &es, None).unwrap();
         assert_eq!(channel, Some(1));
         assert_eq!(frames, 2);
         let content = std::fs::read(&es).unwrap();
         assert_eq!(content, b"CH1_ACH1_B".to_vec());
         assert_eq!(written, (b"CH1_A".len() + b"CH1_B".len()) as u64);
+        let _ = std::fs::remove_file(&es);
+        // The second camera on its own, when asked for.
+        let (_, frames, channel) = extract_video_es(&path, &es, Some(2)).unwrap();
+        assert_eq!((frames, channel), (2, Some(2)));
+        assert_eq!(std::fs::read(&es).unwrap(), b"CH2_ACH2_B".to_vec());
+        let _ = std::fs::remove_file(&es);
+        assert!(extract_video_es(&path, &es, Some(7)).is_err());
+        assert!(!es.exists());
+        // Proxies and clips refuse the file instead of letting ffmpeg's
+        // dhav demuxer mix the two cameras; the error names the channels.
+        let err = refuse_mixed_channels(&path, "proxy").unwrap_err();
+        assert!(
+            err.contains("channel 1: 2 frames, channel 2: 2 frames"),
+            "{err}"
+        );
+        let single = fixture_path("ft-dav-mc-single");
+        assert!(refuse_mixed_channels(&single, "proxy").is_ok());
+        let _ = std::fs::remove_file(&single);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&es);
     }
@@ -780,7 +874,7 @@ mod tests {
         assert!(items[4].is_err());
         // ES extraction refuses and leaves no partial output behind.
         let es = std::env::temp_dir().join(format!("ft-dav-summary-es-{}.bin", std::process::id()));
-        assert!(extract_video_es(&path, &es).is_err());
+        assert!(extract_video_es(&path, &es, None).is_err());
         assert!(!es.exists(), "partial ES output must be removed");
         let _ = std::fs::remove_file(&path);
     }
@@ -796,11 +890,11 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let es = std::env::temp_dir().join(format!("ft-dav-keep-es-{}.bin", std::process::id()));
         std::fs::write(&es, b"examiner's own file").unwrap();
-        assert!(extract_video_es(&path, &es).is_err());
+        assert!(extract_video_es(&path, &es, None).is_err());
         assert_eq!(std::fs::read(&es).unwrap(), b"examiner's own file");
         // Same for a walk that would succeed: refused, not overwritten.
         let good = fixture_path("ft-dav-keep-good");
-        assert!(extract_video_es(&good, &es).is_err());
+        assert!(extract_video_es(&good, &es, None).is_err());
         assert_eq!(std::fs::read(&es).unwrap(), b"examiner's own file");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&es);
@@ -873,7 +967,7 @@ mod tests {
             }
             let path = std::env::temp_dir().join(format!("ft-dav-{name}-{}", std::process::id()));
             std::fs::write(&path, &bytes).unwrap();
-            let timing = es_timing(&path).unwrap();
+            let timing = es_timing(&path, None).unwrap();
             let _ = std::fs::remove_file(&path);
             timing.estimated.then_some(timing.fps)
         };
@@ -902,7 +996,7 @@ mod tests {
                 .collect();
             let path = std::env::temp_dir().join(format!("ft-dav-{name}-{}", std::process::id()));
             std::fs::write(&path, &bytes).unwrap();
-            let timing = es_timing(&path).unwrap();
+            let timing = es_timing(&path, None).unwrap();
             let _ = std::fs::remove_file(&path);
             timing
         };
