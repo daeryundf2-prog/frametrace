@@ -9,7 +9,7 @@
 
 use crate::audit;
 use crate::util::{json_escape, now_unix};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// Candidate-grade label: comparisons reflect recorded index rows only.
@@ -200,14 +200,14 @@ fn diff_rows(
     Vec<SideEntry>,
     Vec<MismatchEntry>,
 ) {
-    let mut b_by_sha: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut b_by_sha: HashMap<String, VecDeque<usize>> = HashMap::new();
     let mut b_by_path: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, row) in rows_b.iter().enumerate() {
         if let Some(sha) = row.sha256.as_deref() {
             b_by_sha
                 .entry(sha.to_ascii_lowercase())
                 .or_default()
-                .push(index);
+                .push_back(index);
         }
         b_by_path
             .entry(row.path_key.as_str())
@@ -220,32 +220,31 @@ fn diff_rows(
     let mut only_a = Vec::new();
     let mut mismatches = Vec::new();
 
-    'next_a: for a_row in rows_a {
-        // 1) Content identity: same sha256 on both sides.
-        if let Some(sha) = a_row.sha256.as_deref() {
-            let key = sha.to_ascii_lowercase();
-            if let Some(candidates) = b_by_sha.get_mut(&key) {
-                while let Some(&index) = candidates.first() {
-                    candidates.remove(0);
-                    if b_matched[index] {
-                        continue;
-                    }
-                    b_matched[index] = true;
-                    let b_row = &rows_b[index];
-                    both.push(BothEntry {
-                        id_a: a_row.id.clone(),
-                        id_b: b_row.id.clone(),
-                        path_a: a_row.source_path.clone(),
-                        path_b: b_row.source_path.clone(),
-                        matched_by: "sha256",
-                        sha256: Some(sha.to_string()),
-                        stale_a: a_row.stale,
-                        stale_b: b_row.stale,
-                    });
-                    continue 'next_a;
-                }
-            }
+    // 1) Reserve all content matches before any path fallback can consume a
+    // renamed file's only SHA-256 match.
+    let mut unmatched_a = Vec::new();
+    for a_row in rows_a {
+        if let Some(sha) = a_row.sha256.as_deref()
+            && let Some(candidates) = b_by_sha.get_mut(&sha.to_ascii_lowercase())
+            && let Some(index) = candidates.pop_front()
+        {
+            b_matched[index] = true;
+            let b_row = &rows_b[index];
+            both.push(BothEntry {
+                id_a: a_row.id.clone(),
+                id_b: b_row.id.clone(),
+                path_a: a_row.source_path.clone(),
+                path_b: b_row.source_path.clone(),
+                matched_by: "sha256",
+                sha256: Some(sha.to_string()),
+                stale_a: a_row.stale,
+                stale_b: b_row.stale,
+            });
+        } else {
+            unmatched_a.push(a_row);
         }
+    }
+    for a_row in unmatched_a {
         // 2) Same source path: equal hashes cannot reach here (step 1 would
         // have matched), so a hashed B row means a mismatch; an unhashed B
         // row pairs on path+size.
@@ -532,6 +531,34 @@ mod tests {
         assert_eq!(result.only_in_b_count, 0);
         let report = read_to_string(&output).unwrap();
         assert!(report.contains("\"path_b\":\"/ev/renamed.mp4\""));
+        let _ = fs::remove_dir_all(&case_a);
+        let _ = fs::remove_dir_all(&case_b);
+    }
+
+    #[test]
+    fn renamed_hash_match_precedes_same_path_fallback_in_either_order() {
+        let hash = "ab".repeat(32);
+        let renamed = row("vid_2", "/ev/renamed.mp4", 10, Some(&hash));
+        let case_b = temp_case("priority-b", &row("vid_3", "/ev/a.mp4", 10, Some(&hash)));
+        let case_a = temp_case("priority-a", "");
+        let output = case_a.join("reports/case-compare.json");
+        let different = "cd".repeat(32);
+        for sha in [None, Some(different.as_str())] {
+            let same_path = row("vid_1", "/ev/a.mp4", 10, sha);
+            for rows in [
+                format!("{same_path}{renamed}"),
+                format!("{renamed}{same_path}"),
+            ] {
+                fs::write(case_a.join("db/videos.jsonl"), rows).unwrap();
+                let result = compare_cases(&case_a, &case_b, &output).unwrap();
+                let report: serde_json::Value =
+                    serde_json::from_str(&read_to_string(&output).unwrap()).unwrap();
+                assert_eq!(report["both"][0]["id_a"], "vid_2");
+                assert_eq!(report["both"][0]["matched_by"], "sha256");
+                assert_eq!(report["only_in_a"][0]["id"], "vid_1");
+                assert_eq!(result.hash_mismatch_count, 0);
+            }
+        }
         let _ = fs::remove_dir_all(&case_a);
         let _ = fs::remove_dir_all(&case_b);
     }

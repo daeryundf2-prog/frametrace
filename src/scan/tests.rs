@@ -953,6 +953,51 @@ fn jsonl_hashes(case_dir: &Path) -> std::collections::HashMap<String, (Option<St
     hashes_of_lines(text.lines())
 }
 
+#[test]
+fn lighter_rescan_recovers_missing_jsonl_from_sqlite() {
+    let (case_dir, source) = incremental_fixture("missing-jsonl");
+    let other = source.with_file_name("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(source.join("a.mp4"), b"camera A").unwrap();
+    fs::write(other.join("b.mp4"), b"camera B").unwrap();
+    let mut options = ScanOptions {
+        hash_files: true,
+        use_ffprobe: false,
+        ..ScanOptions::default()
+    };
+    for dir in [&source, &other] {
+        super::scan_folder(&case_dir, dir, &options, ResumeMode::Auto, None).unwrap();
+    }
+    let db_rows = || {
+        crate::case_db::load_video_ids(&case_dir)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.id, row.source_path, row.sha256))
+            .collect::<Vec<_>>()
+    };
+    let before = db_rows();
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|row| row.2.is_some()));
+    let hashes = jsonl_hashes(&case_dir);
+
+    let jsonl = case_dir.join("db/videos.jsonl");
+    options.hash_files = false;
+    for contents in [None, Some(""), Some(" \n\t")] {
+        match contents {
+            None => fs::remove_file(&jsonl).unwrap(),
+            Some(text) => fs::write(&jsonl, text).unwrap(),
+        }
+        options.incremental = contents.is_some();
+        super::scan_folder(&case_dir, &source, &options, ResumeMode::Auto, None).unwrap();
+        assert_eq!(db_rows(), before);
+        assert_eq!(jsonl_hashes(&case_dir), hashes);
+        let index = fs::read_to_string(case_dir.join("db/video_index.json")).unwrap();
+        let index: serde_json::Value = serde_json::from_str(&index).unwrap();
+        assert_eq!(index["videos"].as_array().unwrap().len(), 2);
+    }
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
 /// Blocker 1: a lighter rescan (no --hash, with or without --incremental —
 /// the workstation's phase 1 on an existing case) must never downgrade a
 /// recorded SHA-256 to `hash_status=skipped`, in the JSONL index, the

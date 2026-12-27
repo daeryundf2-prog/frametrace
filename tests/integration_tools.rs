@@ -102,6 +102,65 @@ fn read_file(path: &Path) -> String {
     String::from_utf8_lossy(&std::fs::read(path).expect("read file")).to_string()
 }
 
+fn export_case(name: &str) -> (PathBuf, PathBuf) {
+    let case = unique_dir(name);
+    run_binary(
+        Path::new(env!("CARGO_BIN_EXE_frametrace")),
+        &["init-case", &case.to_string_lossy()],
+    );
+    let source = case.join("source.mp4");
+    make_video(
+        &ffmpeg_binary().expect("ffmpeg on PATH"),
+        &source,
+        "blue",
+        1,
+    );
+    (case, source)
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg on PATH"]
+fn export_batch_proxy_is_reusable_by_record_id() {
+    if !integration_enabled() {
+        return;
+    }
+    let (case, source) = export_case("ft_it_batch_proxy");
+    let folder = case.join("input");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::rename(source, folder.join("clip.mp4")).unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let case_path = case.to_string_lossy();
+    run_binary(exe, &["scan-folder", &case_path, &folder.to_string_lossy()]);
+    let selection = case.join("selection.json");
+    std::fs::write(
+        &selection,
+        r#"{"items":[{"selector":"vid_000001","kind":"video","action":"proxy"}]}"#,
+    )
+    .unwrap();
+    // A failed first attempt must not leave an empty cache hit ahead of
+    // the retry. Isolate both the executable's tools folder and PATH.
+    let isolated_exe = case.join(exe.file_name().unwrap());
+    std::fs::copy(exe, &isolated_exe).unwrap();
+    let failed = Command::new(&isolated_exe)
+        .arg("export-batch")
+        .arg(&case)
+        .arg(&selection)
+        .isolated()
+        .env("PATH", &folder)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(frametrace::artifacts::find_existing_proxy(&case, "vid_000001").is_none());
+    run_binary(
+        exe,
+        &["export-batch", &case_path, &selection.to_string_lossy()],
+    );
+    let proxy = frametrace::artifacts::find_existing_proxy(&case, "vid_000001")
+        .expect("the proxy created by export-batch must be found without re-encoding");
+    assert!(proxy.metadata().unwrap().len() > 0);
+    std::fs::remove_dir_all(case).unwrap();
+}
+
 #[test]
 #[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
 fn full_lifecycle_with_real_ffmpeg() {
