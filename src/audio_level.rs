@@ -45,7 +45,7 @@ pub const ERRORS_LINE_PREFIX: &str = "소리 측정 오류 ";
 /// exited with [`EXIT_SOME_ERRORS`] (a completed run with errors), else
 /// None (a real failure).
 pub fn partial_error_count(step_error: &str) -> Option<usize> {
-    if !step_error.contains(&format!("(exit Some({EXIT_SOME_ERRORS}))")) {
+    if !step_error.contains(&crate::util::exit_code_text(Some(EXIT_SOME_ERRORS))) {
         return None;
     }
     let rest = &step_error[step_error.rfind(ERRORS_LINE_PREFIX)? + ERRORS_LINE_PREFIX.len()..];
@@ -2247,12 +2247,12 @@ mod tests {
     #[test]
     fn exit_four_is_a_completed_run_with_counted_errors() {
         // The message shape `run_step` produces for a non-zero exit.
-        let partial = "measure-audio 실패 (exit Some(4)): {\"targets\":2} | 소리 측정 오류 3건 (측정 대상 9건)";
+        let partial = "measure-audio 실패 (종료 코드 4): {\"targets\":2} | 소리 측정 오류 3건 (측정 대상 9건)";
         assert_eq!(partial_error_count(partial), Some(3));
-        let real = "measure-audio 실패 (exit Some(1)): 소리 측정 오류 3건";
+        let real = "measure-audio 실패 (종료 코드 1): 소리 측정 오류 3건";
         assert_eq!(partial_error_count(real), None);
         assert_eq!(
-            partial_error_count("measure-audio 실패 (exit Some(4)): x"),
+            partial_error_count("measure-audio 실패 (종료 코드 4): x"),
             None
         );
         let line = summary_log_line(

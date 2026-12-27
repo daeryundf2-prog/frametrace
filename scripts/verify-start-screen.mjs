@@ -197,6 +197,19 @@ try {
   for (let i = 0; i < 4; i++) { await page.keyboard.press('Tab'); order.push(await page.evaluate(() => document.activeElement.id || document.activeElement.tagName)); }
   check('g. Tab order: path → 찾아보기 → 분석 시작 → 옵션', order.slice(0, 3).join(',') === 'btnBrowseSource,btnStart,SUMMARY', order.join(','));
 
+  // A refused start stays readable: the status polls that follow it must not
+  // clear a message they did not show.
+  const polled = async (n) => { for (let i = 0; i < n; i++) await page.waitForResponse((r) => r.url().includes('/api/status'), { timeout: 15000 }); };
+  for (const [what, value] of [['empty path', ''], ['missing path', join(work, 'no-such-folder')]]) {
+    await page.fill('#sourcePath', value);
+    await page.click('#btnStart');
+    await page.locator('#startErr').waitFor({ state: 'visible', timeout: 10000 });
+    const said = await page.locator('#startErr').textContent();
+    await polled(2);
+    check(`a. ${what}: the error is still shown after two status polls`, await page.locator('#startErr').isVisible() && await page.locator('#startErr').textContent() === said, said);
+  }
+  await page.fill('#sourcePath', '');
+
   // ---- f. 옵션 disclosure ---------------------------------------------------
   await page.click('#startOptions > summary');
   const opts = await page.evaluate(() => ({
@@ -286,7 +299,10 @@ try {
   // list (canonical spelling) must not show the same case twice.
   const caseRows = await page.locator('#recentCaseRow li', { hasText: 'case-a' }).count();
   check('c. the case is listed once (no duplicate from the browser history)', caseRows === 1, `${caseRows} rows`);
-  check('c. empty state again: host hidden, chip hidden', await page.locator('#hViewerHost').isHidden() && await page.locator('#jobPanel').isHidden());
+  // Work still in flight keeps its chip on the start screen (00-layout.css);
+  // a slow runner is still enriching here, so only a running chip may show.
+  const chipRunning = /\brunning\b/.test((await page.getAttribute('#jobPanel', 'class')) || '');
+  check('c. empty state again: host hidden, chip hidden unless work is running', await page.locator('#hViewerHost').isHidden() && (await page.locator('#jobPanel').isHidden() || chipRunning));
   // While background work still reports busy the row is deliberately a
   // quiet "열기" (no primary); slow runners stay there for a while after
   // returning home, so measure the layout once it has settled.
@@ -295,6 +311,7 @@ try {
     return !st.busy && st.phase !== 'running' && await page.locator('#recentCaseRow button.primary').count() > 0;
   }, 30000, 250);
   check('g. with recent: [이어서 검토] appears once background work settles', !!settled);
+  check('c. empty state once settled: chip hidden', !!await until(() => page.locator('#jobPanel').isHidden(), 10000, 250));
   await shot(page, 'start-with-recent-1366');
   checkLayout('g. with recent 1366x768 light', await page.evaluate(layoutProbe), true);
   for (const [w, h] of [[1920, 1080], [1366, 768]]) {

@@ -1173,6 +1173,29 @@ pub(crate) fn tsk_path_string(path: &Path) -> String {
     raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
 }
 
+/// The record id of a `recover-inode` entry: `inode:<partition>:<inode>`,
+/// the output path standing in for a missing inode. A sign-off binds hashes
+/// by this id and the viewer builds the same one (assets/viewer/30-records.js),
+/// so its spelling must not change.
+pub(crate) fn recovered_record_id(row: &serde_json::Value) -> String {
+    let plain = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string)
+    };
+    let offset = row
+        .get("partition_offset")
+        .filter(|v| !v.is_null())
+        .map_or_else(|| "0".to_string(), plain);
+    let inode = row
+        .get("inode")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .map(plain)
+        .or_else(|| row.get("output_path")?.as_str().map(str::to_string))
+        .unwrap_or_default();
+    format!("inode:{offset}:{inode}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

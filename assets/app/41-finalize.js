@@ -88,19 +88,20 @@ function finViewerSummary() {
 //   lockCause      R9 U2: why a "readonly" viewer is locked — "case"
 //                  (case.json was not read) or "annotations" (the case's
 //                  marks were not read); the text names that cause.
-function unsavedMarksChecks({ pendingMarks, saveState, drafts, markConflicts = 0, lockCause = "" }) {
+function unsavedMarksChecks({ pendingMarks, saveState, drafts, markConflicts = 0, conflictsError = "", lockCause = "" }) {
   const out = [];
   const add = (level, text, sub, retry) => out.push({ level, text, sub: sub || "", retry: !!retry });
   if (pendingMarks === null) add("block", "서버의 마크 저장 대기열을 확인할 수 없습니다", "연결이 복구된 뒤 '다시 확인'을 누르십시오.");
   else if (pendingMarks > 0) add("block", `케이스 DB에 아직 반영되지 않은 저장 대기 마크 ${pendingMarks}건`,
-    "보강 작업이 끝나면 자동 반영됩니다 — 잠시 뒤 '다시 확인'을 누르십시오.");
+    "진행 중인 작업이 끝나면 자동 반영됩니다. 작업이 없는데도 남아 있으면 프로젝트를 다시 여십시오.");
+  if (conflictsError) add("block", "저장 충돌이 있는지 확인할 수 없습니다", conflictsError);
   if (Number(markConflicts) > 0) add("block", `해결하지 않은 저장 충돌 ${Number(markConflicts)}건`,
     "뷰어 위쪽 충돌 배너의 '충돌 목록'에서 건별로 서버 값 또는 내 값을 고르십시오.");
   if (saveState === "failed") add("block", "뷰어의 마크·메모 저장이 실패했습니다",
     "최신 판독 내용 없이 보고서를 봉인할 수 없습니다 — '저장 다시 시도'를 누르십시오.", true);
   else if (saveState === "pending" || saveState === "saving") add("block", "뷰어에 아직 저장되지 않은 마크·메모 변경이 있습니다",
     "'저장 다시 시도'로 지금 저장한 뒤 '다시 확인'을 누르십시오.", true);
-  else if (saveState === "queued") add("block", "마크가 서버 대기열에 있습니다 (보강 작업 중)", "보강 작업이 끝난 뒤 다시 확인하십시오.");
+  else if (saveState === "queued") add("block", "마크가 서버의 저장 대기열에 있습니다", "진행 중인 작업이 끝나면 자동 반영됩니다. 작업이 없는데도 남아 있으면 프로젝트를 다시 여십시오.");
   else if (saveState === "readonly" && lockCause === "case") add("block", "케이스 정보(case.json)를 읽지 못했습니다 — 편집 저장이 막혀 있습니다",
     "case.json을 고친 뒤 뷰어를 새로 고치고 다시 확인하십시오.");
   else if (saveState === "readonly") add("block", "판독 기록을 읽지 못했습니다 — 편집 저장이 막혀 있습니다",
@@ -480,7 +481,7 @@ async function gatherFinalizeChecks() {
   } else if (phase === "running") add("block", "분석이 진행 중입니다", "끝난 뒤 '다시 확인'을 누르십시오.");
   // Fix round 16 L-busy: /api/status `busy_kind` names a guided tool install.
   else if (st.busy && st.busy_kind === "tool-install") add("block", "도구 설치가 진행 중입니다", "첫 화면 ‘도구’에서 진행 상황을 볼 수 있습니다 — 끝난 뒤 다시 확인하십시오.");
-  else if (st.busy) add("block", "다른 작업이 진행 중입니다", `현재 단계: ${phase || "-"} — 끝난 뒤 다시 확인하십시오.`);
+  else if (st.busy) add("block", "다른 작업이 진행 중입니다", "끝난 뒤 '다시 확인'을 누르십시오.");
   else if (!["review-ready", "done", "finalized"].includes(phase)) add("block", "완료된 분석 결과가 없습니다", "먼저 분석을 끝내십시오.");
   // R13 (track S c76a4df): `blocks_finalize` decides, not the state.
   if (journal && journal.kind !== "recovering" && finJournalBlocks(journal)) {
@@ -516,6 +517,7 @@ async function gatherFinalizeChecks() {
     saveState: finViewerSaveState(),
     drafts,
     markConflicts: st && st.mark_conflicts ? Number(st.mark_conflicts.count) || 0 : 0,
+    conflictsError: st && st.mark_conflicts && st.mark_conflicts.error ? String(st.mark_conflicts.error) : "",
     lockCause: finLockCause(summary, meta),
   }).forEach(c => checks.push(c));
 
@@ -1108,6 +1110,7 @@ async function finLateBlocker() {
   const st = await jgetSoft("/api/status");
   if (!st || st.ok === false || st.malformed) return "서버 상태를 확인할 수 없습니다.";
   if (Number(st.pending_marks) > 0) return `저장 대기 마크 ${Number(st.pending_marks)}건이 아직 케이스에 반영되지 않았습니다.`;
+  if (st.mark_conflicts && st.mark_conflicts.error) return `저장 충돌이 있는지 확인할 수 없습니다 — ${st.mark_conflicts.error}`;
   if (st.mark_conflicts && Number(st.mark_conflicts.count) > 0) return `해결하지 않은 저장 충돌 ${Number(st.mark_conflicts.count)}건이 있습니다.`;
   if (st.busy) return st.busy_kind === "tool-install" ? "도구 설치가 진행 중입니다 — 끝난 뒤 다시 시도하십시오." : "다른 작업이 진행 중입니다.";
   return viewerSays();
@@ -1151,6 +1154,7 @@ async function finFinalize() {
     // a warning to resolve, not a failure.
     const err = String(res.error || "알 수 없는 오류");
     if (finBlockedError(err)) { finHint(err); toast(err, "warn"); }
+    else if (res.network) finHint("연결이 끊겨 결과를 받지 못했습니다 — 서버가 아직 보고서를 만들고 있을 수 있습니다. 연결되면 '다시 확인'을 누르십시오.");
     else finHint("실패: " + err);
     finPaint(); return;
   }

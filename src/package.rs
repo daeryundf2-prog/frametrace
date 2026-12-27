@@ -1187,7 +1187,7 @@ fn copy_package_file(
 }
 
 /// The workstation's not-yet-promoted finalize sign-off (mirrors
-/// `serve::jobs::SIGNOFF_PENDING_REL_PATH`).
+/// `serve::finalize::SIGNOFF_PENDING_REL_PATH`).
 pub const SIGNOFF_PENDING_REL_PATH: &str = "review/signoff.pending.json";
 
 /// Reads a sign-off record (`None` when absent; a symlink is refused).

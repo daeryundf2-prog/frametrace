@@ -44,7 +44,9 @@ fn cli_bin() -> Option<PathBuf> {
 }
 
 fn run_cli(bin: &Path, args: &[&str]) {
-    let output = std::process::Command::new(bin).args(args).output().unwrap();
+    let mut command = std::process::Command::new(bin);
+    super::finalize_journal::isolate_local_state(&mut command);
+    let output = command.args(args).output().unwrap();
     assert!(
         output.status.success(),
         "frametrace {args:?} failed: {}",
@@ -87,7 +89,7 @@ fn fake_case(tag: &str) -> (PathBuf, PathBuf) {
 
 fn bound_state(case: &Path) -> SharedState {
     // R13-S2: the fakes publish `package_1`, so the finalize reserves it.
-    super::jobs::PACKAGE_BASE_FOR_TEST.with(|cell| cell.set(Some("package_1")));
+    super::finalize::PACKAGE_BASE_FOR_TEST.with(|cell| cell.set(Some("package_1")));
     let state: SharedState = Arc::new(Mutex::new(JobState::new()));
     state_lock(&state).case_dir = Some(case.to_path_buf());
     state
@@ -167,10 +169,10 @@ fn finalize_cancelled_after_publish(
         let state = Arc::clone(state);
         let case = case.to_path_buf();
         thread::spawn(move || {
-            super::jobs::PACKAGE_BASE_FOR_TEST.with(|cell| cell.set(Some("package_1")));
+            super::finalize::PACKAGE_BASE_FOR_TEST.with(|cell| cell.set(Some("package_1")));
             setup();
             let response = finalize_with_exe(&fake, &case, "홍길동", &state);
-            super::jobs::CANCEL_IGNORES_PUBLISH.with(|hook| hook.set(false));
+            super::finalize::CANCEL_IGNORES_PUBLISH.with(|hook| hook.set(false));
             response
         })
     };
@@ -253,7 +255,7 @@ fn r12_s1_kill_after_publish_marks_the_package_incomplete() {
     let fake = publishing_fake(&root, &log, 30, 0);
     let state = bound_state(&case);
     let response = finalize_cancelled_after_publish(fake, &case, &state, || {
-        super::jobs::CANCEL_IGNORES_PUBLISH.with(|hook| hook.set(true));
+        super::finalize::CANCEL_IGNORES_PUBLISH.with(|hook| hook.set(true));
     });
     assert_eq!(response["ok"], false, "{response}");
     let error = response["error"].as_str().unwrap();
@@ -361,11 +363,11 @@ fn first_finalize(bin: &Path, case: &Path) -> Vec<u8> {
 
 /// A second finalize (김철수) that "dies" at `stop`; returns its sign-off
 /// SHA-256 (from the journal it leaves).
-fn interrupted_finalize(bin: &Path, case: &Path, stop: super::jobs::FinalizeStop) -> String {
+fn interrupted_finalize(bin: &Path, case: &Path, stop: super::finalize::FinalizeStop) -> String {
     let state = bound_state(case);
-    super::jobs::STOP_FINALIZE_AT.with(|cell| cell.set(Some(stop)));
+    super::finalize::STOP_FINALIZE_AT.with(|cell| cell.set(Some(stop)));
     let response = finalize_with_exe(bin, case, "김철수", &state);
-    super::jobs::STOP_FINALIZE_AT.with(|cell| cell.set(None));
+    super::finalize::STOP_FINALIZE_AT.with(|cell| cell.set(None));
     assert!(response.contains("test: stopped"), "{response}");
     super::finalize_journal::read_journal(case)
         .unwrap()
@@ -393,7 +395,7 @@ fn r12_s2_crash_after_promotion_is_recovered_at_start() {
     let bin = cli_bin().unwrap();
     let signed = first_finalize(&bin, &case);
     let packages = package_entries(&case);
-    let sha = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Promotion);
+    let sha = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Promotion);
     let promoted = std::fs::read(case.join(crate::report::SIGNOFF_REL_PATH)).unwrap();
     assert_eq!(crate::sha256::digest_bytes(&promoted), sha, "promoted");
     // "Restart": a fresh server state bound to the case.
@@ -448,7 +450,7 @@ fn r12_s2_crash_after_publish_is_recovered_on_open_case() {
     let bin = cli_bin().unwrap();
     let signed = first_finalize(&bin, &case);
     let before = package_entries(&case);
-    let sha = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Package);
+    let sha = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Package);
     let after = package_entries(&case);
     let published: Vec<&String> = after.iter().filter(|n| !before.contains(n)).collect();
     assert_eq!(published.len(), 1, "{after:?}");
@@ -515,7 +517,7 @@ fn r12_s2_crash_before_promotion_leaves_the_signoff_alone() {
     };
     let bin = cli_bin().unwrap();
     let signed = first_finalize(&bin, &case);
-    let sha = interrupted_finalize(&bin, &case, super::jobs::FinalizeStop::Chain);
+    let sha = interrupted_finalize(&bin, &case, super::finalize::FinalizeStop::Chain);
     assert!(case.join(SIGNOFF_PENDING_REL_PATH).is_file());
     let state = bound_state(&case);
     super::finalize_journal::recover_bound_case(&state);

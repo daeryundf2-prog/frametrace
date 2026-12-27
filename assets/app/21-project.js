@@ -118,7 +118,12 @@ async function hSwitchProject(dir) {
       : "저장되지 않은 판독 내용이 있어 프로젝트를 바꾸지 않았습니다 — 뷰어의 저장 상태를 확인하십시오.", "warn");
     return false;
   }
-  if (!opened) toast(($("startErr").textContent || "케이스를 열지 못했습니다."), "err");
+  if (!opened) {
+    toast(($("startErr").textContent || "케이스를 열지 못했습니다."), "err");
+    // The server may have bound the folder all the same (a case without
+    // results): render from its state, not from the project just left.
+    try { await poll(); } catch (e) { /* the poll loop retries */ }
+  }
   hRender();
   return opened;
 }

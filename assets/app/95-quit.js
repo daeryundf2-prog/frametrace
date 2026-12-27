@@ -184,7 +184,7 @@ $("hBtnQuit").addEventListener("click", async () => {
     const installName = install ? String(install.tool || "") : "";
     const busyHtml = !st.busy ? ""
       : install ? `<p><b>도구 설치가 진행 중입니다</b>${installName ? ` (${esc(installName)})` : ""}. 도구 설치를 중단한 뒤 서버를 종료합니다 — 파일을 옮기는 중이면 그 단계가 끝난 뒤 종료합니다.</p>`
-      : `<p><b>작업이 진행 중입니다</b> (${esc(st.phase || "")}). 작업을 중단한 뒤 서버를 종료합니다 — 중단된 분석은 다음 실행 때 체크포인트에서 이어서 진행할 수 있습니다.</p>`;
+      : `<p><b>작업이 진행 중입니다</b>. 작업을 중단한 뒤 서버를 종료합니다 — 중단된 분석은 다음 실행 때 체크포인트에서 이어서 진행할 수 있습니다.</p>`;
     const go = await askDialog({
       title: "워크스테이션 서버 종료",
       html: busyHtml +

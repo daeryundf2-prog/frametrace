@@ -1086,3 +1086,13 @@ const FTStore = {
 - **언어**: 문구는 `HT_STR.ko`/`HT_STR.en`(같은 키). 셸의 뷰어 언어 선택(`hLocalePref`)을 따르고 기본은 한국어; 언어가 바뀌면 다시 그린다. 서버가 주는 `manual_hint`는 한국어 그대로.
 - **legacy 셸**: 도구 팝오버에 한 줄 "도구 설치: 명령 프롬프트에서 `frametrace tools list`"만(API 호출 없음).
 - 하네스: verify-review-batch --unit "Tools U1/U2", "Tools deepfake option", "Tools deepfake-lens prompt", "Tools job id replaced mid-poll", "Tools second tab cancels", "Tools stale failed job not re-shown", "Tools focus stays on the same row", "Tools [중단] disabled", "Tools polling gives up", "Tools announcements", "Tools deepfake tooltips", "Tools mock", "Tools confirm dialog open while another install is adopted", "Tools \"recent\" is judged by the server clock", "Tools a lost POST reply", "Tools [중단] names the job", "Tools shadow warning", "Tools mock + fixture carry the round-3 fields", "Tools confirm dialog carries the distribution notice (ko/en)"(`scripts/lib/tools-unit.mjs`, 실제 모양은 `scripts/lib/tools-mock.mjs`의 `TOOLS_FIXTURE`; 흉내 서버도 진짜처럼 `install|venv|pip`에서만 `not_cancellable`, 받아들인 중단은 다음 폴링에 `failed`+`cancelled: true`); verify-layout "tools light/dark"(1366×768, `routeTools`로 네 끝점 흉내: 줄·manual_hint·크기·두 블록·키보드 대화상자(파일 이름·고지 문단 표시·대비 4.5:1)·Esc 무전송·POST 1회·진행·`#srStatus` 알림·[중단]·결과·새로 고침 뒤 이어 폴링·중단); check-a11y 페이지 `shell-empty-tools`·`shell-empty-tools-dialog`·`shell-empty-tools-running`(두 테마·두 해상도).
+
+## 29. 저장·상태 표시 보강 (2026-12-22)
+
+- `/api/status.mark_conflicts`에 `error`(문자열)가 있으면 충돌 기록을 읽지 못한 것이다 — `count: 0`은 "충돌 없음"이 아니라 "모름"이다. 최종화 시트는 이때도 막고, 서버 `/api/finalize`도 거부한다.
+- 저장 대기 마크(`marks-pending/`)는 케이스를 열거나 세션을 복원할 때 바로 반영한다. 반영을 마친 파일을 지우지 못하면 그 저장은 오류로 끝나고, 파일이 없어질 때까지 새 저장을 받지 않는다(편집은 뷰어에 남아 재시도된다).
+- 첫 화면의 오류 상자(`#startErr`): 상태 폴링은 **자기가 넣은 오류만** 고치거나 지운다. 시작·열기 시도가 넣은 메시지는 다음 시도까지 남는다.
+- `review-partial` + `busy: false` + `error` = "보강 실패"(칩 `failed` + 고정 토스트 1회). 오류가 없으면 "보강 중단됨".
+- 셸 토스트는 뷰어가 붙어 있어도 화면 모드가 `project`가 아니면 셸 상자(`#hToastBox`)로 간다. 빈 화면에서는 실행 중·실패 칩만 보인다.
+- `/api/recent-cases`의 `phase_hint: "finalized"`("결과물 생성됨")는 완성된 `reports/package_*`가 있을 때만이다. `case-report.html`은 마크를 저장할 때마다 다시 만들어지므로 근거가 아니다.
+- 단계 실패 문구의 종료 코드는 `(종료 코드 N)`이다(`util::exit_code_text`). 문구에서 코드를 찾는 곳도 같은 함수를 쓴다.

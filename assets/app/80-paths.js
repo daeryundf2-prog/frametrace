@@ -108,7 +108,7 @@ async function validatePaths() {
         if (info.checkpoint) setStatus(caseEl, "warn",
           "중단된 스캔 체크포인트가 있습니다 — 같은 소스·같은 옵션으로 '분석 시작'하면 완료된 파일은 건너뛰고 이어서 진행합니다 (모드: 이어서 분석). " +
           "옵션이나 소스가 다르면 처음부터 다시 스캔합니다. 완전히 새로 시작하려면 다른(빈) 케이스 폴더를 지정하십시오.");
-        else if (info.review) setStatus(caseEl, "ok", "기존 케이스입니다 (검토 결과 있음) — '기존 케이스 열기'로 바로 검토하거나, '분석 시작'으로 같은 케이스에 다시 분석합니다.");
+        else if (info.review) setStatus(caseEl, "ok", "기존 케이스입니다 (검토 결과 있음) — '이 케이스 열기'로 바로 검토하거나, '분석 시작'으로 같은 케이스에 다시 분석합니다.");
         else setStatus(caseEl, "warn", "기존 케이스이지만 검토 결과가 없습니다 — 이전 분석이 끝나지 않았을 수 있습니다. '분석 시작'으로 이어서 진행하십시오.");
       }
       else setStatus(caseEl, "ok", "기존 폴더입니다 — 이 폴더 안에 케이스가 새로 만들어집니다.");
