@@ -1432,7 +1432,7 @@ mod tests {
         assert_eq!(points.points.len(), MAX_POINTS);
         assert_eq!(points.total, MAX_POINTS + 5);
         assert!(points.truncated());
-        let note = build_note("nmea-data-stream", false, Some(points.total), 0, 0);
+        let note = build_note("nmea-data-stream", false, Some(points.total), 0, 0, None);
         assert!(note.starts_with("TRUNCATED: 20005 points"), "{note}");
         // The report serializes both fields.
         let report = TelemetryReport {

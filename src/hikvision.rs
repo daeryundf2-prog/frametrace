@@ -97,7 +97,7 @@ pub fn remux_imkh_to_mp4(
 }
 
 fn remux_through_strip(
-    ffmpeg: &Path,
+    ffmpeg: &str,
     source: &Path,
     mp4_output: &Path,
     stripped_output: &Path,
