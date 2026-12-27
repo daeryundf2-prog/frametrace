@@ -1402,3 +1402,56 @@ fn a_fat32_access_date_carries_no_time() {
     assert_eq!(file.times.accessed.as_deref(), Some(&FIXTURE_TIME[..10]));
     assert_eq!(file.times.modified.as_deref(), Some(FIXTURE_TIME));
 }
+
+/// A live folder that took a deleted folder's cluster, its entry set after
+/// the deleted one (a longer name needs new slots): its files stay live,
+/// under its own name. The deleted entry never shadows it.
+#[test]
+fn live_folder_reusing_a_deleted_folders_cluster_stays_live() {
+    let mut fs = ExfatBuilder::new(64);
+    let (old, old_ref) = fs.mkdir(3, "OLD");
+    let gone = fs.add_file(old, "GONE.MP4", &mp4_bytes(51, 3000), true);
+    fs.delete(&gone);
+    fs.delete(&old_ref);
+    fs.rewind_to(old);
+    let (live, _) = fs.mkdir(3, "LIVE");
+    assert_eq!(live, old);
+    fs.rewind_to(30);
+    fs.add_file(live, "KEEP.MP4", &mp4_bytes(52, 3000), true);
+    let scan = open(&fs.build()).list().unwrap();
+    let live: Vec<_> = scan
+        .live
+        .iter()
+        .map(|e| (e.folder.as_str(), e.name.as_str()))
+        .collect();
+    assert!(live.contains(&("LIVE", "KEEP.MP4")), "{live:?}");
+    assert!(
+        !scan.entries.iter().any(|e| e.name == "KEEP.MP4"),
+        "{:?}",
+        scan.entries
+    );
+}
+
+/// Two deleted FAT32 folders in adjacent clusters: each keeps its path,
+/// and the second folder's files are not listed again under the first.
+#[test]
+fn adjacent_deleted_folders_keep_their_paths() {
+    let mut fs = Fat32Builder::new(1, 200);
+    let (normal, normal_ref) = fs.mkdir(2, "NORMAL");
+    let (event, event_ref) = fs.mkdir(2, "EVENT");
+    assert_eq!(event, normal + 1);
+    let n = fs.add_file(normal, "N1.MP4", &mp4_bytes(41, 1000));
+    let e = fs.add_file(event, "E1.MP4", &mp4_bytes(42, 1000));
+    fs.delete(&n, false);
+    fs.delete(&e, false);
+    fs.delete(&normal_ref, false);
+    fs.delete(&event_ref, false);
+    let scan = open(&fs.build()).list().unwrap();
+    let mut found: Vec<_> = scan
+        .entries
+        .iter()
+        .map(|x| (x.folder.as_str(), x.name.as_str()))
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, [("EVENT", "E1.MP4"), ("NORMAL", "N1.MP4")]);
+}
