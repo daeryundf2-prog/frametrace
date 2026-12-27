@@ -1868,7 +1868,7 @@ mod tests {
         let ewfverify = script("ewfverify", "exit 0");
         let export_body = |fail: bool| {
             format!(
-                "t=''; while [ $# -gt 0 ]; do if [ \"$1\" = -t ]; then t=\"$2\"; shift; fi; shift; done\nprintf 'RAWDATA-RAWDATA!' > \"$t.raw\"\n{}",
+                "t=''; while [ $# -gt 0 ]; do if [ \"$1\" = -t ]; then t=\"$2\"; shift; fi; shift; done\n[ -n \"$t\" ] || exit 0\nprintf 'RAWDATA-RAWDATA!' > \"$t.raw\"\n{}",
                 if fail { "exit 1" } else { "exit 0" }
             )
         };

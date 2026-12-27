@@ -226,11 +226,17 @@ struct Pending {
 /// already parsed, and the bounds that bit.
 #[derive(Default)]
 struct WalkState {
+    /// Directories of the live tree; all of them are walked before any of
+    /// `lost`, so a deleted entry never claims a live folder's clusters.
     stack: Vec<Pending>,
+    /// Directories of deleted, stale or lost entries.
+    lost: Vec<Pending>,
     visited: HashSet<u32>,
-    /// Clusters of every directory on `stack` or walked: many entries can
-    /// name one directory, which is then read and held once.
-    queued: HashSet<u32>,
+    /// First clusters of the directories queued or walked (`live_starts`:
+    /// of the live tree). Many entries can name one directory, which is
+    /// then read and held once.
+    starts: HashSet<u32>,
+    live_starts: HashSet<u32>,
     parsed_entries: usize,
     depth_limited: bool,
     entry_limited: bool,
@@ -895,14 +901,18 @@ fn short_name(short: &[u8; 11], nt_flags: u8, deleted: bool, recovered: Option<u
 /// Whether a cluster's bytes look like a directory: FAT32 `.`/`..` at the
 /// start, or at least two entries whose long name / entry set checksum
 /// verifies.
-fn looks_like_directory(kind: FsKind, data: &[u8]) -> bool {
-    if kind == FsKind::Fat32
+/// The first cluster of a FAT32 directory: its `.` and `..` entries.
+fn opens_fat32_directory(kind: FsKind, data: &[u8]) -> bool {
+    kind == FsKind::Fat32
         && data.len() >= 64
         && &data[0..11] == b".          "
         && &data[32..43] == b"..         "
         && data[11] & 0x10 != 0
         && data[43] & 0x10 != 0
-    {
+}
+
+fn looks_like_directory(kind: FsKind, data: &[u8]) -> bool {
+    if opens_fat32_directory(kind, data) {
         return true;
     }
     let mut parser = EntryParser::new(kind);
@@ -1358,7 +1368,9 @@ impl<R: Read + Seek> Volume<R> {
                 break;
             }
             let data = self.read_cluster(next)?;
-            if !looks_like_directory(self.kind, &data) {
+            // A cluster opening with `.` and `..` starts another (sibling)
+            // directory, not more of this one.
+            if !looks_like_directory(self.kind, &data) || opens_fat32_directory(self.kind, &data) {
                 break;
             }
             out.push(next);
@@ -1423,7 +1435,7 @@ impl<R: Read + Seek> Volume<R> {
             orphan,
             depth,
             lost,
-        }) = state.stack.pop()
+        }) = state.stack.pop().or_else(|| state.lost.pop())
         {
             if clusters.iter().all(|c| state.visited.contains(c)) {
                 continue;
@@ -1442,26 +1454,42 @@ impl<R: Read + Seek> Volume<R> {
                         state.depth_limited = true;
                         continue;
                     }
-                    if state.queued.contains(&entry.first_cluster) {
+                    let child_lost = lost || entry.deleted || entry.stale;
+                    // A live folder is skipped only for another live entry
+                    // of the same folder; a lost one for any.
+                    let starts = if child_lost {
+                        &state.starts
+                    } else {
+                        &state.live_starts
+                    };
+                    if starts.contains(&entry.first_cluster) {
                         continue;
                     }
                     let child = self.directory_clusters(&entry)?;
-                    if child.is_empty() || child.iter().any(|c| state.queued.contains(c)) {
+                    if child.is_empty() || child.iter().any(|c| state.visited.contains(c)) {
                         continue;
                     }
-                    state.queued.extend(child.iter().copied());
+                    state.starts.insert(entry.first_cluster);
+                    if !child_lost {
+                        state.live_starts.insert(entry.first_cluster);
+                    }
                     let path = if folder.is_empty() {
                         entry.name.clone()
                     } else {
                         format!("{folder}/{}", entry.name)
                     };
-                    state.stack.push(Pending {
+                    let pending = Pending {
                         clusters: child,
                         folder: path,
                         orphan,
                         depth: depth + 1,
-                        lost: lost || entry.deleted || entry.stale,
-                    });
+                        lost: child_lost,
+                    };
+                    if child_lost {
+                        state.lost.push(pending);
+                    } else {
+                        state.stack.push(pending);
+                    }
                     continue;
                 }
                 let live = !(entry.deleted || entry.stale || lost);
@@ -1508,7 +1536,8 @@ impl<R: Read + Seek> Volume<R> {
         let mut state = WalkState::default();
         let root = self.root_cluster;
         let root_clusters = self.chain(root, MAX_DIR_CLUSTERS)?;
-        state.queued.extend(root_clusters.iter().copied());
+        state.starts.insert(root);
+        state.live_starts.insert(root);
         state.stack.push(Pending {
             clusters: root_clusters,
             folder: String::new(),
@@ -1639,7 +1668,7 @@ impl<R: Read + Seek> Volume<R> {
                 }
                 scan.orphan_dirs += 1;
                 let clusters = self.free_directory_run(cluster, MAX_DIR_CLUSTERS)?;
-                state.queued.extend(clusters.iter().copied());
+                state.starts.insert(cluster);
                 state.stack.push(Pending {
                     clusters,
                     folder: String::new(),
