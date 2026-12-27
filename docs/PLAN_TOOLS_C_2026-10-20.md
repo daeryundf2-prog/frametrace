@@ -51,7 +51,8 @@ T1–T4는 그대로. T5·T6을 아래로 바꾼다.
 ```
 # Third-party notices
 
-FrameTrace itself is MIT-licensed (see `LICENSE`). Neither this repository nor
+FrameTrace itself is company-owned code, all rights reserved; it carries no
+open-source licence. Neither this repository nor
 the Windows package built by `scripts/make-portable.ps1` contains any
 third-party executable: no FFmpeg, no libewf, no Sleuth Kit, no deepfake-lens.
 FrameTrace runs those tools as separate programs when they are present in
