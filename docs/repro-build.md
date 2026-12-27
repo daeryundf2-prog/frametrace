@@ -38,8 +38,8 @@ dist/frametrace-<version>-<target>.zip
 dist/SHA256SUMS                     # lists exactly the zip this run built
 ```
 
-Each zip holds `frametrace`, `frametrace-app`, `README.md`,
-`THIRD_PARTY_NOTICES.md` and `LICENSE`. The binaries are the ones cargo
+Each zip holds `frametrace`, `frametrace-app`, `README.md` and
+`THIRD_PARTY_NOTICES.md`. The binaries are the ones cargo
 reports in its `compiler-artifact` messages
 (`cargo build --release --locked --message-format=json-render-diagnostics`,
 the `executable` of the `frametrace` / `frametrace-app` bins), so

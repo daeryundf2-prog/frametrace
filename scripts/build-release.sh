@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the FrameTrace release binaries and packages them as
 #   dist/frametrace-<version>-<target-triple>.zip
-# (binaries, README.md, THIRD_PARTY_NOTICES.md, LICENSE) plus a
+# (binaries, README.md, THIRD_PARTY_NOTICES.md) plus a
 # dist/SHA256SUMS manifest listing exactly the zip(s) this run built.
 # Refuses to run while the working tree's notices are unconfirmed
 # (tools/manifest.json notice_confirmed, THIRD_PARTY_NOTICES.md "Owner to
@@ -545,7 +545,7 @@ cp "$BIN_CLI" "$STAGE/"
 if [ -n "$BIN_APP" ]; then
     cp "$BIN_APP" "$STAGE/"
 fi
-cp README.md THIRD_PARTY_NOTICES.md LICENSE "$STAGE/"
+cp README.md THIRD_PARTY_NOTICES.md "$STAGE/"
 
 rm -f "dist/${ARTIFACT}.zip"
 (cd dist && zip -qr "${ARTIFACT}.zip" "$ARTIFACT")

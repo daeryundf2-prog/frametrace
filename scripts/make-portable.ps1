@@ -1,7 +1,7 @@
 ﻿# Builds release binaries and the portable Windows zip for examiners.
 #
 # The package contains FrameTrace only: frametrace.exe, frametrace-app.exe,
-# README.md, LICENSE, THIRD_PARTY_NOTICES.md, docs, install.ps1 and an empty
+# README.md, THIRD_PARTY_NOTICES.md, docs, install.ps1 and an empty
 # tools/bin with README-tools.txt. It bundles NO third-party tool binary
 # (§Fix round 16 M2, option C): not FFmpeg (the build the guided installer
 # fetches is not redistributable by us, docs/PLAN_TOOLS_C_2026-10-20.md T5),
@@ -402,7 +402,7 @@ Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path "$stage/tools/bin" | Out-Null
 Copy-Item -LiteralPath $exePaths['frametrace'] -Destination "$stage/frametrace.exe"
 Copy-Item -LiteralPath $exePaths['frametrace-app'] -Destination "$stage/frametrace-app.exe"
-Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md $stage/
+Copy-Item README.md, THIRD_PARTY_NOTICES.md $stage/
 New-Item -ItemType Directory -Path "$stage/docs" -Force | Out-Null
 Copy-Item docs/WINDOWS_USAGE.md $stage/docs/
 Copy-Item docs/WINDOWS_VALIDATION.md $stage/docs/ -ErrorAction SilentlyContinue
