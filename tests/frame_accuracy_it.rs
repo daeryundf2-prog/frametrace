@@ -968,3 +968,46 @@ fn an_unreadable_old_proxy_is_not_logged_as_good() {
     assert!(old.success());
     assert!(export("both.mp4"), "the readable one is outdated");
 }
+
+/// A proxy cut short (a copy that stopped part way) still opens: ffprobe
+/// lists the pictures before the cut and exits 0. Its missing pictures of
+/// the range must name it, not log it as good.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn a_cut_short_old_proxy_is_not_logged_as_good() {
+    let case = Case::new("cut_proxy");
+    let elsewhere = Case::new("cut_proxy_made");
+    let source = case.uneven("uneven.mkv", "N*33-30*mod(N,2)", &[]);
+    let text = source.to_str().unwrap();
+    // A proxy that keeps the source's times, but without its log entry here,
+    // so the export measures it.
+    assert!(elsewhere.run(&["make-proxy"], &[text]).status.success());
+    let made = files_under(&elsewhere.dir.join("artifacts/proxies"))
+        .into_iter()
+        .find(|path| path.extension().is_some_and(|ext| ext == "mp4"))
+        .unwrap();
+    let name = made.file_name().unwrap().to_str().unwrap();
+    let proxy = case.dir.join("artifacts/proxies").join(name);
+    std::fs::create_dir_all(proxy.parent().unwrap()).unwrap();
+    std::fs::copy(&made, &proxy).unwrap();
+    let export = |clip: &str| {
+        let (_, said, entry) = case.clip(&source, clip, ["1.000", "1.000"], &["--from-proxy"]);
+        (said, entry["outdated_proxies"].clone())
+    };
+    let (said, logged) = export("whole.mp4");
+    assert_eq!(logged, serde_json::json!([]), "{said}");
+
+    // Its index comes first (faststart), so the cut keeps it readable; the
+    // range (1-2 s of 4 s) lies past the cut (about 0.5 s in).
+    let bytes = std::fs::read(&proxy).unwrap();
+    std::fs::write(&proxy, &bytes[..bytes.len() / 6]).unwrap();
+    let probe = Command::new("ffprobe")
+        .args(["-v", "quiet", "-show_packets"])
+        .arg(&proxy)
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "the cut proxy must still open");
+    let (said, logged) = export("cut.mp4");
+    assert_eq!(logged, serde_json::json!([name]), "{said}");
+    assert!(said.contains("make-proxy"), "{said}");
+}
