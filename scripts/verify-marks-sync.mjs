@@ -53,6 +53,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { startIsolatedServer } from './lib/isolated-server.mjs';
 import { viewerPageHtml, viewerBundleJs } from './lib/app-bundle.mjs';
+import { revealInGrid } from './lib/reveal-card.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(join(root, 'package.json'));
@@ -169,12 +170,17 @@ try {
   const saveState = (page) => page.evaluate(() => FTViewer.saveState());
   const waitState = (page, want, ms = 30000) => page.waitForFunction((w) => FTViewer.saveState() === w, want, { timeout: ms });
   const mark = async (page, id, key) => {
+    await revealInGrid(page, `.card[data-id="${id}"]`);
     await page.click(`#recordGrid .card[data-id="${id}"]`);
     await page.evaluate(() => document.activeElement?.blur());
     await page.keyboard.press(key);
     await page.waitForFunction((i) => !!document.querySelector(`#recordGrid .card[data-id="${CSS.escape(i)}"] .mark-chip`), id);
   };
-  const chipOf = (page, id) => page.evaluate((i) => document.querySelector(`#recordGrid .card[data-id="${CSS.escape(i)}"] .mark-chip`)?.className || '', id);
+  // A row that is not painted would read as "no mark": bring it on screen.
+  const chipOf = async (page, id) => {
+    if (!await revealInGrid(page, `.card[data-id="${id}"]`)) throw new Error(`${id} is not in the list`);
+    return page.evaluate((i) => document.querySelector(`#recordGrid .card[data-id="${CSS.escape(i)}"] .mark-chip`)?.className || '', id);
+  };
   const saveNow = async (page) => {
     await page.evaluate(() => document.getElementById('saveState').click());
   };

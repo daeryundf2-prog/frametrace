@@ -115,6 +115,9 @@ a.h-mi:focus-visible, button.h-mi:focus-visible { outline-offset: -2px; }
 
 /* ---- server-lost banner (§6.2): under the strip, 36px ---- */
 .h-srvbanner { position: sticky; top: var(--h-top); z-index: 39; flex: none; display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 16px; background: var(--failed-bg); color: var(--failed-fg); border-bottom: 1px solid var(--danger); font-size: var(--fs-sm); }
+.h-cardbar { flex: none; display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 16px; background: var(--info-bg); color: var(--info-fg); border-bottom: 1px solid var(--line); }
+.h-cardbar[hidden] { display: none; }
+.h-cardbar button { flex: none; min-height: 36px; }
 .h-srvbanner b { flex: none; font-weight: 600; white-space: nowrap; }
 .h-grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .h-srvbanner button { flex: none; min-height: 28px; }
@@ -136,6 +139,14 @@ a.h-mi:focus-visible, button.h-mi:focus-visible { outline-offset: -2px; }
 #blkEvidence > .pathrow input { height: 40px; font-size: var(--fs-md); }
 #blkEvidence > .pathrow button { min-height: 40px; }
 #inputCard input[type="text"]:focus-visible { outline: var(--focus-ring); outline-offset: 0; border-color: var(--accent); }
+/* Plugged-in memory cards (83-cards.js) */
+.hc-list { display: grid; gap: 6px; margin: 0 0 10px; padding: 0; list-style: none; }
+.hc-list[hidden] { display: none; }
+.hc-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding: 8px 12px; border: 1px solid var(--accent); border-radius: var(--radius); background: var(--accent-soft); }
+.hc-main { flex: 1 1 260px; min-width: 0; display: flex; flex-wrap: wrap; gap: 0 8px; align-items: baseline; }
+.hc-meta, .hc-why { color: var(--text); font-size: var(--fs-sm); }
+.hc-acts { display: flex; gap: 6px; }
+.hc-acts button { min-height: 36px; }
 .srcline { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .srcline:not(:has(:not([hidden]):not(:empty))) { display: none; }
 .kindchip { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 0 10px; border-radius: var(--h-pill); background: var(--original-bg); color: var(--original-fg); font-size: var(--fs-xs); font-weight: 600; }
@@ -227,7 +238,7 @@ html[data-mode="wait"] .h-host > .ft-viewer { display: none; }
 /* Hosted viewer while the pop-out runs (§6.7): the media column keeps its
    place (no layout shift) under the note; video + verdict live in the
    second window, the grid and selection bar stay here. */
-.h-host .ft-viewer.popped .media, .h-host .ft-viewer.popped .hsplitter { visibility: hidden; }
+.h-host .ft-viewer.popped .media { visibility: hidden; }
 .h-popnote { position: absolute; z-index: 30; top: 40px; right: 0; bottom: 44px; width: var(--h-media-w); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; background: var(--surface); border-left: 1px solid var(--border); text-align: center; font-size: var(--fs-sm); }
 .h-popnote b { font-size: var(--fs-md); font-weight: 600; }
 .h-popnote span { max-width: 420px; color: var(--muted); }

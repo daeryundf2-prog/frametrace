@@ -1,5 +1,8 @@
 let starting = false;
-$("btnStart").addEventListener("click", async () => {
+$("btnStart").addEventListener("click", () => startAnalysis());
+// Starts what the form says; resolves with the server's answer once the
+// analysis runs ({ ok, case_dir }), with nothing when it did not start.
+async function startAnalysis() {
   if (starting) return;
   const source = $("sourcePath").value.trim();
   if (!source) {
@@ -90,6 +93,7 @@ $("btnStart").addEventListener("click", async () => {
     // opens once on the first start, the viewer mounts at review-partial.
     FTStore.set({ ui: { home: false } });
     hAutoOpenJobs();
+    return res;
   } finally {
     starting = false;
     hint.textContent = prevHint;
@@ -98,7 +102,7 @@ $("btnStart").addEventListener("click", async () => {
     // optimistic disable so a failed request never strands the button.
     $("btnStart").disabled = started || finalizing || !!(lastStatus && lastStatus.phase === "running");
   }
-});
+}
 
 // Switching cases must not leak the previous case's state into the UI.
 // The deliverables sheet (41-finalize.js) and the jobs sheet (32-jobs.js)

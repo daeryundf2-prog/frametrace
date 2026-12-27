@@ -16,8 +16,8 @@ async function loadEnv(refresh) {
     $("hEnv").innerHTML =
       badge("ffmpeg", t.ffmpeg, hints.media) +
       badge("ffprobe", t.ffprobe, hints.media) +
-      badge("libewf(E01)", wf.e01, hints.e01, "ewfBadge") +
-      badge("TSK(파일시스템)", wf.filesystem, hints.filesystem) +
+      badge("E01 읽기", wf.e01, hints.e01, "ewfBadge") +
+      badge("Sleuth Kit(NTFS)", wf.filesystem, hints.filesystem) +
       auditHtml;
     envState = { ffmpeg: !!t.ffmpeg, ffprobe: !!t.ffprobe, e01: !!wf.e01, filesystem: !!wf.filesystem };
     syncToolsBtn();
@@ -27,9 +27,6 @@ async function loadEnv(refresh) {
     // now that the tools are known — it may have been enabled before /api/env
     // answered, and unchecking ffprobe programmatically fires no change event.
     if (typeof syncAudioOpt === "function") syncAudioOpt();
-    // E01 is auto-detected from the path; a missing libewf is explained
-    // next to the detected-kind chip instead of greying a radio.
-    syncE01Need();
     // deepfake-lens is optional — grey the controls rather than letting a
     // first-time user click into a per-file "tool not found" storm.
     const dfOk = env.deepfake === true;
@@ -166,18 +163,9 @@ function syncInputKindView() {
   // Per-file hashing/ffprobe presets apply to folder scans only: an E01's
   // files are indexed from the listing and read when played or extracted.
   $("folderOpts").hidden = e01;
-  syncE01Need();
   updateModeInfo();
 }
 function syncInputKind() {
   syncInputKindView();
   validatePaths();
 }
-// "libewf 미설치" shows only when the detected input is an E01 image.
-function syncE01Need() {
-  const el = $("e01Need");
-  if (!el) return;
-  el.hidden = !(envState && !envState.e01 && detectedKind === "e01");
-}
-
-

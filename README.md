@@ -238,7 +238,7 @@ cargo run -- init-case ./case-001 --title "Client CCTV review" --operator "Exami
 
 Export, proxy, thumbnail, validation, and carve logs include SHA-256 values and tamper-evident hash-chain fields. Carved and inode-recovered files are intentionally labeled as `candidate-unvalidated` until playback/container validation is performed.
 
-E01 support requires libewf command-line tools in `PATH`: `ewfinfo`, `ewfverify`, and `ewfexport`. `import-e01` verifies the E01, exports a raw image, hashes the raw output, and writes `evidence/logs/e01-audit.jsonl`. To inspect file-system contents, mount the E01/raw image read-only with a forensic mounter and run `scan-folder` on the mounted volume. To recover contiguous embedded video candidates directly from the raw image, run `carve-file` against the exported `.raw`.
+E01 images are read and verified by a built-in reader (`inspect-e01 --filesystem`, `verify-e01`). Exporting one to raw requires the libewf command-line tools in `PATH`: `ewfinfo`, `ewfverify`, and `ewfexport`. `import-e01` verifies the E01, exports a raw image, hashes the raw output, and writes `evidence/logs/e01-audit.jsonl`. To inspect file-system contents, mount the E01/raw image read-only with a forensic mounter and run `scan-folder` on the mounted volume. To recover contiguous embedded video candidates directly from the raw image, run `carve-file` against the exported `.raw`.
 For file-system-aware deleted-file triage, install Sleuth Kit tools in `PATH` and run `inspect-image`/`recover-inode` against the exported `.raw`. These outputs remain `candidate-unvalidated` until examiner playback/container validation is recorded.
 
 ## Deepfake Screening (deepfake-lens sidecar)

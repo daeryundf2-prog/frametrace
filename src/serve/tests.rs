@@ -182,7 +182,10 @@ fn api_responses_stay_valid_json_with_hostile_strings() {
     // Idle status + error paths with no case loaded.
     parse("api_status", &api_status(&state));
     parse("api_carve", &api_carve(&post("/api/carve", "{}"), &state));
-    parse("api_recover_deleted", &api_recover_deleted(&state));
+    parse(
+        "api_recover_deleted",
+        &api_recover_deleted(&post("/api/recover-deleted", "{}"), &state),
+    );
     parse(
         "api_export_selected",
         &api_export_selected(&post("/api/export-selected", "{}"), &state),

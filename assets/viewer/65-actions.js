@@ -268,6 +268,7 @@ function toggleTheater() {
   state.layout.theater = !state.layout.theater;
   saveLayout();
   applyLayout();
+  applyDetails();
 }
 
 function toggleFullscreen() {

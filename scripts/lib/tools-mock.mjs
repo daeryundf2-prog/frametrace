@@ -35,7 +35,7 @@ export const TOOLS_FIXTURE = () => ([
     download: { file_name: FF_ZIP, url: 'https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/' + FF_ZIP, host: 'github.com', size: 4194304, sha256: '4a7642b2264c03e8a0ce8a3825b933ee5580656f45695a086fe7e294045ffc0a', checksum_source: 'https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/checksums.sha256' },
   },
   {
-    name: 'libewf', title: 'libewf (E01)', label: 'libewf (E01)', kind: 'archive', required: false, on_demand: false,
+    name: 'libewf', title: 'libewf (E01을 raw로 추출)', label: 'libewf (E01을 raw로 추출)', kind: 'archive', required: false, on_demand: false,
     version: '20260924', pinned_version: '20260924', license: 'LGPL-3.0-or-later', notice: null, notice_en: null, homepage: 'https://github.com/libyal/libewf',
     source_url: 'https://github.com/libyal/libewf/releases/tag/20260924', provides: ['ewfinfo', 'ewfverify', 'ewfexport'], status: 'missing', installed: false,
     paths: { ewfinfo: null, ewfverify: null, ewfexport: null }, shadowed_by: { ewfinfo: null, ewfverify: null, ewfexport: null }, rollback_incomplete: false, rollback_note: null, rollback_backups: [], installable: false,
@@ -45,7 +45,7 @@ export const TOOLS_FIXTURE = () => ([
     source_host: null, size_bytes: null, encoders: null, download: null,
   },
   {
-    name: 'sleuthkit', title: 'The Sleuth Kit (삭제 파일 복구)', label: 'The Sleuth Kit (삭제 파일 복구)', kind: 'archive', required: false, on_demand: false,
+    name: 'sleuthkit', title: 'The Sleuth Kit (NTFS 이미지)', label: 'The Sleuth Kit (NTFS 이미지)', kind: 'archive', required: false, on_demand: false,
     version: '4.15.0', pinned_version: '4.15.0', license: 'IPL-1.0 / CPL-1.0', notice: null, notice_en: null, homepage: 'https://www.sleuthkit.org/sleuthkit/',
     source_url: 'https://github.com/sleuthkit/sleuthkit/releases/tag/sleuthkit-4.15.0', provides: ['mmls', 'fls', 'icat'], status: 'missing', installed: false,
     paths: { mmls: null, fls: null, icat: null }, shadowed_by: { mmls: null, fls: null, icat: null }, rollback_incomplete: false, rollback_note: null, rollback_backups: [], installable: false,

@@ -105,8 +105,6 @@ html:root .tag-add button { width: auto; justify-content: center; border: 1px so
    Player toolbar — transport row always inline; the rest inline (row 2)
    when the media column is wide, else in the 더보기 popover
    ====================================================================== */
-.player { grid-template-rows: 32px auto auto; }
-.ft-viewer.theater .player { grid-template-rows: 34px minmax(0, 1fr) auto; }
 #mediaToolbar { --tb-bg: #16231f; --tb-fg: #eaf3ef; --tb-line: #4b625a; --tb-hover: #22352f; --tb-ring: #7fd6c7;
   display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; padding: 0; background: var(--tb-bg); color: var(--tb-fg); }
 .tb-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; min-width: 0; }
@@ -329,3 +327,29 @@ html:root .ft-viewer .count-pills button.toggle.is-zero:not([aria-pressed="true"
 
 /* Action bar: key hints as quiet text, not boxes. */
 #selectionBar kbd { border-color: transparent; background: transparent; color: var(--muted); padding: 0 2px; min-width: 0; box-shadow: none; }
+
+/* ---- the video is the page: a narrow list left, the player takes the rest,
+   details open beside it (docs/ui-rebuild-contract.md section 31) ---- */
+.ft-viewer .browse { background: var(--surface); }
+
+/* one line per recording: when it was, then what is unusual about it */
+.ft-viewer.density-list .grid { --card-h: 76px; --card-min-w: 260px; padding: 4px 8px 8px; }
+.ft-viewer.density-list .card { flex-direction: row; border-color: transparent; background: transparent; }
+.ft-viewer.density-list .card:hover { background: var(--surface-2); }
+.ft-viewer.density-list .card.active, .ft-viewer.density-list .card[aria-selected="true"] { background: var(--accent-soft); }
+.ft-viewer.density-list .card .thumb { flex: 0 0 116px; margin: 5px 0 5px 5px; border-radius: var(--radius); overflow: hidden; }
+.ft-viewer.density-list .card .meta { flex: 1 1 auto; justify-content: center; padding: 4px 8px 4px 10px; gap: 1px; }
+.ft-viewer.density-list .card .time-row { order: -1; }
+.ft-viewer.density-list .card .time-text { font-size: var(--fs-sm); font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.ft-viewer.density-list .card .name-row .name { font-weight: 400; color: var(--muted); }
+.ft-viewer.density-list .card .tag-row, .ft-viewer.density-list .card .kind-badge.kind-video,
+.ft-viewer.density-list .card .badge-row .badge.ok { display: none; }
+.ft-viewer.density-list .card .thumb .rec-type { left: 6px; top: 6px; max-width: calc(100% - 12px); }
+.ft-viewer.density-list .card:hover .thumb .rec-type, .ft-viewer.density-list .card[aria-selected="true"] .thumb .rec-type { left: 36px; max-width: calc(100% - 42px); }
+.ft-viewer .pager { padding: 4px 12px; }
+.ft-viewer.vgrid #pageStatus { display: none; }
+/* the video keeps its width next to open details: icons only */
+@media (max-width: 1599.98px) { .ft-viewer.details-open #mediaToolbar .tb-main > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
+.ft-viewer .note-row { background: var(--surface); }
+.ft-viewer .note-row .note-input { margin: 0; field-sizing: content; min-height: 40px; max-height: 160px; border: 0; border-top: 1px solid var(--border); border-radius: 0; padding: 9px 12px; font-size: var(--fs-sm); background: var(--surface); color: var(--text); }
+html:root .ft-viewer #btnDetails { height: 24px; min-height: 24px; padding: 0 10px; font-size: var(--fs-xs); flex: none; }

@@ -240,8 +240,8 @@ try {
   // other fonts / scrollbar width): the column count a grid width MUST give
   // is computed from the grid's own metrics (client width minus padding,
   // --card-min-w, the row gap) — the same formula as 40-grid gridMetrics —
-  // and the viewport is narrowed until that expected count differs from
-  // the current one. Then the painted count is polled (bounded) until the
+  // and the list is widened with the splitter (it does not follow the
+  // window) in the card view. Then the painted count is polled (bounded) until the
   // ResizeObserver re-render lands, instead of one fixed wait.
   const colState = () => page.evaluate(() => {
     const grid = document.getElementById('recordGrid');
@@ -258,11 +258,14 @@ try {
       painted: rows.length ? Math.max(...rows.map((r) => r.children.length)) : 0,
     };
   });
+  const setDensity = (id) => page.evaluate((b) => document.getElementById(b).click(), id);
+  await setDensity('btnDensityComfortable');
+  await page.waitForTimeout(200);
   const colsBefore = await colState();
   let colsAfter = colsBefore;
   let target = null;
-  for (const width of [1100, 900, 760, 640, 520]) {
-    await page.setViewportSize({ width, height: 900 });
+  for (const key of ['Home', 'End']) {
+    await page.locator('#vsplitter').press(key);
     // The layout has settled when the grid width stops moving.
     let prevW = -1;
     const settleEnd = Date.now() + 3000;
@@ -272,7 +275,7 @@ try {
       if (now.width === prevW || Date.now() > settleEnd) { colsAfter = now; break; }
       prevW = now.width;
     }
-    if (colsAfter.expected !== colsBefore.expected) { target = width; break; }
+    if (colsAfter.expected !== colsBefore.expected) { target = key; break; }
   }
   if (target != null) {
     const want = colsAfter.expected;
@@ -285,6 +288,8 @@ try {
   }
   check('resize recomputes columns (painted = the count the new grid width must give)', target != null && colsBefore.vcols === colsBefore.expected && colsAfter.vcols === colsAfter.expected && colsAfter.painted === colsAfter.expected && colsAfter.expected !== colsBefore.expected,
     JSON.stringify({ target, colsBefore, colsAfter }));
+  await page.locator('#vsplitter').press('Enter'); // back to the default width
+  await setDensity('btnDensityList');
   // The rest of this page ran at 800 px wide before (R8: unchanged).
   await page.setViewportSize({ width: 800, height: 900 });
   await page.waitForTimeout(300);

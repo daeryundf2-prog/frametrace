@@ -654,6 +654,15 @@ impl TrackedChild {
 
 impl Drop for TrackedChild {
     fn drop(&mut self) {
+        // The owner panicked before the child ended: nobody would wait for,
+        // cancel or shut down that process tree any more.
+        if std::thread::panicking() {
+            if self.listed {
+                kill_keys(&[self.key]);
+            } else if self.key == 0 {
+                let _ = self.child.kill(); // untracked: at least the child itself
+            }
+        }
         self.unlist();
         if self.key != 0 {
             sys::release(self.key);
@@ -767,6 +776,38 @@ mod tests_try_wait {
         assert!(!is_listed(key), "an exited tree must leave the kill list");
         drop(tracked);
         assert!(!is_listed(key));
+    }
+
+    /// A worker that panics while its step runs takes the step down with it:
+    /// nothing else would ever wait for or cancel that process.
+    #[test]
+    fn panicking_owner_kills_its_child() {
+        use std::io::Read as _;
+        let _serial = tree_test_serial();
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("ping");
+            command.args(["-n", "120", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sleep");
+            command.arg("120");
+            command
+        };
+        command.stdout(std::process::Stdio::piped());
+        let mut tracked = spawn_tracked(&mut command).expect("spawn");
+        let mut out = tracked.child.stdout.take().unwrap();
+        let (ended, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = out.read_to_end(&mut Vec::new());
+            let _ = ended.send(());
+        });
+        let owner = std::panic::AssertUnwindSafe(move || {
+            let _owned = tracked;
+            panic!("worker died (test)");
+        });
+        assert!(std::panic::catch_unwind(owner).is_err());
+        wait.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the child outlived its owner");
     }
 }
 

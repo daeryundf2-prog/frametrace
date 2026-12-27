@@ -1274,7 +1274,8 @@ function pendingAnnotation(q, server) {
   return out;
 }
 async function loadServerQueue(st, get = fetchJsonOrNull) {
-  const pending = Number(st && st.pending_marks) || 0;
+  // null: the server could not list its queue, so something may wait there.
+  const pending = st && st.pending_marks === null ? 1 : Number(st && st.pending_marks) || 0;
   if (!(pending > 0)) return 0;
   queuedOnServer = Math.max(queuedOnServer, pending);
   watchServerQueue();
@@ -1411,7 +1412,7 @@ function watchServerQueue() {
     try {
       const res = await fetch("/api/status", { cache: "no-store" });
       const st = res.ok ? await res.json() : null;
-      if (st && Number(st.pending_marks) === 0 && queueWatchTimer) {
+      if (st && st.pending_marks === 0 && queueWatchTimer) {
         clearInterval(queueWatchTimer);
         queueWatchTimer = null;
         await afterQueueDrained(st);
@@ -2267,6 +2268,7 @@ const SERVER_ONLY_CONTROLS = [
   ["btnCaptureFrame", "offline.serverOnly"],
   ["btnExportClip", "offline.serverOnly"],
   ["btnExportClipBurn", "offline.serverOnly"],
+  ["btnExportRanges", "offline.serverOnly"],
   ["btnProxy", "offline.serverOnly"],
   ["btnTelemetry", "offline.serverOnly"],
   ["btnTranscodeQueue", "offline.serverOnly"],

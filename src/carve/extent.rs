@@ -31,14 +31,27 @@ pub(super) fn refine_extent(
 ) -> (u64, String) {
     let span = available.min(max_bytes);
     match hit.signature.as_str() {
-        "mp4-ftyp" => mp4_extent(source, hit.offset, span),
+        "mp4-ftyp" | "mp4-moov" | "mp4-mdat" => mp4_extent(source, hit.offset, span),
         "riff-avi" => riff_extent(source, hit.offset, span),
-        "mpegts-sync" => ts_extent(source, hit.offset, span),
+        "mpegts-sync" => ts_extent(source, hit.offset, span, 188, 0),
+        "m2ts-sync" => ts_extent(source, hit.offset, span, 192, 4),
+        "dahua-dhav" => dav_extent(source, hit.offset, span),
+        "mpeg-ps" => ps_extent(source, hit.offset, span),
+        "jpeg" => jpeg_extent(source, hit.offset, span),
         _ => (
             span,
             "End boundary uses the next retained signature or EOF, limited by max_bytes; signature boundaries are heuristics, not proof of a complete recovered file.".to_string(),
         ),
     }
+}
+
+/// Whether the box walk from an `mdat` anchor reaches a `moov`: what
+/// makes an mdat-first file a container worth carving as one (an mdat
+/// with no moov behind it is frames only, the frame-run scan's job).
+pub(super) fn mdat_anchor_has_moov(source: &Path, start: u64, span: u64) -> bool {
+    mp4_top_boxes(source, start, span)
+        .iter()
+        .any(|b| &b.typ == b"moov")
 }
 
 /// Walk MP4 box structure from `start`: each box is size(u32be)+type(4cc),
@@ -47,6 +60,9 @@ pub(super) fn refine_extent(
 /// box whose declared size overruns the span (truncated tail — possible
 /// fragmentation), or a position that fails to parse as a box (the
 /// fragment gap — bytes beyond belong to other data and are excluded).
+/// Adjacent files without ftyp tile seamlessly, so the walk also ends
+/// before a second `moov`, a second `ftyp`, or an `mdat` after both moov
+/// and mdat were seen (unless `moof` made the file fragmented).
 pub(super) fn mp4_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
     let fallback = || {
         (
@@ -63,6 +79,7 @@ pub(super) fn mp4_extent(source: &Path, start: u64, span: u64) -> (u64, String) 
     let mut saw_ftyp = false;
     let mut saw_moov = false;
     let mut saw_mdat = false;
+    let mut saw_moof = false;
     loop {
         if cursor == hard_end {
             return (
@@ -124,11 +141,32 @@ pub(super) fn mp4_extent(source: &Path, start: u64, span: u64) -> (u64, String) 
                 ),
             );
         }
+        let another_file = match typ {
+            b"ftyp" => saw_ftyp || saw_moov || saw_mdat,
+            b"moov" => saw_moov,
+            b"mdat" => saw_mdat && saw_moov && !saw_moof,
+            _ => false,
+        };
+        if another_file && boxes > 0 {
+            return (
+                cursor - start,
+                format!(
+                    "MP4 top-level boxes end at +{} where a second '{}' box begins — the next file's (adjacent MP4 without ftyp); {} boxes{}{}{}. Only box headers were checked.",
+                    cursor - start,
+                    String::from_utf8_lossy(typ),
+                    boxes,
+                    if saw_ftyp { ", ftyp" } else { "" },
+                    if saw_moov { ", moov" } else { "" },
+                    if saw_mdat { ", mdat" } else { "" },
+                ),
+            );
+        }
         boxes += 1;
         match typ {
             b"ftyp" => saw_ftyp = true,
             b"moov" => saw_moov = true,
             b"mdat" => saw_mdat = true,
+            b"moof" => saw_moof = true,
             _ => {}
         }
         let next = cursor.saturating_add(size);
@@ -155,6 +193,349 @@ pub(super) fn mp4_extent(source: &Path, start: u64, span: u64) -> (u64, String) 
             );
         }
     }
+}
+
+/// Sequential reader for chain walks: hops from one unit header to the
+/// next stay inside the buffer (`seek_relative`), so a chain of small
+/// frames costs one read per 256 KiB instead of two seeks per frame.
+struct ChainReader {
+    inner: BufReader<File>,
+    pos: u64,
+}
+
+impl ChainReader {
+    fn open(source: &Path, start: u64) -> Option<Self> {
+        let mut file = File::open(source).ok()?;
+        file.seek(SeekFrom::Start(start)).ok()?;
+        Some(Self {
+            inner: BufReader::with_capacity(256 * 1024, file),
+            pos: start,
+        })
+    }
+
+    fn read_at(&mut self, at: u64, buf: &mut [u8]) -> bool {
+        if at != self.pos {
+            let Ok(delta) = i64::try_from(at as i128 - self.pos as i128) else {
+                return false;
+            };
+            if self.inner.seek_relative(delta).is_err() {
+                return false;
+            }
+            self.pos = at;
+        }
+        if self.inner.read_exact(buf).is_err() {
+            return false;
+        }
+        self.pos += buf.len() as u64;
+        true
+    }
+}
+
+/// Dahua DHAV extent = the chain of frames (`DHAV` header with a valid
+/// type and length, `dhav` footer) from `start`. A DVR recording is
+/// nothing but this chain, so its end is where the next header fails to
+/// parse. Nothing inside a frame is decoded.
+pub(super) fn dav_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
+    let fallback = || {
+        (
+            span,
+            "DHAV frame walk unavailable; heuristic boundary.".to_string(),
+        )
+    };
+    let Some(mut reader) = ChainReader::open(source, start) else {
+        return fallback();
+    };
+    let hard_end = start + span;
+    let mut cursor = start;
+    let (mut frames, mut video, mut audio) = (0u64, 0u64, 0u64);
+    loop {
+        if cursor == hard_end {
+            return (
+                span,
+                format!(
+                    "DHAV frame chain of {frames} frames ({video} video, {audio} audio) tiles the span exactly; when the next candidate starts here the recording continues in it. Frame payloads were not decoded — validate playback with FFmpeg."
+                ),
+            );
+        }
+        if cursor + 24 > hard_end {
+            break;
+        }
+        let mut head = [0u8; 24];
+        if !reader.read_at(cursor, &mut head) {
+            return fallback();
+        }
+        if &head[..4] != b"DHAV" || !matches!(head[4], 0xF0 | 0xF1 | 0xFC | 0xFD) {
+            break;
+        }
+        let len = u64::from(u32::from_le_bytes([head[12], head[13], head[14], head[15]]));
+        if !(24..=MAX_DHAV_FRAME).contains(&len) {
+            break;
+        }
+        if cursor + len > hard_end {
+            if frames == 0 {
+                break;
+            }
+            return (
+                span,
+                format!(
+                    "DHAV frame at +{} declares {} bytes but only {} remain — truncated tail (possible fragmentation or capped span); {frames} complete frames before it.",
+                    cursor - start,
+                    len,
+                    hard_end - cursor
+                ),
+            );
+        }
+        let mut foot = [0u8; 4];
+        if !reader.read_at(cursor + len - 8, &mut foot) {
+            return fallback();
+        }
+        if &foot != b"dhav" {
+            break;
+        }
+        frames += 1;
+        match head[4] {
+            0xFC | 0xFD => video += 1,
+            0xF0 => audio += 1,
+            _ => {}
+        }
+        cursor += len;
+    }
+    if frames == 0 {
+        return (
+            0,
+            "DHAV header without a complete frame (no footer) — not a frame chain.".to_string(),
+        );
+    }
+    (
+        cursor - start,
+        format!(
+            "DHAV frame chain of {frames} frames ({video} video, {audio} audio) ends at +{}: the next frame header does not parse — end of the recording or a fragmentation gap. Frame payloads were not decoded — validate playback with FFmpeg.",
+            cursor - start
+        ),
+    )
+}
+
+/// MPEG program-stream extent = the chain of packs from `start`: each
+/// pack header is followed by PES packets that declare their own length,
+/// and the chain ends at the program end code, at the first byte that is
+/// not a start code where one is due, or at the span boundary.
+pub(super) fn ps_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
+    let fallback = || {
+        (
+            span,
+            "MPEG-PS pack walk unavailable; heuristic boundary.".to_string(),
+        )
+    };
+    let Some(mut reader) = ChainReader::open(source, start) else {
+        return fallback();
+    };
+    let hard_end = start + span;
+    let mut cursor = start;
+    let (mut packs, mut packets) = (0u64, 0u64);
+    let truncated = |at: u64, want: u64, packs: u64| {
+        if packs == 0 {
+            return (
+                0,
+                "MPEG-PS pack header whose first pack runs past the span — not a program stream here."
+                    .to_string(),
+            );
+        }
+        (
+            span,
+            format!(
+                "MPEG-PS packet at +{} declares {} bytes but only {} remain — truncated tail (possible fragmentation or capped span); {packs} complete packs before it.",
+                at - start,
+                want,
+                hard_end - at
+            ),
+        )
+    };
+    loop {
+        if cursor == hard_end {
+            return (
+                span,
+                format!(
+                    "MPEG-PS pack chain of {packs} packs ({packets} PES packets) tiles the span exactly; when the next candidate starts here the stream continues in it. Payloads were not decoded — validate playback with FFmpeg."
+                ),
+            );
+        }
+        let avail = (hard_end - cursor).min(14) as usize;
+        if avail < 4 {
+            break;
+        }
+        let mut head = [0u8; 14];
+        if !reader.read_at(cursor, &mut head[..avail]) {
+            return fallback();
+        }
+        if head[..3] != [0, 0, 1] {
+            break;
+        }
+        match head[3] {
+            0xBA => match ps_pack_header_len(&head[..avail], 0) {
+                Ok(Some(len)) if cursor + len <= hard_end => {
+                    packs += 1;
+                    cursor += len;
+                }
+                Ok(Some(len)) => return truncated(cursor, len, packs),
+                Err(()) => return truncated(cursor, 14, packs),
+                Ok(None) => break,
+            },
+            0xB9 => {
+                cursor += 4;
+                return (
+                    cursor - start,
+                    format!(
+                        "MPEG-PS pack chain of {packs} packs ({packets} PES packets) closed by the program end code at +{} — structurally complete stream. Payloads were not decoded — validate playback with FFmpeg.",
+                        cursor - start
+                    ),
+                );
+            }
+            id if id >= 0xBB => {
+                if avail < 6 {
+                    return truncated(cursor, 6, packs);
+                }
+                let len = u64::from(u16::from_be_bytes([head[4], head[5]]));
+                if len == 0 {
+                    break;
+                }
+                if cursor + 6 + len > hard_end {
+                    return truncated(cursor, 6 + len, packs);
+                }
+                packets += 1;
+                cursor += 6 + len;
+            }
+            _ => break,
+        }
+    }
+    if packs == 0 {
+        return (
+            0,
+            "MPEG-PS pack header without a following packet chain — not a program stream."
+                .to_string(),
+        );
+    }
+    (
+        cursor - start,
+        format!(
+            "MPEG-PS pack chain of {packs} packs ({packets} PES packets) ends at +{}: no start code where the next packet is due — end of the recording or a fragmentation gap. Payloads were not decoded — validate playback with FFmpeg.",
+            cursor - start
+        ),
+    )
+}
+
+/// JPEG extent = the marker segments from SOI through SOS, then the
+/// entropy-coded data (where every 0xFF is stuffed or a restart marker)
+/// up to and including the EOI marker. A signature whose segments do not
+/// parse to a scan is no image at all; one cut before its EOI is carved
+/// to the span with a note.
+pub(super) fn jpeg_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
+    let fallback = || {
+        (
+            span,
+            "JPEG marker walk unavailable; heuristic boundary.".to_string(),
+        )
+    };
+    let not_jpeg = |at: u64| {
+        (
+            0,
+            format!(
+                "JPEG SOI whose marker segments break at +{at} before any scan data — not an image."
+            ),
+        )
+    };
+    let Some(mut reader) = ChainReader::open(source, start) else {
+        return fallback();
+    };
+    let hard_end = start + span.min(MAX_JPEG_BYTES);
+    let mut cursor = start + 2;
+    let mut segments = 0u32;
+    let mut scans = 0u32;
+    let mut block = vec![0u8; 64 * 1024];
+    loop {
+        if cursor + 2 > hard_end {
+            break;
+        }
+        let mut marker = [0u8; 4];
+        let avail = ((hard_end - cursor) as usize).min(4);
+        if !reader.read_at(cursor, &mut marker[..avail]) {
+            return fallback();
+        }
+        if marker[0] != 0xFF {
+            if scans == 0 {
+                return not_jpeg(cursor - start);
+            }
+            break;
+        }
+        match marker[1] {
+            0xFF => cursor += 1,
+            0xD9 => {
+                return (
+                    cursor + 2 - start,
+                    format!(
+                        "JPEG marker segments ({segments}) and {scans} scan(s) end at the EOI marker — structurally complete still; decode before reporting."
+                    ),
+                );
+            }
+            0x01 | 0xD0..=0xD7 => cursor += 2,
+            0xD8 if segments == 0 && scans == 0 => cursor += 2,
+            0xDA => {
+                if avail < 4 {
+                    break;
+                }
+                let len = u64::from(u16::from_be_bytes([marker[2], marker[3]]));
+                if len < 2 || cursor + 2 + len > hard_end {
+                    break;
+                }
+                cursor += 2 + len;
+                scans += 1;
+                // Entropy-coded data runs to the next marker that is not
+                // byte stuffing (FF 00) or a restart marker (FF D0-D7).
+                let mut carry = false;
+                'scan: while cursor < hard_end {
+                    let want = ((hard_end - cursor) as usize).min(block.len());
+                    if !reader.read_at(cursor, &mut block[..want]) {
+                        return fallback();
+                    }
+                    for (i, &byte) in block[..want].iter().enumerate() {
+                        if carry {
+                            carry = false;
+                            if !matches!(byte, 0x00 | 0xD0..=0xD7 | 0xFF) {
+                                cursor += i as u64 - 1;
+                                break 'scan;
+                            }
+                        }
+                        if byte == 0xFF {
+                            carry = true;
+                        }
+                    }
+                    cursor += want as u64;
+                }
+            }
+            _ => {
+                if avail < 4 {
+                    break;
+                }
+                let len = u64::from(u16::from_be_bytes([marker[2], marker[3]]));
+                if len < 2 {
+                    return not_jpeg(cursor - start);
+                }
+                if cursor + 2 + len > hard_end {
+                    break;
+                }
+                cursor += 2 + len;
+                segments += 1;
+            }
+        }
+    }
+    if scans == 0 {
+        return not_jpeg(cursor - start);
+    }
+    (
+        span,
+        format!(
+            "JPEG with {segments} marker segments and {scans} scan(s) has no EOI marker within the span — truncated still (possible fragmentation or capped span)."
+        ),
+    )
 }
 
 /// RIFF declares its file size at +4 (u32le, size-8) — the most precise
@@ -194,11 +575,18 @@ pub(super) fn riff_extent(source: &Path, start: u64, span: u64) -> (u64, String)
     )
 }
 
-/// MPEG-TS extent = the contiguous run of 188-byte packets each starting
-/// with the 0x47 sync byte. The run ends at the first desync — for a
-/// fragmented recording that is the fragment's end, not the file's, and
-/// the note says so rather than implying a complete recovery.
-pub(super) fn ts_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
+/// MPEG-TS extent = the contiguous run of `stride`-byte packets each
+/// carrying the 0x47 sync byte at `sync_at` (188/0 for plain TS, 192/4
+/// for BDAV/M2TS). The run ends at the first desync — for a fragmented
+/// recording that is the fragment's end, not the file's, and the note
+/// says so rather than implying a complete recovery.
+pub(super) fn ts_extent(
+    source: &Path,
+    start: u64,
+    span: u64,
+    stride: usize,
+    sync_at: usize,
+) -> (u64, String) {
     let fallback = || {
         (
             span,
@@ -215,9 +603,10 @@ pub(super) fn ts_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
     let mut cursor = start;
     let mut buf = vec![0u8; 256 * 1024];
     while cursor < hard_end {
-        // Reads stay packet-aligned so buf[i] at i%188==0 is always a
+        // Reads stay packet-aligned so buf[i] at i%stride==0 is always a
         // packet boundary position.
-        let want = (((hard_end - cursor) / 188) as usize).min(buf.len() / 188) * 188;
+        let want =
+            (((hard_end - cursor) / stride as u64) as usize).min(buf.len() / stride) * stride;
         if want == 0 {
             break;
         }
@@ -228,19 +617,19 @@ pub(super) fn ts_extent(source: &Path, start: u64, span: u64) -> (u64, String) {
             break;
         }
         let mut i = 0usize;
-        while i < read {
-            if buf[i] != 0x47 {
+        while i + sync_at < read {
+            if buf[i + sync_at] != 0x47 {
                 let rel = cursor + i as u64 - start;
                 return (
                     cursor + i as u64 - start,
                     format!(
                         "TS sync lost at +{} after {} contiguous packets — contiguous fragment end (possible fragmentation).",
                         rel,
-                        rel / 188
+                        rel / stride as u64
                     ),
                 );
             }
-            i += 188;
+            i += stride;
         }
         cursor += read as u64;
     }

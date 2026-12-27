@@ -27,7 +27,7 @@ pub fn inspect_e01(
             path: e01_file.to_path_buf(),
             source_id: None,
             write_protect: None,
-            acquisition_tool: Some("libewf ewfinfo".to_string()),
+            acquisition_tool: Some(e01::inspecting_tool(&options).to_string()),
             evidence_hash: None,
             notes: Some("Auto-registered by inspect-e01".to_string()),
             metadata_json: None,
@@ -49,7 +49,7 @@ pub fn inspect_e01(
         // TSK reads the E01 through libewf, so filesystem triage needs no
         // raw export; decompression makes any probe-class timeout
         // meaningless, so run unbounded.
-        println!("filesystem triage: mmls/fls read the E01 via libewf (no export)");
+        println!("filesystem triage: the E01 is read in place (no export)");
         let tsk_options = crate::tsk::TskInspectOptions {
             timeout_secs: None,
             ..Default::default()
@@ -196,6 +196,7 @@ pub fn carve_file(
             return Err(err);
         }
     };
+    let rebuilt = rebuild_headerless(case_dir, &result.artifacts);
     case_db::complete_job(
         case_dir,
         &job.job_id,
@@ -207,6 +208,9 @@ pub fn carve_file(
     println!("job: {} ({})", job.job_id, job.job_type);
     println!("source: {}", result.source_path.display());
     println!("artifacts carved: {}", result.artifacts.len());
+    if rebuilt > 0 {
+        println!("headerless videos rebuilt for playback: {rebuilt}");
+    }
     if result.resumed_artifacts > 0 || result.resumed_scan_offset > 0 {
         println!(
             "resumed from checkpoint: {} artifact(s) reused, scan offset {}",
@@ -218,6 +222,35 @@ pub fn carve_file(
         case_dir.join("db/carve_results.json").display()
     );
     Ok(())
+}
+
+/// A playable copy of every carved frame run (footage without a header);
+/// returns how many were made. The carved bytes stay as they are.
+fn rebuild_headerless(case_dir: &Path, artifacts: &[carve::CarvedArtifact]) -> usize {
+    use crate::frame_carve::RunKind;
+    let mut rebuilt = 0;
+    for artifact in artifacts {
+        let (kind, extension) = match artifact.signature.as_str() {
+            "avi-frames" => (RunKind::AviChunks, "avi"),
+            "h264-frames" | "h265-frames" => (RunKind::AvccNals, "mp4"),
+            _ => continue,
+        };
+        let target = case_dir
+            .join("artifacts/Recovery/Repaired")
+            .join(format!("{}.{extension}", artifact.id));
+        if artifact.duplicate_of.is_some() || target.is_file() {
+            continue;
+        }
+        match crate::video_repair::rebuild_frames(case_dir, &artifact.output_path, kind, &target) {
+            Ok(_) => rebuilt += 1,
+            Err(err) => crate::util::print_step_warning(&format!(
+                "{}: 헤더 없는 영상을 재생용 파일로 만들지 못했습니다 — 꺼낸 데이터는 {}에 있습니다: {err}",
+                artifact.id,
+                artifact.output_path.display()
+            )),
+        }
+    }
+    rebuilt
 }
 
 pub fn inspect_image(
@@ -240,6 +273,10 @@ fn inspect_image_run(
     options: TskInspectOptions,
 ) -> Result<Option<String>, String> {
     ensure_case(case_dir)?;
+    // Without Sleuth Kit the built-in FAT32 / exFAT reader lists the image.
+    // One the caller named explicitly is never replaced.
+    let native = options.fls_bin == "fls"
+        && crate::tool_policy::resolve_tool_binary(&options.fls_bin, &["fls"]).is_err();
     let source = case_db::register_evidence_source(
         case_dir,
         &case_db::EvidenceSourceInput {
@@ -249,7 +286,14 @@ fn inspect_image_run(
             write_protect: Some(
                 "treat image as read-only; recover into derived artifacts".to_string(),
             ),
-            acquisition_tool: Some("Sleuth Kit mmls/fls".to_string()),
+            acquisition_tool: Some(
+                if native {
+                    "FrameTrace FAT32/exFAT reader"
+                } else {
+                    "Sleuth Kit mmls/fls"
+                }
+                .to_string(),
+            ),
             evidence_hash: None,
             notes: Some("Auto-registered by inspect-image".to_string()),
             metadata_json: Some(tsk_inspect_options_json(&options)),
@@ -270,7 +314,17 @@ fn inspect_image_run(
         // honest progress.
         let _ = case_db::report_job_progress(case_dir, &progress_job_id, None, entries_seen);
     };
-    let result = match tsk::inspect_image(case_dir, image_file, &options, Some(&fls_progress)) {
+    let inspected = if native {
+        crate::native_image::inspect(
+            case_dir,
+            image_file,
+            options.partition_offset,
+            options.max_entries,
+        )
+    } else {
+        tsk::inspect_image(case_dir, image_file, &options, Some(&fls_progress))
+    };
+    let result = match inspected {
         Ok(result) => result,
         Err(err) => {
             let _ = case_db::fail_job(case_dir, &job.job_id, &err);
@@ -492,6 +546,7 @@ pub fn scan_deleted(case_dir: &Path) -> Result<(), String> {
         "scan-deleted completed",
     )?;
     println!("deleted video scan complete (nothing read out yet)");
+    println!("reader: {}", summary.backend);
     println!(
         "deleted entries: {} (intact {}, partly overwritten {}, overwritten {}, unknown {})",
         summary.deleted_entries,
@@ -514,6 +569,65 @@ pub fn scan_deleted(case_dir: &Path) -> Result<(), String> {
         println!("warning: {warning}");
     }
     Ok(())
+}
+
+/// See [`crate::client_summary`].
+pub fn client_summary(
+    case_dir: &Path,
+    at: &str,
+    clock_offset: i64,
+    minutes: i64,
+) -> Result<(), String> {
+    ensure_case(case_dir)?;
+    let moment = crate::client_summary::Moment::parse(at, clock_offset, minutes)?;
+    let path = crate::client_summary::write(case_dir, &moment)?;
+    println!("client summary: {}", path.display());
+    Ok(())
+}
+
+/// See [`crate::card_recovery`].
+pub fn recover_card(case_dir: &Path, admin: bool) -> Result<(), String> {
+    ensure_case(case_dir)?;
+    let job = case_db::start_job(case_dir, "recover-card", case_dir, None, "{}")?;
+    let job_id = job.job_id.clone();
+    let progress = move |done: u64, total: u64| {
+        let _ = case_db::report_job_progress(case_dir, &job_id, Some(total), done);
+    };
+    let recovery = crate::card_recovery::recover_case_card(case_dir, admin, Some(&progress))
+        .inspect_err(|err| {
+            let _ = case_db::fail_job(case_dir, &job.job_id, err);
+        })?;
+    case_db::complete_job(
+        case_dir,
+        &job.job_id,
+        recovery.read_out as u64,
+        "recover-card completed",
+    )?;
+    println!(
+        "카드에서 삭제된 영상 {}개를 찾아 {}개를 케이스로 꺼냈습니다 (덮어쓰기 없음 {}, 일부 덮어씀 {}, 전부 덮어씀 {}, 빈 영역에서 찾음 {}, 실패 {})",
+        recovery.scan.deleted_entries + recovery.scan.carved + recovery.scan.frame_runs,
+        recovery.read_out,
+        recovery.scan.intact,
+        recovery.scan.partial,
+        recovery.scan.overwritten,
+        recovery.scan.carved + recovery.scan.frame_runs,
+        recovery.failed
+    );
+    for warning in &recovery.scan.warnings {
+        crate::util::print_step_warning(warning);
+    }
+    Ok(())
+}
+
+/// Ends this process with the answer of [`crate::volume::hand_over`].
+#[cfg(windows)]
+pub fn open_volume_for(letter: char, pid: u32, started: u64) -> Result<(), String> {
+    std::process::exit(crate::volume::hand_over(letter, pid, started) as i32)
+}
+
+#[cfg(not(windows))]
+pub fn open_volume_for(_letter: char, _pid: u32, _started: u64) -> Result<(), String> {
+    Err("Windows only".into())
 }
 
 /// Repairs a broken/recovered video into `artifacts/Recovery/Repaired/`

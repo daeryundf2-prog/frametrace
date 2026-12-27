@@ -194,7 +194,7 @@ K=유지, R=개명(구→신), X=삭제. "하네스" = 바꿔야 하는 스크�
 
 ### 2.3 뷰어 id — 전부 K (T5)
 
-`btnExitFs caseLine linkCarveReport btnTheme btnLang btnRail query kind status btnMoreFilters filtersExtra btnDensityComfortable btnDensityCompact sortBy groupBy btnGroupKind tagFilter pageSize dateFrom dateTo btnClearDates pillVerified metricVerified pillFailed metricFailed pillCandidate metricCarved pillAnomaly metricAnomaly btnViewMenu viewMenuList btnTheater btnFullscreen btnPip btnTimeline btnShortcuts leftRail railTitle presetChips facetTree calTitle dayHistogram periodLabel mainArea caseWarnings timelinePanel timelineMeta btnTimelineGen btnTimelineClose timelineList activeFilters recordGrid dflSummary triageStatus resultCount prevPage pageStatus nextPage gridLive vsplitter mediaTitle mediaStatus mediaStage mediaToolbar btnSkipBack btnSkipFwd playRate btnStepBack btnStepFwd btnSetIn btnSetOut rangeLabel tbMore btnMoreTools moreToolsList toolsRow btnPopPlayer btnDual btnDownloadFile btnCaptureFrame btnExportClip btnExportClipBurn btnProxy videoSizeLabel videoMode videoZoom metricVideos hsplitter detailsTitle detailBadges detailTabs tabSummary tabInspector tabValidation tabTelemetry tpSummary summaryList tpInspector metaList tpValidation validationList tpTelemetry telemetryTitle btnTelemetry telemetryPane telemetryCanvas telemetryNote telemetryEmpty selectionBar scopeToggle btnScopeActive btnScopeSelected scopeSelLabel btnSelectFiltered btnClearSelection selectionCount btnMarkReviewed btnMarkImportant btnMarkVerify btnMarkClear btnTagMenu tagMenuList examinerName saveState btnApplyMarks btnExportMenu exportMenuList btnDownloadFiles btnExportSelected btnTranscodeQueue btnDownloadCsv btnSummary btnDownloadMarks btnDownloadSelection btnCopyIds btnCopyPaths toastHost shortcutsModal shortcutsTitle btnShortcutsClose` 및 JS 생성 id `ft-live-chip ft-load-note calPrev calNext calYear chipMore customTagInput btnAddCustomTag btnSaveCustomTag evidenceNote tagPresetInput cmdPalette cmdList reviewProgress markConflictBanner markConflictPanel legacyRangesNotice legacyRangesSave legacyRangesDrop annotationsErrorBanner` (R4: `rangeDivergenceBanner rangeUseServer rangeUseBrowser` 삭제 — 구간 불일치는 일반 충돌 목록, §11.7) + 팝업 플레이어 문서의 `stage vv novid title meta note list play rate prev next cap wrap left b1…b10 f1…f10`.
+`btnExitFs caseLine linkCarveReport btnTheme btnLang btnRail query kind status btnMoreFilters filtersExtra btnDensityList btnDensityComfortable btnDensityCompact sortBy groupBy btnGroupKind tagFilter pageSize dateFrom dateTo btnClearDates pillVerified metricVerified pillFailed metricFailed pillCandidate metricCarved pillAnomaly metricAnomaly btnViewMenu viewMenuList btnTheater btnFullscreen btnPip btnTimeline btnShortcuts leftRail railTitle presetChips facetTree calTitle dayHistogram periodLabel mainArea caseWarnings timelinePanel timelineMeta btnTimelineGen btnTimelineClose timelineList activeFilters recordGrid dflSummary triageStatus resultCount prevPage pageStatus nextPage gridLive vsplitter btnDetails detailsPane noteRow mediaTitle mediaStatus mediaStage mediaToolbar btnSkipBack btnSkipFwd playRate btnStepBack btnStepFwd btnSetIn btnSetOut rangeLabel tbMore btnMoreTools moreToolsList btnPopPlayer btnDual btnDownloadFile btnCaptureFrame btnExportClip btnExportClipBurn btnProxy videoSizeLabel videoMode videoZoom metricVideos detailsTitle detailBadges detailTabs tabSummary tabInspector tabValidation tabTelemetry tpSummary summaryList tpInspector metaList tpValidation validationList tpTelemetry telemetryTitle btnTelemetry telemetryPane telemetryCanvas telemetryNote telemetryEmpty selectionBar scopeToggle btnScopeActive btnScopeSelected scopeSelLabel btnSelectFiltered btnClearSelection selectionCount btnMarkReviewed btnMarkImportant btnMarkVerify btnMarkClear btnTagMenu tagMenuList examinerName saveState btnApplyMarks btnExportMenu exportMenuList btnDownloadFiles btnExportSelected btnTranscodeQueue btnDownloadCsv btnSummary btnDownloadMarks btnDownloadSelection btnCopyIds btnCopyPaths toastHost shortcutsModal shortcutsTitle btnShortcutsClose` 및 JS 생성 id `ft-live-chip ft-load-note calPrev calNext calYear chipMore customTagInput btnAddCustomTag btnSaveCustomTag evidenceNote tagPresetInput cmdPalette cmdList reviewProgress markConflictBanner markConflictPanel legacyRangesNotice legacyRangesSave legacyRangesDrop annotationsErrorBanner` (R4: `rangeDivergenceBanner rangeUseServer rangeUseBrowser` 삭제 — 구간 불일치는 일반 충돌 목록, §11.7) + 팝업 플레이어 문서의 `stage vv novid title meta note list play rate prev next cap wrap left b1…b10 f1…f10`.
 
 신규 뷰어 id(T5): `ftViewer`(루트). 조각 안의 `btnTheme`/`btnLang`/`.app-header`는 standalone 전용이며 호스트에서는 `.ft-viewer.hosted .app-header{display:none}`.
 
@@ -459,12 +459,12 @@ const FTStore = {
 | 빈 상태 `#inputCard` | 열 760px 중앙, 블록 간 12px, 수직 중앙(`min-height:100%`, `padding 20px 0`) | 동일 | 블록 2개 `#blkEvidence`(입력 40px·`btnStart` primary lg), `#blkRecent`(목록 `max-height: max(110px, 100vh − 420px)`, 상단 행 `[이어서 검토]` primary lg 36px) |
 | 뷰어 `.topbar` | 40px | 40px | 불변 |
 | 뷰어 `.workarea` | 724−40−44 = **640px** | 1036−40−44 = **952px** | `grid-template-columns: var(--rail-w) minmax(0,1fr)` |
-| 좌 레일 `#leftRail` | **240px** | **280px** (≥1600) | 기본 열림(`--rail-w` 토큰), Ctrl+B 접힘 → 0; ≥1000/＜1000 두 폭별로 열림 상태 기억(`ft.viewer.rail.v2`) |
-| 중앙 그리드 열 | 1366−240−480−6 = **640px** (≥600) | 1920−280−640−6 = **994px** (≥960) | `vsplitter` 6px; 드래그 범위 유지(`aria-valuemin 28`…) — 기본값은 px 토큰에서 계산 |
-| 우 미디어 열 `section.media` | **480px** | **640px** (≥1600) | `--media-w` |
-| 영상 스테이지 `#mediaStage` | **270px**(16:9) | **360px** | 최소값이 아니라 미디어 열 폭의 16:9(`aspect-ratio`) — 더 키우면 레터박스만 늘어난다. `hsplitter` 드래그(120…100vh−320, `#mediaStage` 인라인 height, 저장 키 `layout.stageH`), 더블클릭/Enter 기본값 |
-| 툴바 `#mediaToolbar` | 1행 44px(transport: −10초/+10초·프레임 이동은 아이콘 버튼 — 라벨은 접근 이름, 키는 툴팁) + `tbMore` 팝오버 | 1행 44px (미디어 열 <1000px이면 팝오버 — 640px에서도 팝오버) | 현행 로직 |
-| 상세 탭 `.mini-info` | 640−270−44−6 = **320px** (탭 32 + 288 스크롤) | 952−360−88−6 = **498px** | 스크롤 영역 |
+| 필터 `#leftRail` | 접힘 (열면 **240px**) | 접힘 (열면 **280px**) | 기본 접힘, `#btnRail`·Ctrl+B로 열고 닫음; ≥1000/＜1000 두 폭 별로 기억(`ft.viewer.rail.v3`) |
+| 목록 열 `.browse` | **360px** | **360px** | `min(360px, 40%)`; `vsplitter`로 넓힘(14–72%), 더블클릭/Enter 기본값 |
+| 영상 열 `section.media` | 나머지 (**1000px**) | 나머지 (**1554px**, 상세 정보 340px 포함) | §31 |
+| 영상 스테이지 `#mediaStage` | 영상 열에서 제목·도구 줄·메모를 뺀 전부 | 동일 | 높이를 따로 저장하지 않는다 (`#hsplitter` 삭제) |
+| 툴바 `#mediaToolbar` | 1행: 이동·속도·프레임·IN/OUT, 듀얼·프레임 캡처·구간 내보내기, `#tbMore` 팝오버 | 동일 | 도구를 폭에 따라 옮기지 않는다; 상세 정보가 열린 <1600px에서는 세 버튼의 글자만 숨김 |
+| 상세 정보 `#detailsPane` | 닫힘 (열면 영상 옆 **340px**) | 열림 340px | `#btnDetails`, 선택은 `ft.viewer.details.v1`에 기억 |
 | `#selectionBar` | 44px 전폭(36px primary + 3px 패딩 + 1px 경계, ≤52), **1행**, sticky bottom | 동일 | `btnApplyMarks` = 영역 유일 primary. **판독 블록을 우측 열로 옮기지 않는다**(§10 Q1). 1366에서 1행 유지: `#reviewProgress`는 <1600px에서 숨김(페이저 `#triageStatus`가 같은 수치), 호스트에서는 `#examinerName` 숨김(검토자는 결과물 시트 `#finalExaminer` → `FTViewer.setExaminer`; 마운트 시 셸 prefs의 이름으로 시드) — DOM과 동작은 유지 |
 | 시트 `.h-sheet` | 폭 **480px**, top 44, height 724, right 0 | 폭 **560px**, height 1036 | §6.3 |
 | 팝오버 `.h-pop` | min 240 / max min(380, 100vw−32) | 동일 | opener 아래 6px, 우측 정렬 |
@@ -1096,3 +1096,36 @@ const FTStore = {
 - 셸 토스트는 뷰어가 붙어 있어도 화면 모드가 `project`가 아니면 셸 상자(`#hToastBox`)로 간다. 빈 화면에서는 실행 중·실패 칩만 보인다.
 - `/api/recent-cases`의 `phase_hint: "finalized"`("결과물 생성됨")는 완성된 `reports/package_*`가 있을 때만이다. `case-report.html`은 마크를 저장할 때마다 다시 만들어지므로 근거가 아니다.
 - 단계 실패 문구의 종료 코드는 `(종료 코드 N)`이다(`util::exit_code_text`). 문구에서 코드를 찾는 곳도 같은 함수를 쓴다.
+
+## 30. 메모리카드·검토 편의 (2026-12-22)
+
+- `GET /api/cards` → `{ok, cards:[{id, root, label, total_bytes, video_files, complete}]}`: 이동식 볼륨(세는 중인 카드는 빠짐). `id`는 카드와 그 안의 녹화(개수·최신 시각)를 가리킨다. 화면은 `assets/app/83-cards.js`, 자리는 `#cardBox`.
+- 자동 시작은 첫 화면이고 입력란이 비어 있을 때만. 카드의 결과로 기억하는 케이스는 `POST /api/start` 응답의 `case_dir`뿐이다(`startAnalysis()`가 돌려준다).
+- `/api/status.card_needs_admin`(boolean) → `#cardAdminBar` 한 줄. [승인하고 찾기] = `POST /api/recover-deleted?admin=1`. 승인이 필요하면 `admin` 없는 요청은 `{ok:false, needs_admin:true}`.
+- `/api/status.pending_marks`는 대기열을 읽지 못하면 `null`(0이 아님)이다.
+- 뷰어 단축키 추가: `m`(메모). 키보드로 옮겨 간 영상은 바로 재생하고, 누른 카드는 재생하지 않는다. 듀얼 재생 중 `i`/`o`는 보이는 채널 모두에 지정한다.
+- 검색창에 시각을 넣고 Enter → 그 시각의 영상(`82-incident.js`). 파일 자신의 이름에 적힌 시각만 쓰고, 이어붙인·복원한 영상은 제외한다.
+- `FTViewer.showFilter(chip)`: 필터를 비우고 프리셋 칩 하나를 적용한다. 최종화 점검 목록의 [보기]가 쓴다.
+- 하네스: `verify-cards`, `verify-triage`.
+
+## 31. 영상 중심 화면 (2026-12-23)
+
+§6.1의 배치 표는 이 절에 맞춰 고쳤다. 원칙: **영상이 화면이고 나머지는 영상을 돕는다.**
+
+- **목록** 기본 모양은 `density-list`(한 줄에 녹화 하나, `--card-h` 76px): 촬영 시각이 가장 크고, 정상 상태("검증됨", "원본")는 적지 않는다. 카드 모양("넉넉"·"촘촘")은 정렬·표시에 남아 있다(`ft.viewer.density.v2`). 가상 그리드의 행 계산은 그대로다. 기본 정렬은 촬영 시간순(`time-asc`).
+- **필터**: 출처·검증 상태 선택 상자(`#kind`, `#status`)는 정렬·표시 패널 안에 있다. 건수 버튼(`.count-pills`)과 검색은 밖에 남는다.
+- **메모** `#evidenceNote`는 `#noteRow`(영상 바로 아래)에 있어 상세 정보를 닫거나 시어터 모드여도 쓸 수 있다. `m`은 화면 모드를 바꾸지 않는다. 태그 단추는 상세 정보의 요약 탭과 하단 `태그` 메뉴 양쪽에 있다.
+- **시작 화면**: 설명은 한 줄. 도구 안내(`#hToolsMore`)는 접혀 있고 필수 도구가 없거나 설치가 진행·실패하면 스스로 열린다. 이전 프로젝트가 없으면 그 칸에는 주 버튼이 없다.
+- **작업 시트**: 로그는 `#jobsLog`로 접혀 있고 새 실패가 생기면 열린다.
+- **결과물 시트**: 방금 만든 결과가 있으면 `#finalLinks`가 판정(`#finalVerdict`) 바로 다음에 온다.
+- 내보내는 독립 뷰어(evidence_viewer.html)도 같은 화면이다. 담기는 자료와 문구는 바뀌지 않는다.
+
+## 32. 이미지 입력·보호된 카드·의뢰인용 요약 (2026-12-24)
+
+- `/api/browse`의 파일 `kind`: `e01` | `image`(FAT32·exFAT 부트 섹터나 그 볼륨이 있는 파티션 표가 있는 파일) | `other`. `image`는 화면에서 "디스크 이미지"로 표시하고 `POST /api/start`에는 `input_kind: "e01"`로 보낸다(서버가 파일 머리를 보고 가른다).
+- `/api/env.workflows.e01`은 항상 `true`(내장 리더). raw 추출을 골랐는데 libewf가 없으면 서버가 바로 읽기로 바꾸고 로그에 적는다. `#e01Need`는 없앴다.
+- `GET /api/cards`의 `unmounted: [{disk, total_bytes, offline, read_only}]`: Windows가 드라이브 문자를 주지 않은 카드. `#cardBox`의 안내 행과 [이미지 파일 고르기]로 보인다. 자동 시작 대상이 아니다.
+- `POST /api/client-summary` `{at, clock_offset, minutes}` → `{ok, url}`(`/case/` 아래 `exports/client-summary-*.html`). 결과물 시트의 `#btnClientSummary`.
+- 이름이 남지 않은 조각은 `record.fragment: true`이고 촬영 시각·종류·카메라·`originalPath`를 갖지 않는다. 들어 있던 파일의 이름은 조각의 것이 아니다. `former_files`가 있으면 이름에 "원래 …로 추정"이라고 적는다.
+- 재생하지 못한 영상은 플레이어 위에 `.media-error` 안내가 나온다(독립 뷰어도 같다).
+- 후보 행의 `replaced_by`·`former_files`(`{card_path, modified, units, live}`)는 `note` 끝에도 문장으로 들어간다.

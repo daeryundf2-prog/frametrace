@@ -523,7 +523,7 @@ fn finalize_applies_queued_marks_before_sealing() {
     state_lock(&state).case_dir = Some(case.clone());
     let response = finalize_with_exe(&cli_bin(), &case, "홍길동", &state);
     assert!(response.contains("\"ok\":true"), "{response}");
-    assert_eq!(pending_marks_count(&case), 0);
+    assert_eq!(pending_marks_count(&case), Some(0));
     let marks = crate::case_db::load_review_marks(&case).unwrap();
     assert!(marks.iter().any(|m| m.note.as_deref() == Some("queued")));
     let _ = std::fs::remove_dir_all(root);

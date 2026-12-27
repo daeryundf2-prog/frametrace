@@ -18,11 +18,17 @@ fn finds_mp4_ftyp_start_offset() {
 #[test]
 fn finds_avi_and_dhav_signatures() {
     let mut hits = Vec::new();
-    // Declared RIFF size covers only the "AVI " fourCC — the DHAV
-    // signature sits beyond the container's claimed span.
-    scan_buffer(b"RIFF\x04\x00\x00\x00AVI data DHAVmore", 0, 0, &mut hits);
+    // Declared RIFF size covers only the "AVI " fourCC — the DHAV frame
+    // sits beyond the container's claimed span. A DHAV hit needs a
+    // parseable frame header (type byte, length): bare magic is not one.
+    let mut buf = b"RIFF\x04\x00\x00\x00AVI data ".to_vec();
+    buf.extend(super::test_fixtures::dhav_frame(0xFD, 0, 1, 0, b"frame"));
+    scan_buffer(&buf, 0, 0, &mut hits);
     assert!(hits.iter().any(|hit| hit.signature == "riff-avi"));
     assert!(hits.iter().any(|hit| hit.signature == "dahua-dhav"));
+    let mut bare = Vec::new();
+    scan_buffer(b"RIFF\x04\x00\x00\x00AVI data DHAVmore", 0, 0, &mut bare);
+    assert!(bare.iter().all(|hit| hit.signature != "dahua-dhav"));
 }
 
 #[test]
@@ -126,10 +132,12 @@ fn annexb_anchors_coalesce_within_one_stream_run() {
 #[test]
 fn mpegts_detects_run_start_not_mid_run() {
     // Eight sync-aligned packets form one run — only the first packet
-    // boundary may produce a hit.
-    let mut buf = vec![0u8; 188 * 8];
+    // boundary may produce a hit. Packets carry a plausible TS header
+    // (the sync byte alone is not one: a timestamp byte in an M2TS
+    // stream reads 0x47 for dozens of packets in a row).
+    let mut buf = Vec::new();
     for i in 0..8 {
-        buf[i * 188] = 0x47;
+        buf.extend_from_slice(&ts_packet(0x100, i, true));
     }
     let mut hits = Vec::new();
     scan_buffer(&buf, 0, 0, &mut hits);
@@ -141,15 +149,26 @@ fn mpegts_detects_run_start_not_mid_run() {
     assert_eq!(ts[0].offset, 0);
 
     // A run starting at offset 500 inside other data.
-    let mut buf2 = vec![0u8; 2000];
+    let mut buf2 = vec![0u8; 500];
     for i in 0..6 {
-        buf2[500 + i * 188] = 0x47;
+        buf2.extend_from_slice(&ts_packet(0x100, i, true));
     }
+    buf2.extend_from_slice(&[0u8; 372]);
     let mut hits2 = Vec::new();
     scan_buffer(&buf2, 0, 0, &mut hits2);
     assert_eq!(hits2.len(), 1);
     assert_eq!(hits2[0].offset, 500);
     assert_eq!(hits2[0].extension, "ts");
+
+    // Bare sync bytes with a reserved adaptation_field_control (00) are
+    // not a TS run.
+    let mut bare = vec![0u8; 188 * 8];
+    for i in 0..8 {
+        bare[i * 188] = 0x47;
+    }
+    let mut hits3 = Vec::new();
+    scan_buffer(&bare, 0, 0, &mut hits3);
+    assert!(hits3.is_empty(), "{hits3:?}");
 }
 
 #[test]
@@ -211,7 +230,7 @@ fn extents_follow_container_structure() {
         tsdata[i * 188] = 0x47;
     }
     fs::write(&ts, &tsdata).unwrap();
-    let (extent, note) = super::ts_extent(&ts, 0, tsdata.len() as u64);
+    let (extent, note) = super::ts_extent(&ts, 0, tsdata.len() as u64, 188, 0);
     assert_eq!(extent, 188 * 10);
     assert!(note.contains("sync lost"), "{note}");
 
@@ -300,6 +319,7 @@ fn overlap_duplicates_do_not_consume_candidate_budget() {
         .append_line(&scan_progress_line(
             super::CHUNK_SIZE as u64,
             &[streamed[0].clone(), streamed[0].clone()],
+            &[],
             &super::ScanSuppress::default(),
         ))
         .unwrap();
@@ -341,6 +361,7 @@ fn stale_completed_artifact_is_rejected_without_overwrite() {
         .append_line(&scan_progress_line(
             content.len() as u64,
             &hits,
+            &[],
             &super::ScanSuppress::default(),
         ))
         .unwrap();
@@ -450,6 +471,7 @@ fn resume_replays_scan_and_completed_artifacts() {
             .append_line(&scan_progress_line(
                 content.len() as u64,
                 &hits,
+                &[],
                 &super::ScanSuppress::default(),
             ))
             .unwrap();
@@ -493,6 +515,7 @@ fn resume_rejects_stale_fingerprint() {
         checkpoint
             .append_line(&scan_progress_line(
                 content.len() as u64,
+                &[],
                 &[],
                 &super::ScanSuppress::default(),
             ))
@@ -1116,6 +1139,7 @@ fn resume_twice_does_not_duplicate_artifact_log_lines() {
             .append_line(&scan_progress_line(
                 content.len() as u64,
                 &hits,
+                &[],
                 &super::ScanSuppress::default(),
             ))
             .unwrap();
@@ -1318,6 +1342,828 @@ fn carve_run_tag_is_stable_per_run_and_distinct_across_runs() {
     assert_eq!(a, super::carve_run_tag("carve-file-1760400000-000000001"));
     assert_ne!(a, b);
     assert!(a.starts_with("1760400000-") && a.len() == "1760400000-".len() + 4);
+}
+
+// --- frame/pack chains (DAV, PS, TS) ------------------------------------
+
+fn scan_with_rules(buf: &[u8], segment_bytes: u64) -> Vec<CarveHit> {
+    let mut hits = Vec::new();
+    super::scan_buffer_state(
+        buf,
+        0,
+        0,
+        &mut hits,
+        &mut super::ScanSuppress::default(),
+        &super::ScanRules {
+            segment_bytes,
+            ..Default::default()
+        },
+    );
+    hits
+}
+
+/// A DVR recording is one chain of DHAV frames: one hit at its first
+/// frame, none at the hundreds of frame headers inside it, and the
+/// Annex-B SPS anchors inside the frame payloads are not candidates.
+#[test]
+fn dhav_chain_is_one_candidate_not_one_per_frame() {
+    let mut rng = super::test_fixtures::Rng::new(7);
+    let mut buf = vec![0u8; 777];
+    let start = buf.len() as u64;
+    buf.extend(super::test_fixtures::dav_stream(&mut rng, 120, 2));
+    let end = buf.len() as u64;
+    buf.extend(vec![0u8; 500]);
+    // A second recording right after the first (its first frame is not
+    // preceded by a footer) is its own candidate.
+    let second = buf.len() as u64;
+    buf.extend(super::test_fixtures::dav_stream(&mut rng, 40, 3));
+    let hits = scan_with_rules(&buf, u64::MAX);
+    let dhav: Vec<u64> = hits
+        .iter()
+        .filter(|h| h.signature == "dahua-dhav")
+        .map(|h| h.offset)
+        .collect();
+    assert_eq!(dhav, vec![start, second], "{hits:?}");
+    assert!(
+        hits.iter().all(|h| !h.signature.ends_with("-annexb")),
+        "SPS anchors inside DHAV frames are payload: {hits:?}"
+    );
+    assert!(end < second);
+}
+
+/// A chain longer than --max-bytes is split into consecutive candidates
+/// at frame boundaries (key frames when one comes in time) instead of
+/// losing everything past the first cap.
+#[test]
+fn dhav_chain_splits_into_segments_of_max_bytes() {
+    let mut rng = super::test_fixtures::Rng::new(11);
+    let stream = super::test_fixtures::dav_stream(&mut rng, 300, 0);
+    let segment = 400_000u64;
+    let hits = scan_with_rules(&stream, segment);
+    let offsets: Vec<u64> = hits
+        .iter()
+        .filter(|h| h.signature == "dahua-dhav")
+        .map(|h| h.offset)
+        .collect();
+    assert!(offsets.len() >= 3, "{offsets:?}");
+    assert_eq!(offsets[0], 0);
+    for pair in offsets.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(gap <= segment, "segment {pair:?} exceeds max_bytes");
+        assert!(gap >= segment / 4 * 3, "segment {pair:?} split too early");
+        // Every split lands on a frame header.
+        assert_eq!(&stream[pair[1] as usize..pair[1] as usize + 4], b"DHAV");
+    }
+}
+
+/// A program stream is one chain of packs: one hit at the first pack
+/// header, none at the ~2000 pack headers inside it, and start codes in
+/// the PES payload (Annex-B SPS, sequence headers) are not candidates.
+#[test]
+fn mpeg_ps_chain_is_one_candidate_not_one_per_pack() {
+    let mut rng = super::test_fixtures::Rng::new(5);
+    let mut buf = rng.bytes(1_111);
+    let start = buf.len() as u64;
+    buf.extend(super::test_fixtures::ps_stream(&mut rng, 600));
+    buf.extend(rng.bytes(999));
+    let second = buf.len() as u64;
+    buf.extend(super::test_fixtures::ps_stream(&mut rng, 10));
+    let hits = scan_with_rules(&buf, u64::MAX);
+    let ps: Vec<u64> = hits
+        .iter()
+        .filter(|h| h.signature == "mpeg-ps")
+        .map(|h| h.offset)
+        .collect();
+    assert_eq!(ps, vec![start, second], "{hits:?}");
+    assert!(hits.iter().all(|h| !h.signature.ends_with("-annexb")));
+    // A stream at the very start of the image is a chain start too (an
+    // "expected position" of 0 means no chain, never offset 0).
+    let at_zero = scan_with_rules(&super::test_fixtures::ps_stream(&mut rng, 5), u64::MAX);
+    assert_eq!(
+        at_zero.iter().map(|h| h.offset).collect::<Vec<_>>(),
+        vec![0]
+    );
+    // Split at max_bytes: every split is a pack header.
+    let stream = super::test_fixtures::ps_stream(&mut rng, 600);
+    let split = scan_with_rules(&stream, 300_000);
+    let offsets: Vec<u64> = split.iter().map(|h| h.offset).collect();
+    assert!(offsets.len() >= 4, "{offsets:?}");
+    for pair in offsets.windows(2) {
+        assert!(pair[1] - pair[0] <= 300_000);
+        assert_eq!(
+            &stream[pair[1] as usize..pair[1] as usize + 4],
+            &[0, 0, 1, 0xBA]
+        );
+    }
+}
+
+/// The chain state survives the chunk overlap: a stream scanned in 1 MiB
+/// chunks gives the same hits as one scanned in a single buffer.
+#[test]
+fn chain_following_is_stable_across_chunk_boundaries() {
+    let mut rng = super::test_fixtures::Rng::new(3);
+    let mut buf = rng.bytes(4_000);
+    buf.extend(super::test_fixtures::dav_stream(&mut rng, 200, 0));
+    buf.extend(rng.bytes(3_000));
+    buf.extend(super::test_fixtures::ps_stream(&mut rng, 900));
+    buf.extend(rng.bytes(2_000));
+    let mut ts = Vec::new();
+    for i in 0..12_000u32 {
+        let mut packet = ts_packet(0x100, (i & 15) as u8, true);
+        packet[4..].copy_from_slice(&rng.payload(184));
+        ts.extend_from_slice(&packet);
+    }
+    buf.extend(ts);
+    buf.extend(rng.bytes(1_000));
+    let whole = scan_with_rules(&buf, u64::MAX);
+    let chunked = super::find_video_signatures_in(&mut std::io::Cursor::new(&buf), 10_000).unwrap();
+    assert_eq!(whole, chunked);
+    assert_eq!(
+        whole
+            .iter()
+            .map(|h| h.signature.as_str())
+            .collect::<Vec<_>>(),
+        vec!["dahua-dhav", "mpeg-ps", "mpegts-sync"],
+        "{whole:?}"
+    );
+}
+
+/// The carved extent of a DAV or PS candidate is the chain itself: it
+/// stops where the chain breaks, never swallowing what follows.
+#[test]
+fn dav_and_ps_extents_follow_the_chain() {
+    let root = std::env::temp_dir().join(format!("ft-chain-extent-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut rng = super::test_fixtures::Rng::new(9);
+
+    let dav = super::test_fixtures::dav_stream(&mut rng, 50, 1);
+    let mut data = dav.clone();
+    data.extend(rng.bytes(10_000));
+    let path = root.join("a.dav");
+    fs::write(&path, &data).unwrap();
+    let (extent, note) = super::dav_extent(&path, 0, data.len() as u64);
+    assert_eq!(extent, dav.len() as u64);
+    assert!(note.contains("ends at"), "{note}");
+    // Chain exactly fills the span (a segment split lands here).
+    let (extent, note) = super::dav_extent(&path, 0, dav.len() as u64);
+    assert_eq!(extent, dav.len() as u64);
+    assert!(note.contains("tiles the span"), "{note}");
+    // Bare magic with no complete frame is no chain at all: a declared
+    // length past the span, or one that fits but has no footer.
+    let bogus = root.join("bogus.dav");
+    fs::write(
+        &bogus,
+        b"DHAV\xfd\0\0\0\0\0\0\0\x40\0\0\0junkjunkjunkjunkjunkjunkjunkjunk",
+    )
+    .unwrap();
+    let (extent, _) = super::dav_extent(&bogus, 0, 60);
+    assert_eq!(extent, 0);
+    fs::write(
+        &bogus,
+        b"DHAV\xfd\0\0\0\0\0\0\0\x3c\0\0\0junkjunkjunkjunkjunkjunkjunkjunkjunkjunkjunk",
+    )
+    .unwrap();
+    let (extent, _) = super::dav_extent(&bogus, 0, 60);
+    assert_eq!(extent, 0);
+
+    let ps = super::test_fixtures::ps_stream(&mut rng, 30);
+    let mut data = ps.clone();
+    data.extend(rng.bytes(5_000));
+    let path = root.join("a.mpg");
+    fs::write(&path, &data).unwrap();
+    let (extent, note) = super::ps_extent(&path, 0, data.len() as u64);
+    assert_eq!(extent, ps.len() as u64);
+    assert!(note.contains("program end code"), "{note}");
+    // Without the end code the chain ends where the next pack is due.
+    let cut = ps.len() - 4;
+    let mut data = ps[..cut].to_vec();
+    data.extend(rng.bytes(5_000));
+    fs::write(&path, &data).unwrap();
+    let (extent, note) = super::ps_extent(&path, 0, data.len() as u64);
+    assert_eq!(extent, cut as u64);
+    assert!(note.contains("no start code"), "{note}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A resumed scan keeps following the chain it was inside: the checkpoint
+/// line carries the chain state.
+#[test]
+fn chain_state_round_trips_through_the_checkpoint_line() {
+    let suppress = super::ScanSuppress {
+        embedded_until: 1,
+        annexb_next_emit: 2,
+        spans: Vec::new(),
+        chain_until: 300,
+        ps_expect: 280,
+        ps_seen_until: 270,
+        segment_start: 100,
+        image_hits: 7,
+        image_limit_reached: true,
+        mp4_expect: 900,
+        mp4_seen_until: 850,
+        mp4_seen: 3,
+    };
+    let line = scan_progress_line(400, &[], &[], &suppress);
+    let (case_dir, _, _) = resume_fixture("chain-state");
+    let path = case_dir.join("db/carve-progress.jsonl");
+    {
+        let mut checkpoint =
+            RunCheckpoint::begin(&path, "carve-file", "fp", ResumeMode::Auto).unwrap();
+        checkpoint.append_line(&line).unwrap();
+    }
+    let checkpoint = RunCheckpoint::begin(&path, "carve-file", "fp", ResumeMode::Auto).unwrap();
+    let state = super::load_carve_checkpoint(&checkpoint).unwrap();
+    assert_eq!(
+        (
+            state.chain_until,
+            state.ps_expect,
+            state.ps_seen_until,
+            state.segment_start
+        ),
+        (300, 280, 270, 100)
+    );
+    assert_eq!((state.image_hits, state.image_limit_reached), (7, true));
+    assert_eq!(
+        (state.mp4_expect, state.mp4_seen_until, state.mp4_seen),
+        (900, 850, 3)
+    );
+    checkpoint.finish().unwrap();
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+// --- budgets: videos, stills, total bytes --------------------------------
+
+fn small_mp4(rng: &mut super::test_fixtures::Rng, payload: usize) -> Vec<u8> {
+    let mut mp4 = super::test_fixtures::ftyp();
+    mp4.extend(super::test_fixtures::bx(b"mdat", &rng.payload(payload)));
+    mp4
+}
+
+fn carve_image(
+    name: &str,
+    image: &super::test_fixtures::Image,
+    options: &super::CarveOptions,
+) -> (super::CarveResult, PathBuf) {
+    let (case_dir, source) = image.write(name);
+    let result = carve_file(&case_dir, &source, options, ResumeMode::Disabled, None).unwrap();
+    (result, case_dir)
+}
+
+fn recovered_names<'a>(
+    image: &'a super::test_fixtures::Image,
+    artifacts: &[super::CarvedArtifact],
+) -> Vec<&'a str> {
+    super::test_fixtures::tally(image, artifacts)
+        .0
+        .into_iter()
+        .filter(|(_, hit)| hit.is_some())
+        .map(|(plant, _)| plant.name)
+        .collect()
+}
+
+/// The default video cap fits a real image, and JPEG stills are counted
+/// against their own budget: with the video cap exactly at the number of
+/// videos, every video and every still is still carved.
+#[test]
+fn stills_never_consume_the_video_candidate_budget() {
+    assert_eq!(super::CarveOptions::default().max_candidates, 50_000);
+    let mut rng = super::test_fixtures::Rng::new(21);
+    let mut image = super::test_fixtures::Image::new();
+    for n in 0..6 {
+        image.guard("junk", rng.bytes(777));
+        image.plant("jpeg", super::test_fixtures::jpeg(&mut rng, 3_000 + n));
+        if n < 3 {
+            image.guard("junk", rng.bytes(333));
+            image.plant("mp4", small_mp4(&mut rng, 20_000 + n));
+        }
+    }
+    image.guard("junk", rng.bytes(4_096));
+    let options = super::CarveOptions {
+        max_candidates: 3,
+        ..Default::default()
+    };
+    let (result, case_dir) = carve_image("still-budget", &image, &options);
+    let recovered = recovered_names(&image, &result.artifacts);
+    assert_eq!(recovered.iter().filter(|n| **n == "mp4").count(), 3);
+    assert_eq!(recovered.iter().filter(|n| **n == "jpeg").count(), 6);
+    assert!(result.candidate_limit_reached);
+    assert!(!result.image_limit_reached);
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+/// Past the image budget JPEG signatures are dropped, the result says
+/// so, and videos are unaffected.
+#[test]
+fn image_candidate_limit_is_separate_and_reported() {
+    let mut rng = super::test_fixtures::Rng::new(22);
+    let mut image = super::test_fixtures::Image::new();
+    for n in 0..5 {
+        image.guard("junk", rng.bytes(500));
+        image.plant("jpeg", super::test_fixtures::jpeg(&mut rng, 2_000 + n));
+    }
+    image.guard("junk", rng.bytes(500));
+    image.plant("mp4", small_mp4(&mut rng, 30_000));
+    image.guard("junk", rng.bytes(500));
+    let options = super::CarveOptions {
+        max_image_candidates: 2,
+        ..Default::default()
+    };
+    let (result, case_dir) = carve_image("image-cap", &image, &options);
+    let recovered = recovered_names(&image, &result.artifacts);
+    assert_eq!(recovered.iter().filter(|n| **n == "jpeg").count(), 2);
+    assert_eq!(recovered.iter().filter(|n| **n == "mp4").count(), 1);
+    assert!(result.image_limit_reached);
+    assert!(!result.candidate_limit_reached);
+    assert!(result.scan_complete);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("image candidate limit reached at 2")),
+        "{:?}",
+        result.warnings
+    );
+    let json: serde_json::Value = serde_json::from_str(&result.to_json()).unwrap();
+    assert_eq!(json["image_limit_reached"], true);
+    assert_eq!(json["options"]["max_image_candidates"], 2);
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+/// Carving stops at --max-total-bytes; the candidates left are counted
+/// in the result and the warning, never silently dropped.
+#[test]
+fn total_bytes_limit_stops_carving_and_reports_the_rest() {
+    let mut rng = super::test_fixtures::Rng::new(23);
+    let mut image = super::test_fixtures::Image::new();
+    for _ in 0..5 {
+        image.plant("mp4", small_mp4(&mut rng, 20_000));
+        image.guard("junk", rng.bytes(1_000));
+    }
+    let size = image.plants[0].end - image.plants[0].start;
+    let options = super::CarveOptions {
+        max_bytes: size,
+        max_total_bytes: size * 2 + size / 2,
+        ..Default::default()
+    };
+    let (result, case_dir) = carve_image("total-bytes", &image, &options);
+    assert_eq!(result.artifacts.len(), 2);
+    assert!(result.total_bytes_limit_reached);
+    assert_eq!(result.uncarved_candidates, 3);
+    assert_eq!(result.carved_bytes, size * 2);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("total output limit") && w.contains("3 candidate(s)")),
+        "{:?}",
+        result.warnings
+    );
+    let json: serde_json::Value = serde_json::from_str(&result.to_json()).unwrap();
+    assert_eq!(json["total_bytes_limit_reached"], true);
+    assert_eq!(json["uncarved_candidates"], 3);
+    assert_eq!(json["carved_bytes"], size * 2);
+    // A limit below one artifact's cap is refused up front.
+    let bad = super::CarveOptions {
+        max_bytes: 1_000,
+        max_total_bytes: 999,
+        ..Default::default()
+    };
+    let (case_dir2, source) = image.write("total-bytes-bad");
+    let err = carve_file(&case_dir2, &source, &bad, ResumeMode::Disabled, None).unwrap_err();
+    assert!(err.contains("--max-total-bytes"), "{err}");
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+    let _ = fs::remove_dir_all(case_dir2.parent().unwrap());
+}
+
+/// A JPEG is carved along its marker segments to EOI; bare SOI bytes in
+/// random data are no image and yield no artifact.
+#[test]
+fn jpeg_extent_follows_markers_and_rejects_bare_soi() {
+    let root = std::env::temp_dir().join(format!("ft-jpeg-extent-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut rng = super::test_fixtures::Rng::new(24);
+    let jpeg = super::test_fixtures::jpeg(&mut rng, 40_000);
+    let mut data = jpeg.clone();
+    data.extend(rng.bytes(20_000));
+    let path = root.join("a.jpg");
+    fs::write(&path, &data).unwrap();
+    let (extent, note) = super::jpeg_extent(&path, 0, data.len() as u64);
+    assert_eq!(extent, jpeg.len() as u64);
+    assert!(note.contains("EOI"), "{note}");
+    // Cut before EOI: carved to the span, flagged truncated.
+    let cut = jpeg.len() - 1_000;
+    fs::write(&path, &jpeg[..cut]).unwrap();
+    let (extent, note) = super::jpeg_extent(&path, 0, cut as u64);
+    assert_eq!(extent, cut as u64);
+    assert!(note.contains("no EOI"), "{note}");
+    // SOI + APP0 marker followed by random bytes: segments break before
+    // any scan — no image.
+    let mut bogus = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    bogus.extend(rng.bytes(5_000));
+    fs::write(&path, &bogus).unwrap();
+    let (extent, note) = super::jpeg_extent(&path, 0, bogus.len() as u64);
+    assert_eq!(extent, 0, "{note}");
+
+    // Scan level: SOI must be followed by a real marker, and the stills
+    // planted in random and compressed data make no artifact.
+    let mut image = super::test_fixtures::Image::new();
+    let mut junk = rng.bytes(2 << 20);
+    for n in 0..20 {
+        let at = 1_000 + n * 90_000;
+        junk[at..at + 4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+        junk[at + 50_000..at + 50_003].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+    }
+    image.guard("junk", junk);
+    image.guard("compressed", super::test_fixtures::compressed(1 << 20));
+    let (result, case_dir) = carve_image("jpeg-false", &image, &Default::default());
+    assert!(result.artifacts.is_empty(), "{:?}", result.artifacts);
+    assert!(result.scan_complete);
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+    let _ = fs::remove_dir_all(&root);
+}
+
+// --- BDAV / M2TS (192-byte packets) -------------------------------------
+
+/// A 192-byte-packet stream is one m2ts-sync candidate; a plain 188-byte
+/// stream never reads as M2TS and vice versa.
+#[test]
+fn m2ts_run_is_detected_once_and_not_confused_with_plain_ts() {
+    let mut rng = super::test_fixtures::Rng::new(31);
+    let mut buf = rng.bytes(2_001);
+    let start = buf.len() as u64;
+    buf.extend(super::test_fixtures::m2ts_stream(&mut rng, 400));
+    buf.extend(rng.bytes(1_500));
+    let plain = buf.len() as u64;
+    for i in 0..300u32 {
+        let mut packet = ts_packet(0x11, (i & 15) as u8, true);
+        packet[4..].copy_from_slice(&rng.payload(184));
+        buf.extend_from_slice(&packet);
+    }
+    buf.extend(rng.bytes(999));
+    let hits = scan_with_rules(&buf, u64::MAX);
+    let runs: Vec<(u64, &str)> = hits
+        .iter()
+        .filter(|h| h.signature.ends_with("-sync"))
+        .map(|h| (h.offset, h.signature.as_str()))
+        .collect();
+    assert_eq!(runs, vec![(start, "m2ts-sync"), (plain, "mpegts-sync")]);
+    assert_eq!(
+        hits.iter().find(|h| h.offset == start).unwrap().extension,
+        "m2ts"
+    );
+    // Split at max_bytes lands on packet boundaries.
+    let stream = super::test_fixtures::m2ts_stream(&mut rng, 4_000);
+    let split = scan_with_rules(&stream, 200_000);
+    let offsets: Vec<u64> = split.iter().map(|h| h.offset).collect();
+    assert!(offsets.len() >= 3, "{offsets:?}");
+    for pair in offsets.windows(2) {
+        assert!(pair[1] - pair[0] <= 200_000);
+        assert_eq!(pair[1] % 192, 0);
+    }
+}
+
+/// The M2TS extent is the sync-aligned run of 192-byte packets.
+#[test]
+fn m2ts_extent_follows_the_packet_run() {
+    let root = std::env::temp_dir().join(format!("ft-m2ts-extent-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut rng = super::test_fixtures::Rng::new(32);
+    let stream = super::test_fixtures::m2ts_stream(&mut rng, 250);
+    let mut data = stream.clone();
+    data.extend(rng.bytes(3_000));
+    let path = root.join("a.m2ts");
+    fs::write(&path, &data).unwrap();
+    let (extent, note) = super::ts_extent(&path, 0, data.len() as u64, 192, 4);
+    assert_eq!(extent, stream.len() as u64);
+    assert!(note.contains("sync lost"), "{note}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// --- MP4 without ftyp, short start codes ----------------------------------
+
+/// Adjacent MP4s in the three layouts (ftyp first, moov first, mdat
+/// first) come back as three files with the planted bytes; an mdat with
+/// no moov behind it is not carved as a container and the result says so.
+#[test]
+fn mp4_without_ftyp_is_anchored_and_adjacent_files_stay_apart() {
+    let mut rng = super::test_fixtures::Rng::new(41);
+    let mut image = super::test_fixtures::Image::new();
+    image.guard("junk", rng.bytes(3_333));
+    let mut ftyp_first = super::test_fixtures::ftyp();
+    ftyp_first.extend(super::test_fixtures::moov(&mut rng));
+    ftyp_first.extend(super::test_fixtures::mdat(&mut rng, 40));
+    image.plant("ftyp-first", ftyp_first);
+    let mut moov_first = super::test_fixtures::moov(&mut rng);
+    moov_first.extend(super::test_fixtures::mdat(&mut rng, 35));
+    image.plant("moov-first", moov_first);
+    let mut mdat_first = super::test_fixtures::mdat(&mut rng, 33);
+    mdat_first.extend(super::test_fixtures::moov(&mut rng));
+    image.plant("mdat-first", mdat_first);
+    image.guard("junk", rng.bytes(2_222));
+    // A lone mdat (its moov never written or overwritten).
+    image.guard("lone-mdat", super::test_fixtures::mdat(&mut rng, 32));
+    image.guard("junk", rng.bytes(1_111));
+    let (result, case_dir) = carve_image("mp4-anchors", &image, &Default::default());
+    let recovered = recovered_names(&image, &result.artifacts);
+    assert_eq!(
+        recovered,
+        vec!["ftyp-first", "moov-first", "mdat-first"],
+        "{:?}",
+        result
+            .artifacts
+            .iter()
+            .map(|a| (a.offset, a.size_bytes, a.signature.as_str()))
+            .collect::<Vec<_>>()
+    );
+    let signatures: Vec<&str> = result
+        .artifacts
+        .iter()
+        .map(|a| a.signature.as_str())
+        .collect();
+    // The lone mdat is no MP4, but its frames are found without a header.
+    assert_eq!(
+        signatures,
+        vec!["mp4-ftyp", "mp4-moov", "mp4-mdat", "h264-frames"]
+    );
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("1 mdat anchor(s) without a following moov")),
+        "{:?}",
+        result.warnings
+    );
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+/// The box walk ends before a second moov (or an mdat after moov and
+/// mdat were both seen), where an adjacent ftyp-less MP4 begins; a
+/// fragmented file (moof) keeps all its mdats.
+#[test]
+fn mp4_extent_stops_where_an_adjacent_file_without_ftyp_begins() {
+    let root = std::env::temp_dir().join(format!("ft-mp4-adjacent-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut rng = super::test_fixtures::Rng::new(42);
+    let bx = super::test_fixtures::bx;
+
+    let mut first = super::test_fixtures::ftyp();
+    first.extend(super::test_fixtures::moov(&mut rng));
+    first.extend(bx(b"mdat", &rng.payload(5_000)));
+    let mut data = first.clone();
+    data.extend(super::test_fixtures::moov(&mut rng));
+    data.extend(bx(b"mdat", &rng.payload(4_000)));
+    let path = root.join("two.mp4");
+    fs::write(&path, &data).unwrap();
+    let (extent, note) = super::mp4_extent(&path, 0, data.len() as u64);
+    assert_eq!(extent, first.len() as u64);
+    assert!(note.contains("second 'moov'"), "{note}");
+
+    // mdat-first then mdat-first: the second mdat ends the first file.
+    let mut first = bx(b"mdat", &rng.payload(3_000));
+    first.extend(super::test_fixtures::moov(&mut rng));
+    let mut data = first.clone();
+    data.extend(bx(b"mdat", &rng.payload(2_000)));
+    data.extend(super::test_fixtures::moov(&mut rng));
+    fs::write(&path, &data).unwrap();
+    let (extent, note) = super::mp4_extent(&path, 0, data.len() as u64);
+    assert_eq!(extent, first.len() as u64);
+    assert!(note.contains("second 'mdat'"), "{note}");
+
+    // Fragmented MP4: moov then moof/mdat pairs all belong to one file.
+    let mut frag = super::test_fixtures::ftyp();
+    frag.extend(super::test_fixtures::moov(&mut rng));
+    for _ in 0..3 {
+        frag.extend(bx(b"moof", &rng.payload(100)));
+        frag.extend(bx(b"mdat", &rng.payload(1_000)));
+    }
+    fs::write(&path, &frag).unwrap();
+    let (extent, note) = super::mp4_extent(&path, 0, frag.len() as u64);
+    assert_eq!(extent, frag.len() as u64);
+    assert!(note.contains("tile the span"), "{note}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Annex-B streams written with 3-byte start codes anchor too; the tail
+/// of a 4-byte code is not a second anchor.
+#[test]
+fn three_byte_start_codes_anchor_annexb_streams() {
+    let mut buf = vec![0x55u8; 4_096];
+    buf[100..103].copy_from_slice(&[0, 0, 1]);
+    buf[103] = 0x67;
+    buf[140..143].copy_from_slice(&[0, 0, 1]);
+    buf[143] = 0x68;
+    let mut hits = Vec::new();
+    scan_buffer(&buf, 0, 0, &mut hits);
+    let annexb: Vec<u64> = hits
+        .iter()
+        .filter(|h| h.signature == "h264-annexb")
+        .map(|h| h.offset)
+        .collect();
+    assert_eq!(annexb, vec![100]);
+
+    // A 4-byte code at 100: one anchor at 100, none at 101.
+    let mut long = vec![0x55u8; 4_096];
+    long[100..104].copy_from_slice(&[0, 0, 0, 1]);
+    long[104] = 0x67;
+    long[140..143].copy_from_slice(&[0, 0, 1]);
+    long[143] = 0x68;
+    let mut hits = Vec::new();
+    scan_buffer(&long, 0, 0, &mut hits);
+    let annexb: Vec<u64> = hits
+        .iter()
+        .filter(|h| h.signature == "h264-annexb")
+        .map(|h| h.offset)
+        .collect();
+    assert_eq!(annexb, vec![100]);
+
+    // H.265 VPS with short codes.
+    let mut hevc = vec![0x55u8; 4_096];
+    hevc[200..203].copy_from_slice(&[0, 0, 1]);
+    hevc[203] = 0x40;
+    hevc[260..263].copy_from_slice(&[0, 0, 1]);
+    hevc[263] = 0x42;
+    let mut hits = Vec::new();
+    scan_buffer(&hevc, 0, 0, &mut hits);
+    assert_eq!(
+        hits.iter()
+            .filter(|h| h.signature == "h265-annexb")
+            .map(|h| h.offset)
+            .collect::<Vec<_>>(),
+        vec![200]
+    );
+}
+
+// --- incremental checkpoints -------------------------------------------
+
+fn hit(offset: u64, signature: &str) -> CarveHit {
+    CarveHit {
+        offset,
+        signature: signature.to_string(),
+        extension: "bin".to_string(),
+        nested_in: None,
+    }
+}
+
+fn load_lines(name: &str, lines: &[String]) -> super::CarveCheckpointState {
+    let (case_dir, _, _) = resume_fixture(name);
+    let path = case_dir.join("db/carve-progress.jsonl");
+    {
+        let mut checkpoint =
+            RunCheckpoint::begin(&path, "carve-file", "fp", ResumeMode::Auto).unwrap();
+        for line in lines {
+            checkpoint.append_line(line).unwrap();
+        }
+    }
+    let checkpoint = RunCheckpoint::begin(&path, "carve-file", "fp", ResumeMode::Auto).unwrap();
+    let state = super::load_carve_checkpoint(&checkpoint).unwrap();
+    checkpoint.finish().unwrap();
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+    state
+}
+
+/// Checkpoint lines carry only what was found since the previous one and
+/// the loader unions them; a checkpoint written by an older build (every
+/// line the whole list) still resumes, as does one an older build
+/// started and this build continued.
+#[test]
+fn checkpoint_loader_unions_increments_and_reads_cumulative_lines() {
+    let suppress = super::ScanSuppress::default();
+    let incremental = vec![
+        scan_progress_line(1_000, &[hit(10, "mp4-ftyp")], &[(10, 500)], &suppress),
+        scan_progress_line(
+            2_000,
+            &[hit(1_200, "riff-avi")],
+            &[(1_200, 1_900)],
+            &suppress,
+        ),
+        scan_progress_line(3_000, &[], &[], &suppress),
+    ];
+    let state = load_lines("incremental", &incremental);
+    assert_eq!(state.scan_offset, 3_000);
+    assert_eq!(
+        state.hits.iter().map(|h| h.offset).collect::<Vec<_>>(),
+        vec![10, 1_200]
+    );
+    assert_eq!(state.suppressed_spans, vec![(10, 500), (1_200, 1_900)]);
+
+    let old = |offset: u64, hits: &str, spans: &str| {
+        format!(
+            "{{\"scan\":{{\"offset\":{offset},\"embedded_until\":0,\"annexb_next_emit\":0,\"suppressed_spans\":[{spans}],\"hits\":[{hits}]}}}}"
+        )
+    };
+    let a = "{\"offset\":10,\"signature\":\"mp4-ftyp\",\"extension\":\"mp4\"}";
+    let b = "{\"offset\":1200,\"signature\":\"riff-avi\",\"extension\":\"avi\"}";
+    let cumulative = vec![
+        old(1_000, a, "[10,500]"),
+        old(2_000, &format!("{a},{b}"), "[10,500],[1200,1900]"),
+    ];
+    let state = load_lines("cumulative", &cumulative);
+    assert_eq!(
+        state.hits.iter().map(|h| h.offset).collect::<Vec<_>>(),
+        vec![10, 1_200]
+    );
+    assert_eq!(state.suppressed_spans, vec![(10, 500), (1_200, 1_900)]);
+
+    let mixed = vec![
+        old(1_000, a, "[10,500]"),
+        scan_progress_line(
+            2_000,
+            &[hit(1_200, "riff-avi")],
+            &[(1_200, 1_900)],
+            &suppress,
+        ),
+    ];
+    let state = load_lines("mixed", &mixed);
+    assert_eq!(
+        state.hits.iter().map(|h| h.offset).collect::<Vec<_>>(),
+        vec![10, 1_200]
+    );
+    assert_eq!(state.suppressed_spans, vec![(10, 500), (1_200, 1_900)]);
+}
+
+/// Over a source longer than the checkpoint interval, the second line
+/// holds only the hits found after the first: the checkpoint grows with
+/// the hits, not with hits times chunks.
+#[test]
+fn scan_checkpoint_lines_hold_only_new_hits() {
+    let (case_dir, source, _) = resume_fixture("incremental-scan");
+    // Checkpoint every 2 chunks over 3: one mid-scan line, one final.
+    let rules = super::ScanRules {
+        checkpoint_chunks: 2,
+        ..Default::default()
+    };
+    let chunks = rules.checkpoint_chunks + 1;
+    let mut content = vec![0u8; chunks * super::CHUNK_SIZE];
+    let ftyp = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
+    let mut planted = Vec::new();
+    for n in 0..10usize {
+        let early = 4_096 + n * 65_536;
+        let late = (chunks - 1) * super::CHUNK_SIZE + 4_096 + n * 65_536;
+        content[early..early + ftyp.len()].copy_from_slice(ftyp);
+        content[late..late + ftyp.len()].copy_from_slice(ftyp);
+        planted.push(early as u64);
+        planted.push(late as u64);
+    }
+    fs::write(&source, &content).unwrap();
+    let path = case_dir.join("db/carve-progress.jsonl");
+    let mut checkpoint = RunCheckpoint::begin(&path, "carve-file", "fp", ResumeMode::Auto).unwrap();
+    let (hits, scanned_to, _) = super::scan_signatures(
+        &source,
+        super::ScanWindow {
+            start: 0,
+            resume: 0,
+            end: content.len() as u64,
+        },
+        Vec::new(),
+        super::ScanSuppress::default(),
+        &rules,
+        &mut checkpoint,
+        None,
+    )
+    .unwrap();
+    assert_eq!(scanned_to, content.len() as u64);
+    planted.sort_unstable();
+    assert_eq!(hits.iter().map(|h| h.offset).collect::<Vec<_>>(), planted);
+    let text = fs::read_to_string(&path).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    let new_hits = |line: &serde_json::Value| line["scan"]["new_hits"].as_array().unwrap().len();
+    assert_eq!(new_hits(&lines[0]), 10);
+    assert_eq!(new_hits(&lines[1]), 10);
+    // Resuming from the checkpoint restores every hit.
+    drop(checkpoint);
+    let resumed = RunCheckpoint::begin(&path, "carve-file", "fp", ResumeMode::Auto).unwrap();
+    let state = super::load_carve_checkpoint(&resumed).unwrap();
+    assert_eq!(state.hits.len(), 20);
+    assert_eq!(state.scan_offset, content.len() as u64);
+    resumed.finish().unwrap();
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+/// A candidate's extent runs to the next container hit, skipping
+/// fragment anchors and hits nested inside its own RIFF span.
+#[test]
+fn next_bounds_skip_fragments_and_own_nested_hits() {
+    let mut hits = vec![
+        hit(0, "riff-avi"),
+        hit(50, "h264-annexb"),
+        hit(100, "mp4-ftyp"),
+        hit(200, "mp4-ftyp"),
+        hit(250, "jpeg"),
+    ];
+    hits[2].nested_in = Some(0);
+    assert_eq!(
+        super::next_bounds(&hits, 1_000),
+        vec![200, 100, 200, 1_000, 1_000]
+    );
 }
 
 #[test]

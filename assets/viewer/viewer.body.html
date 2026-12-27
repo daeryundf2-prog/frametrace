@@ -13,38 +13,42 @@
   </header>
   <div class="topbar" role="search" aria-label="증거 검색과 필터" data-i18n-aria-label="layout.searchLabel">
     <button id="btnRail" type="button" class="quiet icon" aria-expanded="true" aria-controls="leftRail" aria-label="필터 패널 접기/펼치기 (Ctrl+B)" data-i18n-aria-label="layout.railToggle" title="필터 패널 접기/펼치기 (Ctrl+B)" data-i18n-title="layout.railToggle"><svg class="ic" aria-hidden="true"><use href="#i-menu"/></svg></button>
-    <input id="query" type="search" placeholder="경로, ID, 파서, 해시 검색" data-i18n-placeholder="search.placeholder" aria-label="검색" data-i18n-aria-label="layout.search">
-    <select id="kind" title="출처" data-i18n-title="filter.kind" aria-label="출처" data-i18n-aria-label="filter.kind">
-      <option value="" data-i18n="filter.kind.all">전체 출처</option>
-      <option value="video" data-i18n="filter.kind.video">원본 (논리 파일)</option>
-      <option value="carved" data-i18n="filter.kind.carved">카빙 후보</option>
-      <option value="filesystem" data-i18n="filter.kind.filesystem">파일시스템 복구</option>
-      <option value="candidate" data-i18n="filter.kind.candidate">삭제 영상 후보 (복구 전)</option>
-      <option value="joined" data-i18n="filter.kind.joined">이어붙인 영상</option>
-      <option value="repaired" data-i18n="filter.kind.repaired">복원본 (파생)</option>
-    </select>
-    <select id="status" title="검증 상태" data-i18n-title="filter.status" aria-label="검증 상태" data-i18n-aria-label="filter.status">
-      <option value="" data-i18n="filter.status.all">전체 검증 상태</option>
-      <option value="ffprobe-video-stream-confirmed" data-i18n="status.verified">검증됨</option>
-      <option value="validation-failed" data-i18n="status.failed">검증 실패</option>
-      <option value="candidate-unvalidated" data-i18n="status.candidate">미검증 후보</option>
-      <option value="duplicate-candidate" data-i18n="status.duplicate">중복 후보</option>
-    </select>
+    <input id="query" type="search" placeholder="경로, 해시, 시각(14:32) 검색" data-i18n-placeholder="search.placeholder" aria-label="검색" data-i18n-aria-label="layout.search">
+    <span class="query-hint" id="queryHint" role="status" data-i18n="incident.hint" hidden>Enter: 이 시각의 영상으로 이동</span>
     <div class="menu menu-down menu-filters">
       <button id="btnMoreFilters" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="filtersExtra" data-i18n-title="tip.moreFilters" title="정렬, 그룹화, 페이지 크기, 기간 필터"><span data-i18n="menu.filters">정렬·표시</span><svg class="ic" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
       <div class="filters filters-extra" id="filtersExtra" hidden role="group" aria-label="정렬·표시" data-i18n-aria-label="layout.sortDisplay">
         <div class="fx-row">
           <span class="fx-label" data-i18n="layout.density">카드 밀도</span>
           <div class="seg density-seg" role="group" aria-label="카드 밀도" data-i18n-aria-label="layout.density">
-            <button id="btnDensityComfortable" type="button" data-density="comfortable" aria-pressed="true" data-i18n="layout.comfortable">넉넉</button>
+            <button id="btnDensityList" type="button" data-density="list" aria-pressed="true" data-i18n="layout.list">목록</button>
+            <button id="btnDensityComfortable" type="button" data-density="comfortable" aria-pressed="false" data-i18n="layout.comfortable">넉넉</button>
             <button id="btnDensityCompact" type="button" data-density="compact" aria-pressed="false" data-i18n="layout.compact">촘촘</button>
           </div>
         </div>
         <div class="fx-row">
+          <select id="kind" title="출처" data-i18n-title="filter.kind" aria-label="출처" data-i18n-aria-label="filter.kind">
+            <option value="" data-i18n="filter.kind.all">전체 출처</option>
+            <option value="video" data-i18n="filter.kind.video">원본 (논리 파일)</option>
+            <option value="carved" data-i18n="filter.kind.carved">카빙 후보</option>
+            <option value="filesystem" data-i18n="filter.kind.filesystem">파일시스템 복구</option>
+            <option value="candidate" data-i18n="filter.kind.candidate">삭제 영상 후보 (복구 전)</option>
+            <option value="joined" data-i18n="filter.kind.joined">이어붙인 영상</option>
+            <option value="repaired" data-i18n="filter.kind.repaired">복원본 (파생)</option>
+          </select>
+          <select id="status" title="검증 상태" data-i18n-title="filter.status" aria-label="검증 상태" data-i18n-aria-label="filter.status">
+            <option value="" data-i18n="filter.status.all">전체 검증 상태</option>
+            <option value="ffprobe-video-stream-confirmed" data-i18n="status.verified">검증됨</option>
+            <option value="validation-failed" data-i18n="status.failed">검증 실패</option>
+            <option value="candidate-unvalidated" data-i18n="status.candidate">미검증 후보</option>
+            <option value="duplicate-candidate" data-i18n="status.duplicate">중복 후보</option>
+          </select>
+        </div>
+        <div class="fx-row">
           <select id="sortBy" title="정렬" data-i18n-title="filter.sort" aria-label="정렬" data-i18n-aria-label="filter.sort">
+            <option value="time-asc" data-i18n="filter.sort.timeAsc">시간 오래된순</option>
             <option value="id" data-i18n="filter.sort.id">기본 (ID순)</option>
             <option value="time-desc" data-i18n="filter.sort.timeDesc">시간 최신순</option>
-            <option value="time-asc" data-i18n="filter.sort.timeAsc">시간 오래된순</option>
             <option value="name" data-i18n="filter.sort.name">이름순</option>
             <option value="size-desc" data-i18n="filter.sort.sizeDesc">크기순</option>
           </select>
@@ -133,10 +137,10 @@
           <span id="gridLive" class="sr-only" role="status" aria-live="polite"></span>
         </div>
       </section>
-      <div class="vsplitter" id="vsplitter" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="mainArea" aria-valuemin="28" aria-valuemax="72" aria-valuenow="60" aria-label="목록/뷰어 폭 조절 (←/→)" data-i18n-aria-label="layout.splitV" title="드래그: 목록/뷰어 폭 조절 / 더블클릭: 기본값" data-i18n-title="split.v"></div>
+      <div class="vsplitter" id="vsplitter" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="mainArea" aria-valuemin="14" aria-valuemax="72" aria-valuenow="60" aria-label="목록/뷰어 폭 조절 (←/→)" data-i18n-aria-label="layout.splitV" title="드래그: 목록/뷰어 폭 조절 / 더블클릭: 기본값" data-i18n-title="split.v"></div>
       <section class="media" aria-label="미리보기" data-i18n-aria-label="layout.preview">
       <div class="player">
-        <div class="media-title"><h2 id="mediaTitle">-</h2><span id="mediaStatus" class="badge">-</span></div>
+        <div class="media-title"><h2 id="mediaTitle">-</h2><span id="playheadClock" class="muted num" data-i18n-title="incident.clockTip" title="파일 이름에 적힌 기기 시각에 재생 위치를 더한 값입니다 — 기기 시계의 정확성은 확인되지 않았습니다" hidden></span><span id="mediaStatus" class="badge">-</span><button id="btnDetails" type="button" class="toggle" aria-expanded="false" aria-controls="detailsPane" data-i18n-title="tip.details" title="영상 옆에 상세 정보와 메모를 엽니다"><span data-i18n="layout.detailTabs">상세 정보</span></button></div>
         <div class="media-stage" id="mediaStage" tabindex="0" role="region" aria-label="영상" data-i18n-aria-label="layout.stage"></div>
         <div class="media-toolbar" id="mediaToolbar" data-region="mediaToolbar" role="toolbar" aria-label="영상 도구" data-i18n-aria-label="tb.label">
           <div class="tb-row tb-transport">
@@ -162,37 +166,36 @@
             </span>
             <span class="muted tb-range" id="rangeLabel" data-i18n-title="tb.rangeTip" title="표시한 구간 (IN ~ OUT)"></span>
             <span class="tb-spacer"></span>
-            <div class="menu tb-more" id="tbMore" hidden>
-              <button id="btnMoreTools" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="moreToolsList" data-i18n-title="tb.moreTip" title="영상 새 창, 듀얼 재생, 저장, 캡처, 내보내기, 프록시, 크기 설정"><span data-i18n="tb.more">더보기</span><svg class="ic" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
-              <div class="menu-list menu-fixed" id="moreToolsList" role="dialog" aria-label="영상 도구 더보기" data-i18n-aria-label="tb.moreLabel" hidden></div>
+            <button class="tb-main" id="btnDual" type="button" data-i18n-title="tip.dual" title="같은 이름의 다른 채널 영상(_F/_R, 전방/후방)을 나란히 동기 재생합니다"><svg class="ic" aria-hidden="true"><use href="#i-dual"/></svg><span data-i18n="toolbar.dual">듀얼 재생</span></button>
+            <button class="tb-main" id="btnCaptureFrame" type="button" data-i18n-title="tip.captureFrame" title="현재 재생 위치의 프레임을 케이스 artifacts/captures에 JPEG로 저장합니다 — 워크스테이션 서버 필요"><svg class="ic" aria-hidden="true"><use href="#i-camera"/></svg><span data-i18n="toolbar.capture">프레임 캡처</span></button>
+            <button class="tb-main" id="btnExportClip" type="button" data-i18n-title="tip.exportClip" title="IN~OUT 구간을 MP4 클립으로 내보냅니다 — 워크스테이션 서버 필요"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span data-i18n="toolbar.clip">구간 내보내기</span></button>
+            <div class="menu tb-more" id="tbMore">
+              <button id="btnMoreTools" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="moreToolsList" data-i18n-title="tb.moreTip" title="영상 새 창, 저장, 법원용 내보내기, 프록시, 복원 시도, 크기"><span data-i18n="tb.more">더보기</span><svg class="ic" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
+              <div class="menu-list menu-fixed" id="moreToolsList" role="dialog" aria-label="영상 도구 더보기" data-i18n-aria-label="tb.moreLabel" hidden>
+                  <button id="btnPopPlayer" type="button" data-i18n-title="tip.popPlayer" title="현재 영상을 별도 창으로 엽니다 — 마크·태그·자동 넘김 지원"><svg class="ic" aria-hidden="true"><use href="#i-popout"/></svg><span data-i18n="toolbar.popPlayer">영상 새 창</span></button>
+                  <button id="btnDownloadFile" type="button" data-i18n-title="tip.downloadFile" title="현재 영상의 원본 파일을 그대로 내려받습니다 — 워크스테이션 서버 필요"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="toolbar.download">저장</span></button>
+                  <button id="btnExportClipBurn" type="button" data-i18n-title="tip.exportClipBurn" title="타임코드·케이스ID·해시·호증표를 화면에 새긴 법원 제출용 클립입니다 — 서버 필요"><svg class="ic" aria-hidden="true"><use href="#i-court"/></svg><span data-i18n="toolbar.clipBurn">법원용 내보내기</span></button>
+                  <button id="btnProxy" type="button" data-i18n-title="tip.proxy" title="원본이 무거우면 검토용 저용량 프록시로 재생합니다 (없으면 생성 — 서버 필요)"><svg class="ic" aria-hidden="true"><use href="#i-proxy"/></svg><span data-i18n="toolbar.proxy">프록시 재생</span></button>
+                  <button id="btnRepair" type="button" data-i18n-title="tip.repair" title="재생되지 않는 영상(moov 없는 MP4, 색인이 깨진 AVI)의 재생 가능한 복원본을 별도 파일로 만듭니다 — 원본은 그대로, 서버 필요"><svg class="ic" aria-hidden="true"><use href="#i-proxy"/></svg><span data-i18n="toolbar.repair">복원 시도</span></button>
+                  <span class="tb-size" role="group" aria-labelledby="videoSizeLabel">
+                    <span class="muted" id="videoSizeLabel" data-i18n="media.size">크기</span>
+                    <select id="videoMode" aria-labelledby="videoSizeLabel">
+                      <option value="fit" data-i18n="media.fit">맞춤</option>
+                      <option value="50">50%</option>
+                      <option value="100">100%</option>
+                      <option value="200">200%</option>
+                      <option value="custom" data-i18n="media.custom">사용자 지정</option>
+                    </select>
+                    <input id="videoZoom" type="range" min="30" max="300" value="100" step="5" title="확대/축소" aria-label="확대/축소" data-i18n-title="media.zoom" data-i18n-aria-label="media.zoom">
+                  </span>
+                  <span class="muted" id="metricVideos"></span>
+              </div>
             </div>
           </div>
-          <div class="tb-row tb-tools" id="toolsRow">
-            <button id="btnPopPlayer" type="button" data-i18n-title="tip.popPlayer" title="현재 영상을 별도 창으로 엽니다 — 마크·태그·자동 넘김 지원"><svg class="ic" aria-hidden="true"><use href="#i-popout"/></svg><span data-i18n="toolbar.popPlayer">영상 새 창</span></button>
-            <button id="btnDual" type="button" data-i18n-title="tip.dual" title="같은 이름의 다른 채널 영상(_F/_R, 전방/후방)을 나란히 동기 재생합니다"><svg class="ic" aria-hidden="true"><use href="#i-dual"/></svg><span data-i18n="toolbar.dual">듀얼 재생</span></button>
-            <button id="btnDownloadFile" type="button" data-i18n-title="tip.downloadFile" title="현재 영상의 원본 파일을 그대로 내려받습니다 — 워크스테이션 서버 필요"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="toolbar.download">저장</span></button>
-            <button id="btnCaptureFrame" type="button" data-i18n-title="tip.captureFrame" title="현재 재생 위치의 프레임을 케이스 artifacts/captures에 JPEG로 저장합니다 — 워크스테이션 서버 필요"><svg class="ic" aria-hidden="true"><use href="#i-camera"/></svg><span data-i18n="toolbar.capture">프레임 캡처</span></button>
-            <button id="btnExportClip" type="button" data-i18n-title="tip.exportClip" title="IN~OUT 구간을 MP4 클립으로 내보냅니다 — 워크스테이션 서버 필요"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span data-i18n="toolbar.clip">구간 내보내기</span></button>
-            <button id="btnExportClipBurn" type="button" data-i18n-title="tip.exportClipBurn" title="타임코드·케이스ID·해시·호증표를 화면에 새긴 법원 제출용 클립입니다 — 서버 필요"><svg class="ic" aria-hidden="true"><use href="#i-court"/></svg><span data-i18n="toolbar.clipBurn">법원용 내보내기</span></button>
-            <button id="btnProxy" type="button" data-i18n-title="tip.proxy" title="원본이 무거우면 검토용 저용량 프록시로 재생합니다 (없으면 생성 — 서버 필요)"><svg class="ic" aria-hidden="true"><use href="#i-proxy"/></svg><span data-i18n="toolbar.proxy">프록시 재생</span></button>
-            <button id="btnRepair" type="button" data-i18n-title="tip.repair" title="재생되지 않는 영상(moov 없는 MP4, 색인이 깨진 AVI)의 재생 가능한 복원본을 별도 파일로 만듭니다 — 원본은 그대로, 서버 필요"><svg class="ic" aria-hidden="true"><use href="#i-proxy"/></svg><span data-i18n="toolbar.repair">복원 시도</span></button>
-            <span class="tb-size" role="group" aria-labelledby="videoSizeLabel">
-              <span class="muted" id="videoSizeLabel" data-i18n="media.size">크기</span>
-              <select id="videoMode" aria-labelledby="videoSizeLabel">
-                <option value="fit" data-i18n="media.fit">맞춤</option>
-                <option value="50">50%</option>
-                <option value="100">100%</option>
-                <option value="200">200%</option>
-                <option value="custom" data-i18n="media.custom">사용자 지정</option>
-              </select>
-              <input id="videoZoom" type="range" min="30" max="300" value="100" step="5" title="확대/축소" aria-label="확대/축소" data-i18n-title="media.zoom" data-i18n-aria-label="media.zoom">
-            </span>
-            <span class="muted" id="metricVideos"></span>
-          </div>
         </div>
+        <div class="note-row" id="noteRow"></div>
       </div>
-      <div class="hsplitter" id="hsplitter" role="separator" tabindex="0" aria-orientation="horizontal" aria-valuemin="160" aria-valuemax="1200" aria-valuenow="360" aria-label="영상 높이 조절 (↑/↓)" data-i18n-aria-label="layout.splitH" title="드래그: 영상 높이 조절 / 더블클릭: 기본값" data-i18n-title="split.h"></div>
-      <section class="mini-info" aria-labelledby="detailsTitle">
+      <section class="mini-info" id="detailsPane" aria-labelledby="detailsTitle">
         <div class="details-head">
           <h2 class="panel-title" id="detailsTitle" data-i18n="panel.selected">선택 증거</h2>
           <div id="detailBadges"></div>
@@ -260,6 +263,7 @@
           <button id="btnDownloadFiles" type="button" role="menuitem" data-i18n-title="tip.dlFiles" title="선택한 원본 파일을 그대로 내려받습니다 — 브라우저가 다중 다운로드 허용을 물을 수 있습니다. 워크스테이션 서버 필요" data-i18n="export.files">선택 파일 다운로드</button>
           <button id="btnExportSelected" type="button" role="menuitem" data-i18n-title="tip.pkgSel" title="선택 항목을 케이스 exports 폴더에 해시 매니페스트와 함께 복사합니다 — 워크스테이션 서버 필요" data-i18n="export.selected">선별 자료 묶기</button>
           <button id="btnTranscodeQueue" type="button" role="menuitem" data-i18n-title="tip.transcode" title="브라우저에서 재생되지 않는 독점 포맷(DAV/NOV/AVE 등)을 H.264 프록시로 일괄 변환합니다 — 선택 없으면 전체 후보, 서버 필요" data-i18n="export.transcode">미재생 포맷 프록시 큐</button>
+          <button id="btnExportRanges" type="button" role="menuitem" data-i18n-title="ranges.none" title="IN/OUT 구간을 지정한 영상이 없습니다 (i / o 키)" disabled>구간 지정 영상 모두 내보내기</button>
           <button id="btnJoinSelected" type="button" role="menuitem" data-i18n-title="join.needTwo" title="영상을 2개 이상 선택하십시오" data-i18n="export.join" disabled>선택 영상 이어붙이기…</button>
           <div class="menu-sec" role="presentation" data-i18n="export.grpReports">목록 · 리포트</div>
           <button id="btnDownloadCsv" type="button" role="menuitem" data-i18n-title="tip.csv" title="선택 항목의 메타데이터를 Excel용 CSV로 내려받습니다" data-i18n="export.csv">선별 CSV</button>
@@ -287,6 +291,7 @@
           <tr><td><code>enter</code></td><td data-i18n="sc.preview">현재 증거 미리보기</td></tr>
           <tr><td><code>1</code> / <code>2</code> / <code>3</code></td><td data-i18n="sc.mark">현재 증거 판독 완료 / 중요 / 검증 대기 (다음으로 이동)</td></tr>
           <tr><td><code>0</code></td><td data-i18n="sc.unmarkKeep">현재 증거 마크 해제 (메모는 유지)</td></tr>
+          <tr><td><code>m</code></td><td data-i18n="sc.note">현재 증거의 메모 쓰기 (esc로 돌아가기)</td></tr>
           <tr><td><code>ctrl+z</code> / <code>ctrl+y</code></td><td data-i18n="sc.undo">실행 취소 / 다시 실행 (마크·태그·구간)</td></tr>
           <tr><td><code>ctrl+a</code></td><td data-i18n="sc.selAll">필터 결과 전체 선택</td></tr>
           <tr><td><code>ctrl+d</code></td><td data-i18n="sc.clear">선택 해제</td></tr>

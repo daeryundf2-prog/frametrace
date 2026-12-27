@@ -18,8 +18,8 @@ const HT_STR = {
     req: "{label} 없음 — 필수",
     opt: "{label} 없음",
     "why.ffmpeg": "영상 검증·재생 준비에 필요",
-    "why.ewf": "E01 이미지에 필요",
-    "why.tsk": "삭제 파일 조사에 필요",
+    "why.ewf": "E01을 raw로 추출할 때만 필요",
+    "why.tsk": "NTFS 이미지를 조사할 때만 필요",
     install: "설치",
     installAria: "{label} 설치",
     installing: "설치 중…",
@@ -88,8 +88,8 @@ const HT_STR = {
     req: "{label} missing — required",
     opt: "{label} missing",
     "why.ffmpeg": "Needed to verify and prepare videos",
-    "why.ewf": "Needed for E01 images",
-    "why.tsk": "Needed for deleted-file analysis",
+    "why.ewf": "Only needed to export an E01 to raw",
+    "why.tsk": "Only needed for NTFS images",
     install: "Install",
     installAria: "Install {label}",
     installing: "Installing…",
@@ -509,6 +509,12 @@ function htRenderPanel() {
   const title = $("hToolsPanelTitle");
   if (title && title.textContent !== htT("title", null, loc)) title.textContent = htT("title", null, loc);
   htWrite(list, rows.map(m => htRowHtml(m, loc)).join(""));
+  // Folded to the names while nothing in it needs the examiner: a missing
+  // required tool, a running install or its result opens it by itself.
+  $("hToolsSummary").textContent = rows.map(m => m.text).join(" · ");
+  const urgent = rows.some(m => m.level !== "info" || m.progress);
+  if (urgent && !HT.urgent) $("hToolsMore").open = true;
+  HT.urgent = urgent;
 }
 function htRenderPrompt() {
   const pr = HT.prompt;

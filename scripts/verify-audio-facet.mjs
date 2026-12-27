@@ -128,6 +128,12 @@ try {
   page.on('pageerror', (e) => errors.push(String(e)));
   await page.goto(base);
   await page.waitForSelector('.card');
+  await page.locator('#btnRail').click(); // the filters start folded
+  const pickKind = async (value) => {
+    await page.locator('#btnMoreFilters').click();
+    await page.selectOption('#kind', value);
+    await page.locator('#kind').press('Escape');
+  };
 
   // 1. icons + labels
   const flags = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('.card[data-id]')].map((c) => {
@@ -185,11 +191,11 @@ try {
   check('facet tree has the 소리 section after 날짜', JSON.stringify(sections) === JSON.stringify(['폴더 구조 (디렉터리)', '녹화 유형', '출처', '날짜', '소리']), JSON.stringify(sections));
   const f0 = await audioFacet();
   check('소리 values in fixed order with counts', JSON.stringify(f0.map((x) => x.slice(0, 2))) === JSON.stringify([['', null], ['sound', '1'], ['silent', '1'], ['none', '1'], ['unknown', '6']]), JSON.stringify(f0));
-  await page.selectOption('#kind', 'carved');
+  await pickKind('carved');
   await page.waitForTimeout(150);
   const f1 = await audioFacet();
   check('another facet (출처=카빙) changes the 소리 counts', JSON.stringify(f1.map((x) => x[1])) === JSON.stringify([null, '0', '0', '0', '1']), JSON.stringify(f1));
-  await page.selectOption('#kind', '');
+  await pickKind('');
   await page.waitForTimeout(150);
   await page.locator('#facetTree .tree-item[data-facet="audio"][data-key="sound"]').click();
   await page.waitForTimeout(150);
@@ -317,7 +323,7 @@ try {
   check('joined record lists its sources in the 검증 list', !!jval && jval.head === '이어붙인 원본 2개' && JSON.stringify(jval.items) === JSON.stringify(['vid_sound', 'vid_silent']), JSON.stringify(jval));
   const jsha = await page.evaluate(() => [...document.querySelectorAll('#metaList dt')].find((d) => d.textContent === 'SHA-256')?.nextElementSibling.textContent);
   check('joined record carries the output SHA-256', jsha === 'c'.repeat(64), String(jsha));
-  await page.selectOption('#kind', 'joined');
+  await pickKind('joined');
   await page.waitForTimeout(150);
   check('출처 filter "이어붙인 영상" shows only the derived record', (await page.locator('.card[data-id]').count()) === 1);
   check('join menu item is shown on a served page', await page.evaluate(() => !document.getElementById('btnJoinSelected').hidden));

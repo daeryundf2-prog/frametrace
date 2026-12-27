@@ -33,6 +33,14 @@ const CASE_JOBS = {
     url: () => "/api/recover-deleted",
     confirm: null,
   },
+  // The same for a memory card Windows lets only an administrator read:
+  // Windows asks for the approval (83-cards.js offers it).
+  recoverAdmin: {
+    serverKind: "recover-deleted",
+    title: "삭제 영상 찾기",
+    url: () => "/api/recover-deleted?admin=1",
+    confirm: null,
+  },
   carve: {
     serverKind: "carve",
     title: "이미지 카빙",
@@ -91,9 +99,9 @@ function jobsSheetHtml() {
     <h3>클립 내보내기</h3>
     <ul class="h-clips" id="jobsClipList"></ul>
   </section>
-  <section class="h-job-sec h-job-logsec" aria-label="로그">
+  <details class="h-job-sec h-job-logsec" id="jobsLog">
+    <summary><svg class="ic h-caret" aria-hidden="true"><use href="#i-chevron-right"/></svg>자세한 로그</summary>
     <div class="h-job-secrow">
-      <h3>로그</h3>
       <span class="h-job-logtools">
         <button type="button" id="btnLogBottom" class="quiet" hidden title="로그 맨 아래로 이동하고 자동 스크롤을 다시 켭니다">${IC("chevron-down")}최신으로</button>
         <button type="button" id="btnCopyLog" class="quiet" title="현재까지의 로그를 클립보드로 복사합니다">${IC("copy")}복사</button>
@@ -101,7 +109,7 @@ function jobsSheetHtml() {
       </span>
     </div>
     <pre class="h-job-log" id="log" tabindex="0" aria-label="분석 로그 (스크롤 가능)"></pre>
-  </section>
+  </details>
 </div>
 <div class="h-sheet-foot h-job-foot" id="jobsFoot">
   <button type="button" id="btnJobReload" class="primary" hidden>새 데이터 반영</button>
@@ -137,7 +145,7 @@ function setCaseToolsVisible(on) {
   if (sec) sec.hidden = !on;
 }
 const CASE_JOB_TITLES = {
-  btnRecoverDeleted: "조사된 이미지에서 삭제된 영상 후보를 복구한 뒤 뷰어를 갱신합니다",
+  btnRecoverDeleted: "이미지나 메모리카드에서 삭제된 영상을 찾아 뷰어에 표시합니다",
   btnCarve: "export된 raw 이미지에서 영상 시그니처를 카빙합니다 (E01 전체 export 분석 필요)",
 };
 // Whether a case job (or anything the server refuses one beside) runs:
@@ -251,6 +259,7 @@ async function runCaseJob(kind) {
   if (caseJob !== job || job.outcome) return job;
   job.posting = false;
   if (!res.ok) {
+    if (res.needs_admin) hcAdminLater = ""; // the offer comes back (83-cards.js)
     await finishCaseJob(job, job.cancel ? "cancelled" : "failed", res.error || "알 수 없는 오류");
     return job;
   }
@@ -569,6 +578,9 @@ $("btnSaveLog").addEventListener("click", () => {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
+$("jobsLog").addEventListener("toggle", () => {
+  if ($("jobsLog").open) $("btnLogBottom").click(); // the newest lines tell the story
+});
 $("log").addEventListener("scroll", () => {
   if (logAtBottom($("log"))) $("btnLogBottom").hidden = true;
 });
@@ -713,7 +725,8 @@ function renderJobsSheet() {
     let html = "";
     if (pv.state === "failed" || (pv.state === "stopped" && p.error)) html = errorHtml(p.error);
     else if (cj && cj.outcome === "failed") html = rawMismatchError(cj.message) ? errorHtml(cj.message) : `<div>오류: ${esc(cj.message)}</div>`;
-    jobsErrWrite(err, html);
+    // A new failure: the log says what happened before it.
+    if (jobsErrWrite(err, html) && html) $("jobsLog").open = true;
     err.hidden = !html;
   }
 
