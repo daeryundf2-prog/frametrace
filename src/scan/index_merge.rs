@@ -250,14 +250,24 @@ pub(super) fn load_existing_record_lines(
     case_dir: &Path,
 ) -> Result<Vec<IndexedRecordLine>, String> {
     let path = case_dir.join("db/videos.jsonl");
-    let text = match read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+    let lines = match read_to_string(&path) {
+        Ok(text) => json_record_lines(&text),
+        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
+    };
+    // A missing or empty compatibility file does not imply an empty case.
+    // Keep the primary index's facts and other sources on a partial rescan.
+    let (path, lines) = if lines.is_empty() {
+        (
+            case_db::case_db_path(case_dir),
+            case_db::load_video_record_lines(case_dir)?,
+        )
+    } else {
+        (path, lines)
     };
 
     let mut records = Vec::new();
-    for (line_index, line) in json_record_lines(&text).into_iter().enumerate() {
+    for (line_index, line) in lines.into_iter().enumerate() {
         let line = line.trim();
         let record: VideoRecord = serde_json::from_str(line).map_err(|err| {
             format!(

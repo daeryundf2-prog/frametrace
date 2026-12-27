@@ -348,7 +348,6 @@ pub fn validate_batch(
         }
     }
     let replayed_done = done.len();
-    let mut replayed_computed = 0usize;
 
     // Compute phase runs in parallel (per-file SHA-256 + ffprobe dominate the
     // runtime); validation log appends then happen sequentially so the hash
@@ -360,8 +359,13 @@ pub fn validate_batch(
     let options = ValidationOptions::default();
     let items = &selection.items;
     let pending: Vec<usize> = (0..items.len())
-        .filter(|index| !done.contains_key(index) && !computed.contains_key(index))
+        .filter(|index| !done.contains_key(index))
         .collect();
+    // A pending result is reused only for the file it describes: a
+    // replacement can keep the size and mtime, so the sweep re-hashes it.
+    let reused_computed = std::sync::atomic::AtomicUsize::new(0);
+    let computed = &computed;
+    let reused_computed_ref = &reused_computed;
     let slots: std::sync::Mutex<Vec<Option<Result<crate::validation::ValidationResult, String>>>> =
         std::sync::Mutex::new((0..items.len()).map(|_| None).collect());
     let next_index = std::sync::atomic::AtomicUsize::new(0);
@@ -388,6 +392,20 @@ pub fn validate_batch(
                         break;
                     };
                     let item = &items[index];
+                    let reusable = computed.get(&index).filter(|result| {
+                        result.selector == item.selector
+                            && validation::checkpoint_target_is_current(
+                                case_dir,
+                                &result.selector,
+                                &result.target_path,
+                                &result.target_sha256,
+                            )
+                    });
+                    if let Some(result) = reusable {
+                        reused_computed_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        lock_or_recover(slots)[index] = Some(Ok(result.clone()));
+                        continue;
+                    }
                     let outcome = crate::validation::compute_validation(
                         case_dir,
                         &item.selector,
@@ -435,15 +453,9 @@ pub fn validate_batch(
             outcomes.push(outcome);
             continue;
         }
-        let computed_result = match computed.remove(&index) {
-            Some(result) => {
-                replayed_computed += 1;
-                Ok(result)
-            }
-            None => results[index]
-                .take()
-                .unwrap_or_else(|| Err("validation worker lost its result".to_string())),
-        };
+        let computed_result = results[index]
+            .take()
+            .unwrap_or_else(|| Err("validation worker lost its result".to_string()));
         let outcome = match computed_result {
             Ok(result) => match validation::append_validation_log(case_dir, &result, &options) {
                 Ok(()) => {
@@ -489,6 +501,7 @@ pub fn validate_batch(
         outcomes.push(outcome);
     }
 
+    let replayed_computed = reused_computed.into_inner();
     let ok = outcomes.iter().filter(|o| o.status == "ok").count();
     let failed = outcomes.iter().filter(|o| o.status == "failed").count();
     if replayed_done > 0 || replayed_computed > 0 {
