@@ -643,6 +643,32 @@ fn case_snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[test]
+fn export_batch_skips_recovery_items_from_viewer_selections() {
+    let root = unique_temp_dir("export-recovery");
+    let case = root.join("case");
+    assert_success(&run(&["init-case", path(&case)]));
+    let selection = root.join("selection.json");
+    fs::write(
+        &selection,
+        r#"{"schema_version":1,"items":[
+            {"selector":"fls:42","kind":"candidate","action":"recover"},
+            {"selector":"fls:43","kind":"filesystem","action":"extract"},
+            {"selector":"fls:44","kind":"candidate"}
+        ]}"#,
+    )
+    .unwrap();
+    let result = run(&["export-batch", path(&case), path(&selection)]);
+    assert_success(&result);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(stdout.contains("failed: 0"), "{stdout}");
+    for item in ["fls:42 (recover)", "fls:43 (extract)", "fls:44 (recover)"] {
+        assert!(stdout.contains(&format!("[skipped] {item}")), "{stdout}");
+    }
+    assert!(stdout.contains("use recover-batch"), "{stdout}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn case_binding_rejects_cross_case_imports_before_side_effects() {
     let root = unique_temp_dir("cli-case-binding");
     let case_dir = root.join("case");
