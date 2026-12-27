@@ -1143,7 +1143,7 @@ function recoveryName(row) {
   const former = Array.isArray(row.former_files) && row.former_files[0]?.card_path;
   if (former) return tf("rec.name.former", { file: base(former), kind });
   if (row.stream === "allocated-tails" && row.card_path) return tf("rec.name.tail", { file: base(row.card_path) });
-  const offset = Number(row.image_offset);
+  const offset = row.image_offset == null ? NaN : Number(row.image_offset);
   return Number.isFinite(offset) ? tf("rec.name.at", { kind, at: fmtBytes(offset) }) : (row.name || row.id);
 }
 function recoveryRecord(row) {

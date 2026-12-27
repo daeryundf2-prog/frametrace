@@ -228,6 +228,9 @@ struct Pending {
 struct WalkState {
     stack: Vec<Pending>,
     visited: HashSet<u32>,
+    /// Clusters of every directory on `stack` or walked: many entries can
+    /// name one directory, which is then read and held once.
+    queued: HashSet<u32>,
     parsed_entries: usize,
     depth_limited: bool,
     entry_limited: bool,
@@ -738,7 +741,8 @@ impl EntryParser {
         let times = EntryTimes {
             created: fat_date_time(le16(&entry, 16), le16(&entry, 14)),
             modified: fat_date_time(le16(&entry, 24), le16(&entry, 22)),
-            accessed: fat_date_time(le16(&entry, 18), 0),
+            // FAT32 records the day of the last access only.
+            accessed: fat_date_time(le16(&entry, 18), 0).map(|stamp| stamp[..10].to_string()),
         };
         self.out.push(RawEntry {
             name,
@@ -1438,10 +1442,14 @@ impl<R: Read + Seek> Volume<R> {
                         state.depth_limited = true;
                         continue;
                     }
-                    let child = self.directory_clusters(&entry)?;
-                    if child.is_empty() || child.iter().any(|c| state.visited.contains(c)) {
+                    if state.queued.contains(&entry.first_cluster) {
                         continue;
                     }
+                    let child = self.directory_clusters(&entry)?;
+                    if child.is_empty() || child.iter().any(|c| state.queued.contains(c)) {
+                        continue;
+                    }
+                    state.queued.extend(child.iter().copied());
                     let path = if folder.is_empty() {
                         entry.name.clone()
                     } else {
@@ -1500,6 +1508,7 @@ impl<R: Read + Seek> Volume<R> {
         let mut state = WalkState::default();
         let root = self.root_cluster;
         let root_clusters = self.chain(root, MAX_DIR_CLUSTERS)?;
+        state.queued.extend(root_clusters.iter().copied());
         state.stack.push(Pending {
             clusters: root_clusters,
             folder: String::new(),
@@ -1526,10 +1535,13 @@ impl<R: Read + Seek> Volume<R> {
         let size = entry
             .valid_data_length
             .map_or(entry.size, |valid| valid.min(entry.size));
-        let total = size.div_ceil(self.cluster_bytes);
+        // Bounded by the image before anything is allocated: exFAT sizes are
+        // 64-bit, and a damaged one can claim billions of clusters.
+        let total = size.div_ceil(self.cluster_bytes).min(self.cluster_count);
         let clusters: Vec<u32> = if entry.no_fat_chain {
             (0..total)
                 .map_while(|i| u32::try_from(u64::from(entry.first_cluster) + i).ok())
+                .take_while(|cluster| self.cluster_offset(*cluster).is_some())
                 .collect()
         } else {
             self.chain(entry.first_cluster, total)?
@@ -1627,6 +1639,7 @@ impl<R: Read + Seek> Volume<R> {
                 }
                 scan.orphan_dirs += 1;
                 let clusters = self.free_directory_run(cluster, MAX_DIR_CLUSTERS)?;
+                state.queued.extend(clusters.iter().copied());
                 state.stack.push(Pending {
                     clusters,
                     folder: String::new(),
@@ -1768,7 +1781,9 @@ pub fn copy_runs<R: Read + Seek>(
     runs: &[(u64, u64)],
     sink: &mut dyn Write,
 ) -> Res<u64> {
-    let mut buffer = vec![0u8; 1 << 20];
+    // No larger than the copy: small reads (a chunk header) are frequent.
+    let total: u64 = runs.iter().map(|run| run.1).sum();
+    let mut buffer = vec![0u8; total.min(1 << 20) as usize];
     let mut written = 0u64;
     for &(offset, bytes) in runs {
         reader

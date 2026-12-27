@@ -590,6 +590,21 @@ impl ExfatBuilder {
         self.dirs.get_mut(&dir).expect("directory exists")
     }
 
+    /// The next file starts at `cluster` (a later recording in the place of
+    /// a deleted one).
+    pub(crate) fn rewind_to(&mut self, cluster: u32) {
+        self.next = cluster;
+    }
+
+    /// Moves a file's modification time `minutes` later (checksum kept valid).
+    pub(crate) fn modified_later(&mut self, file: &FileRef, minutes: u32) {
+        let entries = self.dirs.get_mut(&file.dir).expect("directory exists");
+        let set = &mut entries[file.index..=file.index + file.extra];
+        put32(&mut set[0], 12, EXFAT_STAMP + (minutes << 5));
+        let checksum = set_checksum(set);
+        put16(&mut set[0], 2, checksum);
+    }
+
     pub(crate) fn build(&self) -> Vec<u8> {
         let heap_sector = self.heap_sector();
         let total_sectors = heap_sector + self.clusters * (EXFAT_CLUSTER as u32 / 512);
@@ -1236,4 +1251,154 @@ fn a_deleted_folder_overwritten_by_footage_names_nothing() {
     fat.overwrite(folder, 0x41);
     let scan = scan(fat.build());
     assert!(scan.entries.is_empty(), "{:?}", scan.entries);
+}
+
+/// A live exFAT NoFatChain entry with a damaged 64-bit size: the runs stop
+/// at the image, and nothing is allocated for clusters the image does not
+/// have (2^37 bytes took seconds and hundreds of MB; u64::MAX, 16 GiB).
+#[test]
+fn a_live_exfat_size_past_the_image_reads_only_the_image() {
+    for size in [1u64 << 37, u64::MAX] {
+        let mut fs = ExfatBuilder::new(64);
+        let file = fs.add_file(3, "BIG.MP4", &mp4_bytes(7, 100), true);
+        let stream = &mut fs.entries_mut(3)[file.index + 1];
+        put64(stream, 8, size);
+        put64(stream, 24, size);
+        let mut volume = Volume::open(Cursor::new(fs.build()), 0).unwrap();
+        let big = volume
+            .list()
+            .unwrap()
+            .live
+            .into_iter()
+            .find(|e| e.name == "BIG.MP4")
+            .unwrap();
+        let started = std::time::Instant::now();
+        let runs = volume.file_runs(&big).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "size {size}: {:?}",
+            started.elapsed()
+        );
+        let read: u64 = runs.iter().map(|run| run.1).sum();
+        assert!(
+            read <= volume.cluster_count() * volume.cluster_bytes(),
+            "size {size}: {read}"
+        );
+        assert_eq!(
+            runs.first().map(|run| run.0),
+            volume.cluster_offset(file.first)
+        );
+    }
+}
+
+/// Counts the bytes a volume reads.
+struct Counting {
+    inner: Cursor<Vec<u8>>,
+    read: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl Read for Counting {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read.set(self.read.get() + n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for Counting {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+/// `n` deleted folder entries in the root that all name one free run of
+/// `m` folder-looking clusters (512-byte clusters).
+fn fat32_fanout(n: usize, m: u32) -> Vec<u8> {
+    let root_clusters = (n as u32 * 32).div_ceil(512).max(1);
+    let x = 2 + root_clusters + 1;
+    let clusters = x + m + 8;
+    let reserved = 32u32;
+    let fat_sectors = ((clusters + 2) * 4).div_ceil(512);
+    let total = reserved + fat_sectors + clusters;
+    let mut img = vec![0u8; total as usize * 512];
+    {
+        let b = &mut img[..512];
+        b[..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+        b[3..11].copy_from_slice(b"MSWIN4.1");
+        put16(b, 11, 512);
+        b[13] = 1;
+        put16(b, 14, reserved as u16);
+        b[16] = 1;
+        b[21] = 0xF8;
+        put32(b, 32, total);
+        put32(b, 36, fat_sectors);
+        put32(b, 44, 2);
+        b[82..90].copy_from_slice(b"FAT32   ");
+        b[510] = 0x55;
+        b[511] = 0xAA;
+    }
+    let fat = reserved as usize * 512;
+    let mut set_fat = |c: u32, v: u32| put32(&mut img, fat + c as usize * 4, v);
+    set_fat(0, 0x0FFF_FFF8);
+    set_fat(1, 0x0FFF_FFFF);
+    for c in 2..2 + root_clusters {
+        set_fat(
+            c,
+            if c + 1 == 2 + root_clusters {
+                0x0FFF_FFFF
+            } else {
+                c + 1
+            },
+        );
+    }
+    let heap = (reserved + fat_sectors) as usize * 512;
+    let at = |c: u32| heap + (c as usize - 2) * 512;
+    for i in 0..n {
+        let entry = &mut img[at(2) + i * 32..at(2) + i * 32 + 32];
+        entry[0] = 0xE5;
+        entry[1..11].copy_from_slice(b"IR        ");
+        entry[11] = 0x10;
+        put16(entry, 20, (x >> 16) as u16);
+        put16(entry, 26, (x & 0xFFFF) as u16);
+    }
+    for c in x..x + m {
+        let off = at(c);
+        img[off..off + 11].copy_from_slice(b".          ");
+        img[off + 11] = 0x10;
+        img[off + 32..off + 43].copy_from_slice(b"..         ");
+        img[off + 43] = 0x10;
+    }
+    img
+}
+
+/// Many deleted entries naming one deleted folder: it is read once, not
+/// once per entry (each re-read up to 65 536 clusters and held them).
+#[test]
+fn many_deleted_entries_naming_one_folder_read_it_once() {
+    let (n, m) = (64, 1024);
+    let read = std::rc::Rc::new(std::cell::Cell::new(0));
+    let reader = Counting {
+        inner: Cursor::new(fat32_fanout(n, m)),
+        read: read.clone(),
+    };
+    let mut volume = Volume::open(reader, 0).unwrap();
+    let opened = read.get();
+    let scan = volume.list().unwrap();
+    let walked = read.get() - opened;
+    // The run itself, twice at most (looked at, then parsed), plus the root.
+    assert!(
+        walked <= 3 * u64::from(m) * 512,
+        "{walked} bytes read for {n} entries"
+    );
+    assert!(scan.directories <= 2, "{}", scan.directories);
+}
+
+/// FAT32 keeps the day of the last access, no time of day.
+#[test]
+fn a_fat32_access_date_carries_no_time() {
+    let mut volume = open(&fat32_scenario().image);
+    let scan = volume.list().unwrap();
+    let file = scan.live.first().expect("a live file");
+    assert_eq!(file.times.accessed.as_deref(), Some(&FIXTURE_TIME[..10]));
+    assert_eq!(file.times.modified.as_deref(), Some(FIXTURE_TIME));
 }
