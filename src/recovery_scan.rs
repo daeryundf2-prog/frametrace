@@ -78,8 +78,10 @@ pub struct RecoveryCandidate {
     /// signature (an upper bound until the candidate is read out).
     pub size_bytes: u64,
     pub size_exact: bool,
-    /// Byte offset of the first data byte in the image.
-    pub image_offset: u64,
+    /// Byte offset of the first data byte in the image; `None` when the
+    /// entry's first cluster is not on the volume (the place is unknown).
+    #[serde(default)]
+    pub image_offset: Option<u64>,
     /// Unallocated: offset in the `blkls` stream (maps through the map file).
     #[serde(default)]
     pub stream_offset: Option<u64>,
@@ -576,7 +578,7 @@ fn probe_extent(
             let mut cursor = 0u64;
             let (mut moov, mut mdat) = (false, false);
             for _ in 0..64 {
-                if cursor + 8 > span {
+                if cursor.saturating_add(8) > span {
                     break;
                 }
                 let Some(head) = read(offset + cursor, 16) else {
@@ -912,7 +914,7 @@ fn add_region_candidates(
             signature: Some(hit.signature.clone()),
             size_bytes: size,
             size_exact: probed.is_some(),
-            image_offset,
+            image_offset: Some(image_offset),
             stream_offset: Some(hit.offset),
             total_units: size.div_ceil(unit),
             overwritten_units: 0,
@@ -991,7 +993,7 @@ fn add_region_candidates(
             signature: Some(run.kind.signature().to_string()),
             size_bytes: size,
             size_exact: true,
-            image_offset,
+            image_offset: Some(image_offset),
             stream_offset: Some(run.start),
             total_units: size.div_ceil(unit),
             overwritten_units: 0,
@@ -1197,6 +1199,8 @@ fn le32(bytes: &[u8], at: usize) -> u32 {
 const MAX_INDEX: u64 = 64 * 1024 * 1024;
 /// Chunks followed when a recording has no index.
 const MAX_CHAIN: usize = 1_000_000;
+/// Top-level chunks looked at for the `movi` list.
+const MAX_TOP_CHUNKS: usize = 64;
 
 /// How much of an AVI's `movi` list its recording uses.
 struct MoviUse {
@@ -1213,14 +1217,23 @@ struct MoviUse {
 /// they stop.
 fn movi_use(size: u64, read: &ReadAt<'_>) -> Option<MoviUse> {
     let mut at = 12u64;
-    let (list, length) = loop {
+    let mut list = None;
+    // `hdrl`, `JUNK` and `movi` are the first few chunks. Zeros or other
+    // bytes that name no chunk end the walk: read 8 bytes at a time, a
+    // preallocated file cut off after its header would take hours.
+    for _ in 0..MAX_TOP_CHUNKS {
         let id = read(at, 12).filter(|id| id.len() == 12)?;
+        if !id[..4].iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+            return None;
+        }
         let length = u64::from(le32(&id, 4));
         if &id[..4] == b"LIST" && &id[8..] == b"movi" {
-            break (at, length);
+            list = Some((at, length));
+            break;
         }
-        at += 8 + length + (length & 1);
-    };
+        at = at.checked_add(8 + length + (length & 1))?;
+    }
+    let (list, length) = list?;
     let fourcc = list + 8;
     let end = list + 8 + length;
     if end > size || length <= 4 {
@@ -1404,6 +1417,18 @@ fn native_target(case_dir: &Path) -> Result<(ImageTarget, Vec<String>), String> 
 }
 
 /// Trims `runs` to their first `limit` bytes.
+/// The parts of `runs` that lie before file position `limit`, for runs of
+/// one extent that starts at reader offset `origin`.
+fn runs_before(runs: &[(u64, u64)], origin: u64, limit: u64) -> Vec<(u64, u64)> {
+    let end = origin.saturating_add(limit);
+    runs.iter()
+        .filter_map(|&(offset, bytes)| {
+            let take = bytes.min(end.saturating_sub(offset));
+            (take > 0).then_some((offset, take))
+        })
+        .collect()
+}
+
 fn trim_runs(runs: &[(u64, u64)], limit: u64) -> Vec<(u64, u64)> {
     let mut left = limit;
     runs.iter()
@@ -1438,6 +1463,8 @@ fn native_note(
     });
     notes.push(if layout.exact {
         "exFAT NoFatChain — 데이터 위치가 정확합니다".to_string()
+    } else if kind == crate::fatfs::FsKind::Exfat {
+        "FAT 체인을 쓰는 exFAT 파일이라 첫 클러스터부터 연속 저장을 가정했습니다 (지금의 FAT 체인은 다른 파일의 것일 수 있습니다)".to_string()
     } else {
         "FAT 체인이 남아 있지 않아 첫 클러스터부터 연속 저장을 가정했습니다".to_string()
     });
@@ -1642,8 +1669,15 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             ),
             None => (extension, entry_preview_path(&key, &card_path)),
         };
-        let byte_runs = match entry.valid_data_length {
-            Some(valid) if valid < entry.size => trim_runs(&layout.runs, valid),
+        // Valid length counts file positions; exact extents skip the
+        // clusters others hold now, so the runs are cut where the file is.
+        let byte_runs = match (
+            entry.valid_data_length,
+            volume.cluster_offset(layout.first_cluster),
+        ) {
+            (Some(valid), Some(origin)) if valid < entry.size => {
+                runs_before(&layout.runs, origin, valid)
+            }
             _ => layout.runs.clone(),
         };
         let note = native_note(entry, &layout, grade, header, sniffed, kind);
@@ -1663,9 +1697,18 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
                 None | Some((_, 1)) => true,
                 Some((_, matched)) => matched == 0 && keeps_high_word,
             })
-            .map(|start| (start, entry.size));
-        if let Some(place) = place {
-            history.add(&card_path, entry.times.modified.as_deref(), false, &[place]);
+            // A damaged 64-bit size claims no more than the volume holds.
+            .map(|start| {
+                let heap = volume.cluster_count() * volume.cluster_bytes();
+                (start, entry.size.min(heap), layout.exact)
+            });
+        if let Some((start, bytes, _)) = place {
+            history.add(
+                &card_path,
+                entry.times.modified.as_deref(),
+                false,
+                &[(start, bytes)],
+            );
         }
         places.push(place);
         candidates.push(RecoveryCandidate {
@@ -1679,7 +1722,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             signature: None,
             size_bytes: entry.size,
             size_exact: true,
-            image_offset: volume.cluster_offset(layout.first_cluster).unwrap_or(0),
+            image_offset: volume.cluster_offset(layout.first_cluster),
             stream_offset: None,
             total_units: layout.total_units,
             overwritten_units: layout.overwritten_units,
@@ -1710,7 +1753,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
     }
     let history = history.finish();
     for (row, place) in candidates.iter_mut().zip(&places) {
-        let Some((start, bytes)) = place else {
+        let Some((start, bytes, exact)) = place else {
             continue;
         };
         let modified = row.times.as_ref().and_then(|t| t.modified.as_deref());
@@ -1718,10 +1761,10 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         if !replaced.by.is_empty() {
             row.note.push_str(&format!(
                 " · 기록상 이 자리에 나중에 저장된 파일({}순서대로): {}{}",
-                if kind == crate::fatfs::FsKind::Fat32 {
-                    "지워진 파일의 위치는 연속 저장으로 가정, "
-                } else {
+                if *exact {
                     ""
+                } else {
+                    "지워진 파일의 위치는 연속 저장으로 가정, "
                 },
                 if replaced.omitted > 0 {
                     format!("(먼저 저장된 {}개 생략) ", replaced.omitted)
@@ -1857,9 +1900,17 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
     }
 
     for row in &mut candidates[entries..] {
+        // Where the piece really lies: the stream skips what live files hold.
         // An open end says nothing about the place behind the start.
-        let bytes = if row.size_exact { row.size_bytes } else { 1 };
-        row.former_files = history.former(row.image_offset, bytes);
+        let runs = match row.byte_runs.first() {
+            Some(&(start, _)) if !row.size_exact => vec![(start, 1)],
+            Some(_) => row.byte_runs.clone(),
+            None => row
+                .image_offset
+                .map(|start| vec![(start, if row.size_exact { row.size_bytes } else { 1 })])
+                .unwrap_or_default(),
+        };
+        row.former_files = history.former(&runs);
         if !row.former_files.is_empty() {
             row.note.push_str(&format!(
                 " · 기록상 이 자리에 있었던 삭제 파일(최근 순): {}",
@@ -2258,7 +2309,7 @@ fn scan_deleted_tsk(
             size_exact: entry.size.is_some(),
             image_offset: units
                 .first()
-                .map_or(0, |first| target.offset * 512 + first * unit),
+                .map(|first| target.offset * 512 + first * unit),
             stream_offset: None,
             total_units: total,
             overwritten_units: overwritten,
@@ -3005,7 +3056,7 @@ fn publish_region(
             candidate.partition_offset,
             span.unit,
             candidate.stream_offset.unwrap_or(0),
-            candidate.image_offset,
+            crate::model::optional_u64_json(candidate.image_offset),
             used.join(","),
             json_escape(&signature),
             json_escape(&boundary_note),

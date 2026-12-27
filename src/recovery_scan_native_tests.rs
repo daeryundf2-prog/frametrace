@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::fatfs::tests::{
-    FIXTURE_TIME, FIXTURE_TIME_EXFAT, Fat32Builder, exfat_scenario, fat32_scenario, mp4_bytes,
-    sha256_hex,
+    ExfatBuilder, FIXTURE_TIME, FIXTURE_TIME_EXFAT, Fat32Builder, exfat_scenario, fat32_scenario,
+    mp4_bytes, sha256_hex,
 };
 
 /// A case folder holding `image` as its forensic image: with an inspection
@@ -263,7 +263,7 @@ fn without_an_inspection_the_registered_image_and_its_partition_table_are_used()
     let rows = latest_candidates(&case);
     assert!(rows.iter().all(|row| row.partition_offset == 2048));
     let nested = candidate(&rows, "IN_DELETED_DIR.MP4");
-    assert!(nested.image_offset >= 2048 * 512);
+    assert!(nested.image_offset.unwrap() >= 2048 * 512);
     assert_eq!(
         sha256_hex(&read_out(&case, nested).unwrap()),
         sha256_hex(&scenario.nested)
@@ -470,4 +470,166 @@ fn a_stale_size_field_does_not_make_the_recording_its_own_past() {
         spans.windows(2).all(|pair| pair[0].1 <= pair[1].0),
         "{spans:?}"
     );
+}
+
+/// A live AVI cut off after its header (zeros behind it, as a preallocated
+/// file after a power cut): the search for its `movi` list stops at once
+/// instead of reading 8 bytes at a time to the end (2 million reads per
+/// 16 MiB, one `blkcat` each on the Sleuth Kit path).
+#[test]
+fn an_avi_header_followed_by_zeros_is_not_walked_eight_bytes_at_a_time() {
+    let size = 4u64 * 1024 * 1024;
+    let mut data = vec![0u8; size as usize];
+    data[..4].copy_from_slice(b"RIFF");
+    data[4..8].copy_from_slice(&((size - 8) as u32).to_le_bytes());
+    data[8..12].copy_from_slice(b"AVI ");
+    let reads = std::cell::Cell::new(0u64);
+    let spans = unused_spans("avi", size, &|offset, len| {
+        reads.set(reads.get() + 1);
+        let end = offset.checked_add(len)?.min(size);
+        data.get(offset as usize..end as usize).map(<[u8]>::to_vec)
+    });
+    assert!(reads.get() <= 16, "{} reads", reads.get());
+    assert!(spans.is_empty(), "{spans:?}");
+}
+
+/// A deleted exFAT entry whose 64-bit size is near u64::MAX: the place
+/// history neither overflows (a panic in debug builds) nor wraps.
+#[test]
+fn an_absurd_exfat_size_of_a_deleted_entry_does_not_overflow_the_place_history() {
+    let mut fs = ExfatBuilder::new(64);
+    let file = fs.add_file(3, "HUGE.MP4", &mp4_bytes(61, 100), true);
+    let later = fs.add_file(3, "LATER.MP4", &mp4_bytes(62, 100), true);
+    fs.modified_later(&later, 5);
+    fs.delete(&file);
+    let stream = &mut fs.entries_mut(3)[file.index + 1];
+    stream[24..32].copy_from_slice(&(u64::MAX - 4096).to_le_bytes());
+    stream[8..16].copy_from_slice(&100u64.to_le_bytes());
+    let case = case_with_image("huge-place", &fs.build(), 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let huge = candidate(&rows, "HUGE.MP4");
+    let clusters = 64;
+    for occupant in &huge.replaced_by {
+        assert!(occupant.units <= clusters, "{occupant:?}");
+    }
+    let _ = fs::remove_dir_all(&case);
+}
+
+/// A carved piece is credited only to the deleted files whose place its
+/// bytes really come from: the free-space stream skips the live file in
+/// between, and with it the deleted file that live file replaced.
+#[test]
+fn a_carved_piece_is_credited_only_to_files_where_its_bytes_lie() {
+    let mut fat = Fat32Builder::new(1, 400);
+    let cl = 512usize;
+    let mut x_data = mp4_bytes(3, 40 * cl);
+    // An MP4 (ftyp + mdat) starting 2 clusters into X, 80 clusters long.
+    let mut head = vec![0, 0, 0, 0x18];
+    head.extend(b"ftypisom\0\0\x02\0isomiso2");
+    head.extend(((80 * cl - 0x18) as u32).to_be_bytes());
+    head.extend(b"mdat");
+    x_data[2 * cl..2 * cl + head.len()].copy_from_slice(&head);
+    fat.skip_to(10);
+    let x = fat.add_file(2, "X.MP4", &x_data);
+    modified_at(&mut fat, &x, 1);
+    let z = fat.add_file(2, "Z.MP4", &mp4_bytes(4, 40 * cl));
+    modified_at(&mut fat, &z, 5);
+    let z_clusters = z.clusters.clone();
+    fat.delete(&x, false);
+    fat.delete(&z, false);
+    let taken = fat.place(z_clusters[0], z_clusters.len());
+    let live = fat.add_file_in(2, "L.MP4", &mp4_bytes(5, 40 * cl), taken);
+    modified_at(&mut fat, &live, 10);
+    let case = case_with_image("former-runs", &fat.build(), 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let pieces: Vec<&RecoveryCandidate> = rows
+        .iter()
+        .filter(|row| row.source != SOURCE_FAT_ENTRY && !row.former_files.is_empty())
+        .collect();
+    assert!(!pieces.is_empty(), "{rows:?}");
+    for piece in pieces {
+        let names: Vec<&str> = piece
+            .former_files
+            .iter()
+            .map(|o| o.card_path.as_str())
+            .collect();
+        assert!(names.contains(&"X.MP4"), "{names:?}");
+        assert!(
+            !names.contains(&"Z.MP4"),
+            "{names:?} for runs {:?}",
+            piece.byte_runs
+        );
+    }
+    let _ = fs::remove_dir_all(&case);
+}
+
+/// exFAT valid length counts file positions: with an overwritten cluster
+/// skipped by the exact extents, nothing past the valid length is read.
+/// A deleted entry whose first cluster is off the volume has no offset
+/// (it was written as 0).
+#[test]
+fn valid_length_cuts_at_the_file_position_and_an_unknown_place_has_no_offset() {
+    let mut fs = ExfatBuilder::new(64);
+    let cl = fs.cluster_bytes();
+    let file = fs.add_file(3, "VDL.MP4", &mp4_bytes(9, 10 * cl), true);
+    fs.delete(&file);
+    fs.overwrite(file.first + 2, 0xAB);
+    let stream = &mut fs.entries_mut(3)[file.index + 1];
+    stream[8..16].copy_from_slice(&((5 * cl) as u64).to_le_bytes());
+    let image = fs.build();
+    let case = case_with_image("vdl-trim", &image, 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let row = candidate(&rows, "VDL.MP4");
+    let volume = crate::fatfs::Volume::open(std::io::Cursor::new(image), 0).unwrap();
+    let valid_end = volume.cluster_offset(file.first + 5).unwrap();
+    let read_end = row
+        .byte_runs
+        .iter()
+        .map(|(start, bytes)| start + bytes)
+        .max();
+    assert_eq!(read_end, Some(valid_end), "{:?}", row.byte_runs);
+    let read: u64 = row.byte_runs.iter().map(|run| run.1).sum();
+    assert_eq!(read, 4 * cl as u64, "5 clusters minus the overwritten one");
+    let _ = fs::remove_dir_all(&case);
+
+    let mut fat = Fat32Builder::new(1, 64);
+    let gone = fat.add_file(2, "GONE.MP4", &mp4_bytes(8, 3 * 512));
+    fat.delete(&gone, false);
+    fat.entries_mut(2)[gone.index][26..28].copy_from_slice(&0xF000u16.to_le_bytes());
+    let case = case_with_image("off-volume", &fat.build(), 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let row = candidate(&rows, "GONE.MP4");
+    assert_eq!(row.image_offset, None);
+    assert!(row.byte_runs.is_empty(), "{:?}", row.byte_runs);
+    let _ = fs::remove_dir_all(&case);
+}
+
+/// A deleted exFAT file kept by a FAT chain has an assumed place, like a
+/// FAT32 one: its notes say so, and do not claim the chain is gone.
+#[test]
+fn an_exfat_file_kept_by_a_fat_chain_says_its_place_is_assumed() {
+    let mut fs = ExfatBuilder::new(64);
+    let cl = fs.cluster_bytes();
+    let old = fs.add_file(3, "OLD.MP4", &mp4_bytes(11, 4 * cl), false);
+    fs.delete(&old);
+    fs.rewind_to(old.first);
+    let new = fs.add_file(3, "NEW.MP4", &mp4_bytes(12, 2 * cl), true);
+    fs.modified_later(&new, 30);
+    let case = case_with_image("exfat-chain", &fs.build(), 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let row = candidate(&rows, "OLD.MP4");
+    assert!(row.note.contains("연속 저장을 가정"), "{}", row.note);
+    assert!(
+        !row.note.contains("FAT 체인이 남아 있지 않아"),
+        "{}",
+        row.note
+    );
+    assert!(row.note.contains("NEW.MP4"), "{}", row.note);
+    assert!(row.note.contains("연속 저장으로 가정"), "{}", row.note);
+    let _ = fs::remove_dir_all(&case);
 }

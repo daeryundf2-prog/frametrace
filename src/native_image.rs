@@ -80,7 +80,11 @@ fn open_volume(
         .map(|(index, (partition, kind))| MmlsPartition {
             slot: format!("{index:03}"),
             start: partition.start / 512,
-            end: (partition.start + partition.bytes).saturating_sub(1) / 512,
+            end: partition
+                .start
+                .saturating_add(partition.bytes)
+                .saturating_sub(1)
+                / 512,
             length: partition.bytes / 512,
             description: format!("{} ({})", kind.label(), partition.kind),
             allocated: true,

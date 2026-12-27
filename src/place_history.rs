@@ -79,7 +79,8 @@ impl PlaceHistory {
                 .filter(|(_, bytes)| *bytes > 0)
                 .map(|&(start, bytes)| Extent {
                     start,
-                    end: start + bytes,
+                    // A damaged 64-bit size must not wrap the end below the start.
+                    end: start.saturating_add(bytes),
                     file,
                 }),
         );
@@ -100,18 +101,22 @@ impl PlaceHistory {
         self
     }
 
-    /// Bytes each file shares with start..end, as (file, bytes).
-    fn overlapping(&self, start: u64, end: u64) -> Vec<(usize, u64)> {
-        let upto = self.extents.partition_point(|extent| extent.start < end);
+    /// Bytes each file shares with the runs `(start, bytes)`, as (file, bytes).
+    fn overlapping(&self, runs: &[(u64, u64)]) -> Vec<(usize, u64)> {
         let mut shared = std::collections::BTreeMap::<usize, u64>::new();
-        for index in (0..upto).rev() {
-            if self.reach[index] <= start {
-                break;
-            }
-            let extent = &self.extents[index];
-            if extent.end > start {
-                *shared.entry(extent.file).or_default() +=
-                    extent.end.min(end) - extent.start.max(start);
+        for &(start, bytes) in runs {
+            let end = start.saturating_add(bytes);
+            let upto = self.extents.partition_point(|extent| extent.start < end);
+            for index in (0..upto).rev() {
+                if self.reach[index] <= start {
+                    break;
+                }
+                let extent = &self.extents[index];
+                if extent.end > start {
+                    let both = extent.end.min(end) - extent.start.max(start);
+                    let total = shared.entry(extent.file).or_default();
+                    *total = total.saturating_add(both);
+                }
             }
         }
         shared.into_iter().collect()
@@ -134,7 +139,7 @@ impl PlaceHistory {
         let Some(modified) = modified else {
             return out;
         };
-        for (file, shared) in self.overlapping(start, start + bytes) {
+        for (file, shared) in self.overlapping(&[(start, bytes)]) {
             let occupant = self.occupant(file, shared);
             let later = occupant
                 .modified
@@ -155,10 +160,11 @@ impl PlaceHistory {
         out
     }
 
-    /// The deleted files recorded at a piece of old footage, newest first.
-    pub fn former(&self, start: u64, bytes: u64) -> Vec<Occupant> {
+    /// The deleted files recorded where a piece of old footage lies (its
+    /// runs of reader bytes, which skip what other files hold), newest first.
+    pub fn former(&self, runs: &[(u64, u64)]) -> Vec<Occupant> {
         let mut found: Vec<Occupant> = self
-            .overlapping(start, start + bytes)
+            .overlapping(runs)
             .into_iter()
             .map(|(file, shared)| self.occupant(file, shared))
             .filter(|occupant| !occupant.live)
@@ -259,7 +265,7 @@ mod tests {
 
     #[test]
     fn old_footage_names_the_deleted_files_of_its_place_newest_first() {
-        let former = ring().former(16 * C, C);
+        let former = ring().former(&[(16 * C, C)]);
         let names: Vec<&str> = former.iter().map(|o| o.card_path.as_str()).collect();
         assert_eq!(names, ["n/second-b.avi", "n/first.avi"]);
     }
