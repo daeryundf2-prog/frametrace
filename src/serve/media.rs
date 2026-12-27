@@ -1352,19 +1352,9 @@ pub(crate) fn api_telemetry(request: &Request, state: &SharedState) -> String {
             Err(err) => return serde_json::json!({"ok": false, "error": err}).to_string(),
         };
         report.selector = id.clone();
-        let dir = case_dir.join("artifacts/telemetry");
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            return format!(
-                "{{\"ok\":false,\"error\":{}}}",
-                json_string(&err.to_string())
-            );
-        }
-        let text = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
-        if let Err(err) = crate::util::write_text_atomic(&artifact, &text) {
-            return format!(
-                "{{\"ok\":false,\"error\":{}}}",
-                json_string(&err.to_string())
-            );
+        // Hunt 1228 P2-4: logged with the source and extract SHA-256.
+        if let Err(err) = crate::telemetry::save_extract(&case_dir, &artifact, &source, &report) {
+            return format!("{{\"ok\":false,\"error\":{}}}", json_string(&err));
         }
     }
     match std::fs::read_to_string(&artifact) {

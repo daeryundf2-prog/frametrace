@@ -220,7 +220,7 @@ pub(crate) use case::{
     review_marks_json_from_rows, scan_folder, signoff_content_json_from, verify_package_with,
 };
 #[cfg(test)]
-pub(crate) use case::{report_audit_chains_json, signoff_content_json};
+pub(crate) use case::{report_audit_chains_json, report_telemetry_json, signoff_content_json};
 pub(crate) use doctor::{
     BenchmarkOptions, benchmark_db, deepfake_scan, deepfake_screen, doctor, repair_lane,
     rotate_audit_key, verify_audit,

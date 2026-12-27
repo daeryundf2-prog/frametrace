@@ -44,6 +44,10 @@ struct PackageRedaction {
 #[derive(Default)]
 struct PackageContext {
     redaction: Option<PackageRedaction>,
+    /// Entries under an evidence-copy directory that were not packaged:
+    /// (case-relative path, why). Recorded in package-manifest.json and the
+    /// README; verify-package fails such a package.
+    excluded_evidence: Vec<(String, &'static str)>,
 }
 
 /// Generated pages whose redaction state decides the package mode.
@@ -567,6 +571,7 @@ fn package_case_into(
             not_redacted: Vec::new(),
             renamed: Vec::new(),
         }),
+        excluded_evidence: Vec::new(),
     };
     let running_jobs = match crate::case_db::latest_running_jobs(case_dir) {
         Ok(jobs) => jobs,
@@ -641,7 +646,16 @@ fn package_case_into(
             &mut context,
         )?;
     }
-    let (signoff_source, warnings) = copy_signoff(case_dir, &output_dir, &mut files)?;
+    let (signoff_source, mut warnings) = copy_signoff(case_dir, &output_dir, &mut files)?;
+    context.excluded_evidence.sort();
+    if !context.excluded_evidence.is_empty() {
+        warnings.push(format!(
+            "{} entr{} under an evidence-copy folder (artifacts/extracted, Recovery, recovered, carved) {} NOT packaged — listed under EVIDENCE COPIES NOT PACKAGED and in excluded_evidence_copies; verify-package fails this package",
+            context.excluded_evidence.len(),
+            if context.excluded_evidence.len() == 1 { "y" } else { "ies" },
+            if context.excluded_evidence.len() == 1 { "was" } else { "were" },
+        ));
+    }
     files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     if let Some(redaction) = context.redaction.as_mut() {
         redaction.rewritten.sort();
@@ -662,6 +676,12 @@ fn package_case_into(
     );
     if let Some(redaction) = &context.redaction {
         readme.push_str(&redaction_readme_section(redaction));
+    }
+    if !context.excluded_evidence.is_empty() {
+        readme.push_str("\nEVIDENCE COPIES NOT PACKAGED\nThese entries sit in a folder of evidence copies but were left out of this package (a FrameTrace package nested there, or a FrameTrace write that never finished). Collect them from the case directory if they are needed:\n");
+        for (rel, why) in &context.excluded_evidence {
+            readme.push_str(&format!("- {rel} ({why})\n"));
+        }
     }
     if !warnings.is_empty() {
         readme.push_str("\nWARNINGS\n");
@@ -706,6 +726,7 @@ fn package_case_into(
         signoff_source,
         &warnings,
         context.redaction.as_ref(),
+        &context.excluded_evidence,
     );
     let manifest_path = output_dir.join("package-manifest.json");
     write_text(&manifest_path, &manifest_json)
@@ -873,7 +894,10 @@ fn estimate_package_bytes(case_dir: &Path, output_dir: &Path) -> u64 {
         for entry in entries.flatten() {
             let entry_path = entry.path();
             let entry_rel = rel.join(entry.file_name());
-            if excluded_package_path(&entry_path, output_dir) {
+            if !matches!(
+                package_skip(&entry_path, &entry_rel, output_dir),
+                PackageSkip::No
+            ) {
                 continue;
             }
             let Ok(metadata) = fs::symlink_metadata(&entry_path) else {
@@ -1001,8 +1025,67 @@ fn recursive_package_dirs() -> &'static [&'static str] {
     ]
 }
 
-fn excluded_package_path(path: &Path, output_dir: &Path) -> bool {
-    if path == output_dir || path.join("package-manifest.json").is_file() {
+/// Folders of copies of what the evidence media held (carved, recovered and
+/// extracted files): their names are the card's, not FrameTrace's.
+fn evidence_copy_dirs() -> &'static [&'static str] {
+    &[
+        "artifacts/carved",
+        "artifacts/recovered",
+        "artifacts/Recovery",
+        "artifacts/extracted",
+    ]
+}
+
+/// A FrameTrace case package, by the `package_type` its manifest carries
+/// (not by the mere name of a file in the folder).
+fn is_frametrace_package(path: &Path) -> bool {
+    fs::read_to_string(path.join("package-manifest.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|value| {
+            value.get("package_type").and_then(|kind| kind.as_str())
+                == Some("frametrace-case-package")
+        })
+}
+
+/// What packaging does with one directory entry.
+enum PackageSkip {
+    No,
+    /// FrameTrace's own files outside the evidence copies (keys, packages,
+    /// in-progress names): never packaged.
+    Silent,
+    /// An entry of an evidence-copy folder left out: listed, and fails
+    /// verify-package.
+    Evidence(&'static str),
+}
+
+/// Hunt 1228 P1-2: inside the evidence-copy folders every name is the
+/// card's — `.Trashes`, `secrets/`, `*.key` and `package_*` are footage or
+/// card files like any other — so only FrameTrace's own nested package and
+/// unfinished writes are left out there, and never silently.
+fn package_skip(path: &Path, rel: &Path, output_dir: &Path) -> PackageSkip {
+    if path == output_dir {
+        return PackageSkip::Silent;
+    }
+    if evidence_copy_dirs().iter().any(|dir| rel.starts_with(dir)) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        return if is_frametrace_package(path) {
+            PackageSkip::Evidence("a FrameTrace case package nested in the evidence copies")
+        } else if crate::join::is_pid_part_name(&name, None) {
+            PackageSkip::Evidence("an unfinished FrameTrace write (.ft<pid>.part)")
+        } else {
+            PackageSkip::No
+        };
+    }
+    if excluded_package_path(path) {
+        PackageSkip::Silent
+    } else {
+        PackageSkip::No
+    }
+}
+
+fn excluded_package_path(path: &Path) -> bool {
+    if path.join("package-manifest.json").is_file() {
         return true;
     }
     let name = path
@@ -1064,8 +1147,15 @@ fn copy_package_dir(
             entry.map_err(|err| format!("failed to read package directory entry: {err}"))?;
         let path = entry.path();
         let rel = rel_dir.join(entry.file_name());
-        if excluded_package_path(&path, output_dir) {
-            continue;
+        match package_skip(&path, &rel, output_dir) {
+            PackageSkip::No => {}
+            PackageSkip::Silent => continue,
+            PackageSkip::Evidence(why) => {
+                context
+                    .excluded_evidence
+                    .push((rel_manifest_path(&rel), why));
+                continue;
+            }
         }
         let file_type = entry
             .file_type()
@@ -1985,6 +2075,43 @@ fn verify_package_manifest_json(
             "file list, digests and sizes agree with manifest.sha256 (the JSON itself is not covered by manifest.sha256)",
         );
     }
+    verify_excluded_evidence(&value, out);
+}
+
+/// Hunt 1228 P1-2: evidence copies package-case left out. A package
+/// missing some of them is not the case's evidence set: FAIL, naming them.
+fn verify_excluded_evidence(manifest: &serde_json::Value, out: &mut PackageVerification) {
+    const SUBJECT: &str = "excluded_evidence_copies";
+    match manifest.get(SUBJECT).and_then(|value| value.as_array()) {
+        None => out.push(
+            CheckStatus::NotVerified,
+            SUBJECT,
+            "package written before left-out evidence copies were recorded: files in artifacts/extracted, Recovery, recovered or carved whose names start with '.' or 'package_', end in .key/.pem/.p12/.pfx, or sit in a 'secrets'/'credentials' folder or beside a package-manifest.json may be missing — compare with the case directory",
+        ),
+        Some(excluded) if excluded.is_empty() => out.push(
+            CheckStatus::Pass,
+            SUBJECT,
+            "every entry of the evidence-copy folders was packaged",
+        ),
+        Some(excluded) => out.push(
+            CheckStatus::Fail,
+            SUBJECT,
+            format!(
+                "{} evidence-copy entr{} NOT in this package: {}",
+                excluded.len(),
+                if excluded.len() == 1 { "y is" } else { "ies are" },
+                excluded
+                    .iter()
+                    .map(|entry| format!(
+                        "{} ({})",
+                        entry["relative_path"].as_str().unwrap_or("?"),
+                        entry["reason"].as_str().unwrap_or("?")
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        ),
+    }
 }
 
 /// R14 I3 / R15 I7 (track I): each packaged result lane — the
@@ -2319,6 +2446,7 @@ fn package_manifest_json(
     signoff_source: Option<&str>,
     warnings: &[String],
     redaction: Option<&PackageRedaction>,
+    excluded_evidence: &[(String, &'static str)],
 ) -> String {
     let mut out = String::new();
     out.push_str("{\n");
@@ -2390,6 +2518,15 @@ fn package_manifest_json(
     out.push_str(&format!(
         "  \"warnings\": {},\n",
         serde_json::to_string(warnings).unwrap_or_else(|_| "[]".to_string())
+    ));
+    // D6: a redacted package names case paths only relatively — these are.
+    let excluded = excluded_evidence
+        .iter()
+        .map(|(rel, why)| serde_json::json!({"relative_path": rel, "reason": why}))
+        .collect::<Vec<_>>();
+    out.push_str(&format!(
+        "  \"excluded_evidence_copies\": {},\n",
+        serde_json::Value::Array(excluded)
     ));
     let path_redaction = match redaction {
         Some(redaction) => serde_json::json!({
@@ -2485,6 +2622,80 @@ mod tests {
             subject: &str,
         ) -> Option<&'a super::super::PackageCheck> {
             result.checks.iter().find(|c| c.subject == subject)
+        }
+
+        /// Hunt 1228 P1-2: evidence copies whose card names looked like
+        /// FrameTrace's own excluded names (`.Trashes`, dotfiles,
+        /// `package_*`, `secrets/`, `*.key`, a folder holding a file named
+        /// package-manifest.json) were silently left out and verify-package
+        /// passed. They are packaged now; only a real nested FrameTrace
+        /// package is left out — listed, and verify-package fails.
+        #[test]
+        fn evidence_copies_are_packaged_whatever_their_names() {
+            let root = fixture("evidence-names");
+            let case_dir = root.join("case");
+            let card = [
+                "artifacts/extracted/DCIM/NORMAL.MP4",
+                "artifacts/extracted/DCIM/.EVENT0001.MP4",
+                "artifacts/extracted/.Trashes/501/REC0002.MP4",
+                "artifacts/extracted/DCIM/package_0003.mp4",
+                "artifacts/extracted/secrets/REC0004.MP4",
+                "artifacts/extracted/DCIM/REC0005.key",
+                "artifacts/Recovery/EXPORT/package-manifest.json",
+                "artifacts/Recovery/EXPORT/REC0006.MP4",
+            ];
+            for rel in card {
+                let path = case_dir.join(rel);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, rel.as_bytes()).unwrap();
+            }
+            let output = root.join("package");
+            let result = package_case(&case_dir, Some(&output)).unwrap();
+            assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+            let manifest = fs::read_to_string(output.join("manifest.sha256")).unwrap();
+            for rel in card {
+                assert!(
+                    manifest.contains(&format!("  {rel}\n")),
+                    "{rel} missing: {manifest}"
+                );
+            }
+            let verified = verify_package(&output).unwrap();
+            assert!(verified.passed(), "{:?}", verified.checks);
+            assert_eq!(
+                check(&verified, "excluded_evidence_copies").unwrap().status,
+                CheckStatus::Pass
+            );
+
+            // A FrameTrace package written into the evidence copies is left
+            // out — never silently.
+            let nested = case_dir.join("artifacts/carved/old");
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(
+                nested.join("package-manifest.json"),
+                r#"{"package_type":"frametrace-case-package","files":[]}"#,
+            )
+            .unwrap();
+            fs::write(nested.join("manifest.sha256"), b"").unwrap();
+            let output = root.join("package2");
+            let result = package_case(&case_dir, Some(&output)).unwrap();
+            assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+            let readme = fs::read_to_string(output.join("README.txt")).unwrap();
+            assert!(readme.contains("EVIDENCE COPIES NOT PACKAGED"), "{readme}");
+            assert!(readme.contains("- artifacts/carved/old ("), "{readme}");
+            let manifest: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(output.join("package-manifest.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                manifest["excluded_evidence_copies"][0]["relative_path"],
+                "artifacts/carved/old"
+            );
+            let verified = verify_package(&output).unwrap();
+            assert_eq!(
+                failing_subjects(&verified),
+                vec!["excluded_evidence_copies".to_string()]
+            );
+            let _ = fs::remove_dir_all(&root);
         }
 
         #[test]

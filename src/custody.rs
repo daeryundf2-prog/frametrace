@@ -25,11 +25,6 @@ use std::path::{Path, PathBuf};
 
 pub const CUSTODY_REL_PATH: &str = "reports/custody-statement.html";
 
-/// Directories whose `*-log.jsonl` files are chained audit lanes worth
-/// verifying in the statement. Reviewer data files (videos.jsonl,
-/// timeline.jsonl) are index formats, not audit chains, and stay out.
-const AUDIT_LOG_DIRS: &[&str] = &["artifacts", "evidence/logs"];
-
 /// Generates (or refreshes) `reports/custody-statement.html`.
 /// Returns the written path.
 pub fn generate(case_dir: &Path) -> Result<PathBuf, String> {
@@ -273,21 +268,16 @@ fn load_hash_coverage(case_dir: &Path) -> Result<HashCoverage, String> {
     .map_err(|err| format!("failed to read indexed file hash coverage: {err}"))
 }
 
+/// Hunt 1228 P2-3: the audit lanes FrameTrace writes
+/// ([`audit::collect_chain_lanes`], as report and verify-package list
+/// them) — never "any `*log.jsonl` under `artifacts/`", which verified
+/// files read out of the evidence as lanes and missed `hash-verify.jsonl`.
 fn verify_audit_logs(case_dir: &Path) -> Vec<LogRow> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for rel_dir in AUDIT_LOG_DIRS {
-        collect_log_files(&case_dir.join(rel_dir), &mut paths, 0);
-    }
-    paths.sort();
-    paths
+    audit::collect_chain_lanes(case_dir)
         .into_iter()
-        .map(|path| LogRow {
-            rel_path: path
-                .strip_prefix(case_dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/"),
-            result: audit::verify_chained_jsonl(&path),
+        .map(|rel| LogRow {
+            result: audit::verify_chained_jsonl(&audit::join_rel(case_dir, &rel)),
+            rel_path: rel,
         })
         .collect()
 }
@@ -540,35 +530,6 @@ fn hash_verify_banner(matched: usize, mismatched: usize, other: usize) -> String
         format!(
             "<p class=\"banner ok\">All {matched} indexed file(s) re-hashed live and equal to the recorded SHA-256.</p>"
         )
-    }
-}
-
-/// Chained audit lanes: `*log.jsonl` plus the forensic-tool lanes named
-/// `*-audit.jsonl` (`e01-audit.jsonl`, `tsk-audit.jsonl`), which are
-/// written through the same `append_chained_jsonl` and must be verified
-/// too — leaving them out would silently skip their chain check.
-fn is_chained_log_name(name: &str) -> bool {
-    name.ends_with("log.jsonl") || name.ends_with("-audit.jsonl")
-}
-
-fn collect_log_files(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
-    if depth > 4 || !dir.is_dir() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_log_files(&path, out, depth + 1);
-        } else if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(is_chained_log_name)
-        {
-            out.push(path);
-        }
     }
 }
 
@@ -987,6 +948,30 @@ mod tests {
         std::fs::write(&e01, text.replace("\"e01\"", "\"e02\"")).unwrap();
         let rows = verify_audit_logs(&dir);
         assert!(rows[0].result.is_err(), "{:?}", rows[0].result);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Hunt 1228 P2-3: lanes were picked by file name — a dashcam's own
+    /// `*-log.jsonl` read out of the card was verified as an audit lane
+    /// (and, not being a chain, raised the failed-lanes banner), while the
+    /// real `hash-verify.jsonl` lane was never listed.
+    #[test]
+    fn audit_section_lists_the_known_lanes_only() {
+        let dir = std::env::temp_dir().join(format!("ft-custody-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        audit::append_chained_jsonl_keyed(
+            &dir.join("evidence/logs/hash-verify.jsonl"),
+            r#"{"event":"hash-verify","x":1}"#,
+            None,
+        )
+        .unwrap();
+        let card = dir.join("artifacts/extracted/GPS/20261201-log.jsonl");
+        std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+        std::fs::write(&card, "{\"lat\":37.5,\"lon\":127.0}\n").unwrap();
+        let rows = verify_audit_logs(&dir);
+        let names: Vec<&str> = rows.iter().map(|row| row.rel_path.as_str()).collect();
+        assert_eq!(names, ["evidence/logs/hash-verify.jsonl"]);
+        assert!(rows.iter().all(|row| row.result.is_ok()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

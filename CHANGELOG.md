@@ -13,6 +13,17 @@
 
 ## Unreleased
 
+- 카메라 여러 대가 섞인 DAV: `export-dav`가 채널마다 MP4를 따로 만든다(`<이름>-ch<번호>.mp4`, 내보내기 기록에 채널별 프레임 수).
+  ffmpeg가 카메라를 번갈아 섞은 한 영상을 만들던 문제다. 같은 파일로 바로 프록시·클립을 만들려 하면 채널을 알려 주며 거부한다.
+- 패키지: 카드에서 꺼낸 영상(extracted·Recovery·recovered·carved)은 이름이 `.`·`package_`로 시작하거나 `.key`로 끝나거나
+  `secrets` 폴더 안에 있어도 모두 담는다(맥의 `.Trashes` 포함). 그래도 빠진 것은 README와 `package-manifest.json`에 적고
+  `verify-package`가 실패로 알린다.
+- 텔레메트리: 위치 문장을 파일 앞 4 MiB만이 아니라 끝까지 읽는다. 추출할 때마다 원본·결과 해시를 감사 레인
+  (`evidence/logs/telemetry-log.jsonl`)에 남기고, 기록과 다른 추출은 보고서에 "인증 안 됨"으로 표시한다. 시각 칸이 `-1.00`처럼
+  hhmmss가 아니면 시각을 붙이지 않는다.
+- 날짜가 깨진 DAV 한 파일이 프레임마다 이상 징후를 하나씩 남기던 문제를 고쳤다(채널마다 한 줄, 개수와 범위).
+- 관리 연속성 진술서 4절은 FrameTrace의 감사 레인만 검증한다(카드에서 꺼낸 `*log.jsonl` 제외, `hash-verify.jsonl` 포함).
+- Hikvision 내보내기가 실패해도 `artifacts/carved`에 원본 사본이 남지 않는다.
 - 이미지: E01(여러 조각 포함)과 FAT32·exFAT raw 이미지를 libewf·Sleuth Kit 없이 바로 연다. 조각마다 든 검사값을 확인하며
   읽고, 전체를 다시 계산한 MD5·SHA-1을 이미지에 저장된 값과 비교한다(`src/ewf.rs`). 남은 영상은 이름과 폴더 그대로 색인하고
   재생할 때 읽는다(`src/native_image.rs`). libewf는 E01을 raw로 추출할 때만, Sleuth Kit은 NTFS 등에만 필요하다.

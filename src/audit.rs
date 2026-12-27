@@ -655,6 +655,7 @@ pub fn recency_keys(lane_rel: &str, value: &serde_json::Value) -> Vec<String> {
         "artifacts/clips/export-log.jsonl"
             | "artifacts/proxies/proxy-log.jsonl"
             | "artifacts/thumbnails/thumbnail-log.jsonl"
+            | "evidence/logs/telemetry-log.jsonl"
     ) || (lane_rel == "artifacts/logs/transcode-queue-log.jsonl"
         && text("event").as_deref() == Some("transcode-queue-item"));
     if clip_family {
@@ -2246,6 +2247,7 @@ pub const KNOWN_CHAIN_LANES: &[&str] = &[
     "evidence/logs/known-hash-log.jsonl",
     "evidence/logs/scan-log.jsonl",
     "evidence/logs/signoff-log.jsonl",
+    "evidence/logs/telemetry-log.jsonl",
     "evidence/logs/timeline-log.jsonl",
     "evidence/logs/tsk-audit.jsonl",
     "evidence/logs/validation-log.jsonl",

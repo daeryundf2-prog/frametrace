@@ -1230,7 +1230,8 @@ fn segment_check_summary(check: &serde_json::Value) -> serde_json::Value {
 /// The telemetry extracts the report lists (E9): every
 /// `artifacts/telemetry/*.json` extract without its point array, keeping
 /// `point_count` / `total_points` / `truncated` so a capped track is
-/// never presented as complete.
+/// never presented as complete, and (hunt 1228 P2-4) the `trust` code of
+/// its audit-lane entry with `source_sha256` / `trust_note`.
 pub(crate) fn report_telemetry_json(case_dir: &Path) -> String {
     let reports = crate::telemetry::collect_reports(case_dir);
     let mut out = serde_json::Map::new();
@@ -1248,6 +1249,9 @@ pub(crate) fn report_telemetry_json(case_dir: &Path) -> String {
                 "last_ts_unix",
                 "max_speed_kmh",
                 "note",
+                "source_sha256",
+                "trust",
+                "trust_note",
             ] {
                 if let Some(value) = report.get(key) {
                     summary.insert(key.to_string(), value.clone());
