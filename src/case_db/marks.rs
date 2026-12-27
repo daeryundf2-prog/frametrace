@@ -98,11 +98,12 @@ struct StoredMark {
     note: Option<String>,
     range_in: Option<f64>,
     range_out: Option<f64>,
+    range_clock: Option<RangeClock>,
 }
 
 fn read_stored_mark(tx: &Transaction<'_>, record_id: &str) -> Result<Option<StoredMark>, String> {
     tx.query_row(
-        "SELECT status, marked_unix, record_path, examiner, note, range_in, range_out FROM review_marks WHERE record_id = ?1",
+        "SELECT status, marked_unix, record_path, examiner, note, range_in, range_out, range_clock FROM review_marks WHERE record_id = ?1",
         [record_id],
         |row| {
             Ok(StoredMark {
@@ -113,6 +114,10 @@ fn read_stored_mark(tx: &Transaction<'_>, record_id: &str) -> Result<Option<Stor
                 note: row.get(4)?,
                 range_in: row.get(5)?,
                 range_out: row.get(6)?,
+                range_clock: row
+                    .get::<_, Option<String>>(7)?
+                    .as_deref()
+                    .and_then(RangeClock::parse),
             })
         },
     )
@@ -145,8 +150,8 @@ fn insert_mark_history(
             old_status, new_status, old_marked_unix, new_marked_unix,
             old_record_path, new_record_path, old_examiner, new_examiner,
             old_note, new_note, old_range_in, new_range_in, old_range_out, new_range_out,
-            detail
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            detail, old_range_clock, new_range_clock
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
         "#,
         params![
             record_id,
@@ -168,6 +173,8 @@ fn insert_mark_history(
             old.and_then(|m| m.range_out),
             new.and_then(|m| m.range_out),
             ctx.detail,
+            old.and_then(|m| m.range_clock).map(RangeClock::as_str),
+            new.and_then(|m| m.range_clock).map(RangeClock::as_str),
         ],
     )
     .map_err(|err| format!("failed to record review mark history for {record_id}: {err}"))?;
@@ -219,6 +226,7 @@ fn read_server_annotation(
         (m.range_in.is_some() || m.range_out.is_some()).then_some(RangeSpan {
             start: m.range_in,
             end: m.range_out,
+            clock: m.range_clock,
         })
     });
     Ok(Some(ServerAnnotation {
@@ -306,6 +314,10 @@ fn merged_mark(old: Option<&StoredMark>, mark: &ReviewMarkRow) -> StoredMark {
             Some(range) => range.end,
             None => old.and_then(|o| o.range_out),
         },
+        range_clock: match mark.range {
+            Some(range) => range.clock,
+            None => old.and_then(|o| o.range_clock),
+        },
     }
 }
 
@@ -322,8 +334,8 @@ fn upsert_mark(
     }
     tx.execute(
         r#"
-        INSERT INTO review_marks (record_id, status, marked_unix, record_path, examiner, note, range_in, range_out)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        INSERT INTO review_marks (record_id, status, marked_unix, record_path, examiner, note, range_in, range_out, range_clock)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         ON CONFLICT(record_id) DO UPDATE SET
             status = excluded.status,
             marked_unix = excluded.marked_unix,
@@ -331,7 +343,8 @@ fn upsert_mark(
             examiner = excluded.examiner,
             note = excluded.note,
             range_in = excluded.range_in,
-            range_out = excluded.range_out
+            range_out = excluded.range_out,
+            range_clock = excluded.range_clock
         "#,
         params![
             mark.record_id.as_str(),
@@ -342,6 +355,7 @@ fn upsert_mark(
             new.note.as_deref(),
             new.range_in,
             new.range_out,
+            new.range_clock.map(RangeClock::as_str),
         ],
     )
     .map_err(|err| format!("failed to upsert review mark {}: {err}", mark.record_id))?;
@@ -401,6 +415,7 @@ fn patch_is_noop(
                 && old.note == new.note
                 && old.range_in == new.range_in
                 && old.range_out == new.range_out
+                && old.range_clock == new.range_clock
         }
         _ => false,
     })
@@ -725,6 +740,7 @@ mod tests {
         let span = RangeSpan {
             start: Some(1.0),
             end: Some(4.5),
+            clock: Some(RangeClock::Source),
         };
         patch_review_annotations(&dir, &[mark("relevant", Some("first"), None)], &[], &[]).unwrap();
         // Re-sending the identical mark is not a change.
@@ -811,7 +827,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "7");
+        assert_eq!(version, "8");
         assert!(table_has_column(&conn, "evidence_sources", "evidence_hash_origin").unwrap());
         let backup = fs::read_dir(dir.join("db"))
             .unwrap()
@@ -820,7 +836,7 @@ mod tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("case.db.backup-v5-to-v7-")
+                    .starts_with("case.db.backup-v5-to-v8-")
             });
         assert!(backup, "v5->v6 migration must leave a backup");
         let history = load_review_mark_history(&dir, None).unwrap();
@@ -837,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn every_older_schema_reaches_v7() {
+    fn every_older_schema_reaches_v8() {
         for version in ["1", "2", "3", "4", "5", "6"] {
             let dir = case(&format!("chain-v{version}"));
             let seed = Connection::open(case_db_path(&dir)).unwrap();
@@ -857,7 +873,7 @@ mod tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(stored, "7", "v{version}");
+            assert_eq!(stored, "8", "v{version}");
             assert_eq!(
                 load_review_mark_history(&dir, None).unwrap().len(),
                 1,
@@ -887,7 +903,7 @@ mod tests {
                     .file_name()
                     .unwrap()
                     .to_string_lossy()
-                    .starts_with(&format!("case.db.backup-v{version}-to-v7-")),
+                    .starts_with(&format!("case.db.backup-v{version}-to-v8-")),
                 "v{version}: {backups:?}"
             );
             let backup = open_readonly_case_db(&backups[0]).unwrap();
@@ -910,7 +926,7 @@ mod tests {
     /// every loaded value byte-identical, seed revision 1 for marks ∪ tag
     /// ids, and leave a backup.
     #[test]
-    fn v6_case_migrates_to_v7_losslessly_with_backup() {
+    fn v6_case_migrates_to_v8_losslessly_with_backup() {
         let dir = case("v6-lossless");
         let seed = Connection::open(case_db_path(&dir)).unwrap();
         seed.execute_batch(
@@ -989,7 +1005,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "7");
+        assert_eq!(version, "8");
         let backup = fs::read_dir(dir.join("db"))
             .unwrap()
             .filter_map(Result::ok)
@@ -997,10 +1013,10 @@ mod tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("case.db.backup-v6-to-v7-")
+                    .starts_with("case.db.backup-v6-to-v8-")
             });
-        assert!(backup, "v6->v7 migration must leave a backup");
-        // Re-opening at v7 is idempotent (no second seeding, no error).
+        assert!(backup, "v6->v8 migration must leave a backup");
+        // Re-opening at v8 is idempotent (no second seeding, no error).
         drop(conn);
         let conn = open_case_db(&dir).unwrap();
         init_schema(&conn).unwrap();
@@ -1165,6 +1181,7 @@ mod tests {
         let span = RangeSpan {
             start: Some(1.0),
             end: Some(2.5),
+            clock: None,
         };
         let marks = [mark("important", Some("same"), Some(span))];
         let tags = [TagEntry {

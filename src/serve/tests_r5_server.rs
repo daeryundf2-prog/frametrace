@@ -905,6 +905,12 @@ fn s15_records_meta_names_each_records_own_proxy() {
         crate::artifacts::source_hash8(&canonical)
     ));
     std::fs::write(&own, b"p").unwrap();
+    // Made again: the newer one counts.
+    let own = own.with_file_name(format!(
+        "{}_001.mp4",
+        own.file_stem().unwrap().to_string_lossy()
+    ));
+    std::fs::write(&own, b"p").unwrap();
     let legacy_proxy = proxies.join(format!(
         "{}_proxy_1700000000.mp4",
         crate::util::sanitize_filename("artifacts/carved/legacy.mp4")

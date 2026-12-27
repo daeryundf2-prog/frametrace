@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub(crate) const SCHEMA_VERSION: &str = "7";
+pub(crate) const SCHEMA_VERSION: &str = "8";
 
 pub fn case_db_path(case_dir: &Path) -> PathBuf {
     case_dir.join("db/case.db")
@@ -50,7 +50,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
     // RESERVED lock before ANY write, including the CREATE TABLE batch
     // below, so losers simply wait on busy_timeout.
     //
-    // A migration chain (v1..v6 -> v7) is backed up ONCE, before the chain
+    // A migration chain (v1..v7 -> v8) is backed up ONCE, before the chain
     // transaction begins, with SQLite's online backup API (a consistent
     // committed snapshot, never a file copy torn by spilled pages of an
     // open transaction), labelled with the version actually on disk:
@@ -71,7 +71,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
 }
 
 /// Schema versions [`init_schema`] migrates from.
-const MIGRATABLE_VERSIONS: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
+const MIGRATABLE_VERSIONS: [&str; 7] = ["1", "2", "3", "4", "5", "6", "7"];
 
 /// Reads `schema_version` without failing on a database that has no
 /// `schema_meta` table yet (fresh file → `None`).
@@ -110,18 +110,41 @@ fn backup_before_migration(conn: &Connection) -> Result<Option<String>, String> 
         .as_secs();
     let backup_name = format!("case.db.backup-v{version}-to-v{SCHEMA_VERSION}-{timestamp}");
     let backup_path = db_path.with_file_name(backup_name);
-    conn.backup(
-        rusqlite::MAIN_DB,
-        &backup_path,
-        None::<fn(rusqlite::backup::Progress)>,
-    )
-    .map_err(|err| {
-        format!(
+    write_backup(conn, &backup_path, None)?;
+    Ok(Some(version))
+}
+
+/// Writes the backup under an in-progress name and gives it its own name
+/// only when it is complete.
+fn write_backup(
+    conn: &Connection,
+    backup_path: &Path,
+    progress: Option<fn(rusqlite::backup::Progress)>,
+) -> Result<(), String> {
+    // What backups killed long ago left behind.
+    if let Some(folder) = backup_path.parent() {
+        for (path, result) in crate::join::sweep_stale_parts(folder) {
+            if let Err(err) = result {
+                eprintln!("warning: {err} ({})", path.display());
+            }
+        }
+    }
+    let part = crate::join::pid_part_path(backup_path, std::process::id());
+    let written = conn
+        .backup(rusqlite::MAIN_DB, &part, progress)
+        .map_err(|err| err.to_string())
+        .and_then(|()| crate::join::publish_part_as(&part, backup_path));
+    if !matches!(written, Ok(true)) {
+        let _ = std::fs::remove_file(&part);
+    }
+    match written {
+        // Taken = another process finished the same backup this second.
+        Ok(_) => Ok(()),
+        Err(err) => Err(format!(
             "failed to create SQLite migration backup {}: {err}",
             backup_path.display()
-        )
-    })?;
-    Ok(Some(version))
+        )),
+    }
 }
 
 fn init_schema_inner(conn: &Connection, backed_up: Option<&str>) -> Result<(), String> {
@@ -265,6 +288,7 @@ fn init_schema_locked(conn: &Connection) -> Result<(), String> {
             apply_schema_v5_columns(conn)?;
             apply_schema_v6_history(conn)?;
             apply_schema_v7_rev(conn)?;
+            apply_schema_v8_columns(conn)?;
             conn.execute(
                 "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
                 [SCHEMA_VERSION],
@@ -278,6 +302,7 @@ fn init_schema_locked(conn: &Connection) -> Result<(), String> {
             migrate_v4_to_v5(conn)?;
             migrate_v5_to_v6(conn)?;
             migrate_v6_to_v7(conn)?;
+            migrate_v7_to_v8(conn)?;
         }
         Some("2") => {
             migrate_v2_to_v3(conn)?;
@@ -285,23 +310,31 @@ fn init_schema_locked(conn: &Connection) -> Result<(), String> {
             migrate_v4_to_v5(conn)?;
             migrate_v5_to_v6(conn)?;
             migrate_v6_to_v7(conn)?;
+            migrate_v7_to_v8(conn)?;
         }
         Some("3") => {
             migrate_v3_to_v4(conn)?;
             migrate_v4_to_v5(conn)?;
             migrate_v5_to_v6(conn)?;
             migrate_v6_to_v7(conn)?;
+            migrate_v7_to_v8(conn)?;
         }
         Some("4") => {
             migrate_v4_to_v5(conn)?;
             migrate_v5_to_v6(conn)?;
             migrate_v6_to_v7(conn)?;
+            migrate_v7_to_v8(conn)?;
         }
         Some("5") => {
             migrate_v5_to_v6(conn)?;
             migrate_v6_to_v7(conn)?;
+            migrate_v7_to_v8(conn)?;
         }
-        Some("6") => migrate_v6_to_v7(conn)?,
+        Some("6") => {
+            migrate_v6_to_v7(conn)?;
+            migrate_v7_to_v8(conn)?;
+        }
+        Some("7") => migrate_v7_to_v8(conn)?,
         Some(SCHEMA_VERSION) => {
             apply_schema_v2_indexes(conn)?;
             apply_schema_v3_tables(conn)?;
@@ -309,6 +342,7 @@ fn init_schema_locked(conn: &Connection) -> Result<(), String> {
             apply_schema_v5_columns(conn)?;
             apply_schema_v6_history(conn)?;
             apply_schema_v7_rev(conn)?;
+            apply_schema_v8_columns(conn)?;
         }
         Some(version) => {
             return Err(format!("unsupported SQLite schema version: {version}"));
@@ -483,6 +517,38 @@ fn migrate_v6_to_v7(conn: &Connection) -> Result<(), String> {
         [SCHEMA_VERSION],
     )
     .map_err(|err| format!("failed to update SQLite schema version: {err}"))?;
+    Ok(())
+}
+
+/// v7 → v8: a range says which clock it was marked on. Existing ranges keep
+/// NULL — it was not recorded, and is not guessed.
+fn migrate_v7_to_v8(conn: &Connection) -> Result<(), String> {
+    // Databases of any earlier shape may lack parts of the earlier steps.
+    apply_schema_v3_tables(conn)?;
+    apply_schema_v4_columns(conn)?;
+    apply_schema_v5_columns(conn)?;
+    apply_schema_v6_history(conn)?;
+    apply_schema_v7_rev(conn)?;
+    apply_schema_v8_columns(conn)?;
+    conn.execute(
+        "UPDATE schema_meta SET value = ?1 WHERE key = 'schema_version'",
+        [SCHEMA_VERSION],
+    )
+    .map_err(|err| format!("failed to update SQLite schema version: {err}"))?;
+    Ok(())
+}
+
+fn apply_schema_v8_columns(conn: &Connection) -> Result<(), String> {
+    for (table, column) in [
+        ("review_marks", "range_clock"),
+        ("review_mark_history", "old_range_clock"),
+        ("review_mark_history", "new_range_clock"),
+    ] {
+        if !table_has_column(conn, table, column)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))
+                .map_err(|err| format!("failed to apply SQLite v8 {column} column: {err}"))?;
+        }
+    }
     Ok(())
 }
 
@@ -836,6 +902,54 @@ mod tests {
         let _ = fs::remove_dir_all(case_dir);
     }
 
+    /// A process killed while the backup is being written must not leave a
+    /// torn file under the name of a finished backup.
+    #[test]
+    fn an_unfinished_backup_never_has_the_backups_name() {
+        thread_local! {
+            static SEEN: std::cell::RefCell<(std::path::PathBuf, usize, bool)> =
+                const { std::cell::RefCell::new((std::path::PathBuf::new(), 0, false)) };
+        }
+        fn look(_: rusqlite::backup::Progress) {
+            SEEN.with_borrow_mut(|(path, steps, named)| {
+                *steps += 1;
+                *named |= path.exists();
+            });
+        }
+        let dir = std::env::temp_dir().join(format!("frametrace-backup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open(dir.join("case.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE big (body BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+             INSERT INTO big SELECT zeroblob(4000) FROM n;",
+        )
+        .unwrap();
+        let path = dir.join("case.db.backup-v1-to-v8-1");
+        SEEN.set((path.clone(), 0, false));
+        super::write_backup(&conn, &path, Some(look)).unwrap();
+        SEEN.with_borrow(|(_, steps, named)| {
+            assert!(*steps > 1, "the backup took several steps");
+            assert!(
+                !named,
+                "the final name existed before the backup was complete"
+            );
+        });
+        let copy = Connection::open(&path).unwrap();
+        let rows: i64 = copy
+            .query_row("SELECT count(*) FROM big", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 400);
+        let parts = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".part"))
+            .count();
+        assert_eq!(parts, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn migrates_v1_schema_to_current_with_backup() {
         let case_dir = std::env::temp_dir().join(format!(
@@ -870,7 +984,7 @@ mod tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("case.db.backup-v1-to-v7-")
+                    .starts_with("case.db.backup-v1-to-v8-")
             });
         assert!(backup_exists);
 
@@ -910,7 +1024,7 @@ mod tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("case.db.backup-v2-to-v7-")
+                    .starts_with("case.db.backup-v2-to-v8-")
             });
         assert!(backup_exists);
 
@@ -965,7 +1079,7 @@ mod tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("case.db.backup-v4-to-v7-")
+                    .starts_with("case.db.backup-v4-to-v8-")
             });
         assert!(backup_exists);
         let _ = fs::remove_dir_all(case_dir);

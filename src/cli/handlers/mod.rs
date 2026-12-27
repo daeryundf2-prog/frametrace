@@ -21,7 +21,7 @@ fn ensure_case(case_dir: &Path) -> Result<(), String> {
             case_dir.display()
         ));
     }
-    Ok(())
+    crate::tool_policy::require_case_without_outside_links(case_dir)
 }
 
 fn extract_json_number(text: &str, key: &str) -> Option<String> {

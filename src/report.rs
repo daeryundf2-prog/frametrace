@@ -847,7 +847,7 @@ function markCell(id) {{
     if (mark.examiner) parts.push(`<span class="muted">검토자: ${{escapeHtml(mark.examiner)}}</span>`);
     const range = mark.range;
     if (range && (Number.isFinite(range.in) || Number.isFinite(range.out))) {{
-      parts.push(`<span class="muted">구간: ${{escapeHtml(fmtSeconds(range.in))}} ~ ${{escapeHtml(fmtSeconds(range.out))}}</span>`);
+      parts.push(`<span class="muted">구간: ${{escapeHtml(fmtSeconds(range.in))}} ~ ${{escapeHtml(fmtSeconds(range.out))}}${{range.clock === "proxy" ? " (프록시 기준)" : ""}}</span>`);
     }}
   }}
   if (tags.length) parts.push(`<span class="muted">태그: ${{tags.map(escapeHtml).join(", ")}}</span>`);

@@ -43,6 +43,10 @@ pub struct TelemetryPoint {
 struct PointSink {
     points: Vec<TelemetryPoint>,
     total: usize,
+    /// NMEA sentences dropped because their own checksum does not match.
+    bad_checksum: usize,
+    /// NMEA points whose sentence carried no checksum that can be checked.
+    unchecked: usize,
 }
 
 impl PointSink {
@@ -107,6 +111,20 @@ pub struct TelemetryReport {
     pub note: String,
 }
 
+/// Whether `sentence` agrees with its own `*hh` checksum (XOR of the bytes
+/// between `$` and `*`). `None` = it carries none that can be checked: no
+/// `*`, not two hex digits, or the `00` some recorders write as a filler.
+fn checksum_ok(sentence: &str) -> Option<bool> {
+    let (body, sum) = sentence.split_once('*')?;
+    let digits = sum.get(..2)?;
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let stated = u8::from_str_radix(digits, 16).ok()?;
+    let computed = body.bytes().skip(1).fold(0u8, |acc, byte| acc ^ byte);
+    (stated != 0 || computed == 0).then_some(stated == computed)
+}
+
 /// Parses one NMEA sentence (RMC or GGA, any `$G?` talker). Returns a
 /// point only when a valid lat/lon pair is present.
 fn parse_nmea(sentence: &str) -> Option<TelemetryPoint> {
@@ -124,6 +142,9 @@ fn parse_nmea(sentence: &str) -> Option<TelemetryPoint> {
             }
             let lat = parse_coord(f[3], f[4])?;
             let lon = parse_coord(f[5], f[6])?;
+            if !plausible_fix(lat, lon) {
+                return None;
+            }
             let speed = f[7].parse::<f64>().ok().map(|k| k * 1.852);
             let ts = rmc_unix(f[1], f[9]);
             Some(TelemetryPoint {
@@ -135,11 +156,15 @@ fn parse_nmea(sentence: &str) -> Option<TelemetryPoint> {
             })
         }
         "GGA" => {
-            if f.len() < 10 {
+            // Field 6 = fix quality; 0 is "no fix" (a stale or empty place).
+            if f.len() < 10 || f[6] == "0" {
                 return None;
             }
             let lat = parse_coord(f[2], f[3])?;
             let lon = parse_coord(f[4], f[5])?;
+            if !plausible_fix(lat, lon) {
+                return None;
+            }
             let alt = f[9].parse::<f64>().ok();
             Some(TelemetryPoint {
                 lat,
@@ -203,7 +228,8 @@ fn rmc_unix(time: &str, date: &str) -> Option<f64> {
 /// Scans raw bytes for NMEA sentences ($G?RMC / $G?GGA). Sentences are
 /// located anywhere in the byte stream — dashcams often embed them
 /// mid-record between binary fields, so no line-start alignment is
-/// assumed; each candidate is bounded by the next CR/LF or 200 bytes.
+/// assumed; each candidate ends at the first byte that is not printable
+/// ASCII, at the next sentence, or after 200 bytes.
 fn scan_nmea_bytes(bytes: &[u8], points: &mut PointSink) {
     let mut pos = 0usize;
     while pos + 1 < bytes.len() {
@@ -212,19 +238,24 @@ fn scan_nmea_bytes(bytes: &[u8], points: &mut PointSink) {
         };
         let start = pos + off;
         let hard_end = (start + 200).min(bytes.len());
-        let end = bytes[start..hard_end]
+        let end = bytes[start + 1..hard_end]
             .iter()
-            .position(|b| *b == b'\n' || *b == b'\r')
-            .map(|e| start + e)
+            .position(|b| !matches!(b, b' '..=b'~') || *b == b'$')
+            .map(|e| start + 1 + e)
             .unwrap_or(hard_end);
         let line = String::from_utf8_lossy(&bytes[start..end]);
         if line.len() > 10
             && line
                 .get(3..)
                 .is_some_and(|rest| rest.starts_with("RMC,") || rest.starts_with("GGA,"))
-            && let Some(p) = parse_nmea(&line)
         {
-            points.push(p);
+            let checked = checksum_ok(&line);
+            if checked == Some(false) {
+                points.bad_checksum += 1;
+            } else if let Some(p) = parse_nmea(&line) {
+                points.unchecked += usize::from(checked.is_none());
+                points.push(p);
+            }
         }
         pos = start + 2;
     }
@@ -597,7 +628,7 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
     }
     let total_points = points.total;
     let truncated = points.truncated();
-    let mut points = points.points;
+    let (bad_checksum, unchecked) = (points.bad_checksum, points.unchecked);
     let source = if sources.is_empty() {
         "none".to_string()
     } else {
@@ -605,12 +636,7 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
     };
     let has_camm = camm_stats.is_some();
 
-    // Sort by timestamp where present; keep stream order otherwise.
-    points.sort_by(|a, b| {
-        a.ts_unix
-            .partial_cmp(&b.ts_unix)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let points = in_time_order(points.points);
     let tss: Vec<f64> = points.iter().filter_map(|p| p.ts_unix).collect();
     let max_speed = points
         .iter()
@@ -640,15 +666,52 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
         points,
         unparsed_streams: unparsed,
         camm: camm_stats,
-        note: build_note(&source, has_camm, truncated.then_some(total_points)),
+        note: build_note(
+            &source,
+            has_camm,
+            truncated.then_some(total_points),
+            bad_checksum,
+            unchecked,
+        ),
     })
 }
 
-fn build_note(source: &str, has_camm: bool, truncated_total: Option<usize>) -> String {
+/// The track in time order. A point without a time of its own (GGA has no
+/// date) stays behind the timed point it followed in the stream.
+fn in_time_order(points: Vec<TelemetryPoint>) -> Vec<TelemetryPoint> {
+    let mut last = f64::NEG_INFINITY;
+    let mut keyed: Vec<(f64, TelemetryPoint)> = points
+        .into_iter()
+        .map(|point| {
+            last = point.ts_unix.unwrap_or(last);
+            (last, point)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    keyed.into_iter().map(|(_, point)| point).collect()
+}
+
+fn build_note(
+    source: &str,
+    has_camm: bool,
+    truncated_total: Option<usize>,
+    bad_checksum: usize,
+    unchecked: usize,
+) -> String {
     let mut parts = Vec::new();
     if let Some(total) = truncated_total {
         parts.push(format!(
             "TRUNCATED: {total} points were decoded but only the first {MAX_POINTS} are kept; the track, first/last timestamps and maximum speed cover the kept points only."
+        ));
+    }
+    if bad_checksum > 0 {
+        parts.push(format!(
+            "{bad_checksum} NMEA sentence(s) failed their own checksum (damaged data) and are not in the track."
+        ));
+    }
+    if unchecked > 0 {
+        parts.push(format!(
+            "{unchecked} NMEA point(s) come from sentences without a usable checksum (damage could not be checked)."
         ));
     }
     if source == "none" {
@@ -768,13 +831,102 @@ mod tests {
     fn scans_sentences_out_of_binary_bytes() {
         let mut bytes = vec![0u8; 64];
         bytes.extend_from_slice(
-            b"$GNRMC,120000.00,A,3723.2000,N,12658.0000,E,30.0,0.0,010124,0,E*00\r\n",
+            b"$GNRMC,120000.00,A,3723.2000,N,12658.0000,E,30.0,0.0,010124,0,E*61\r\n",
         );
         bytes.extend_from_slice(&[0xAB; 32]);
         let mut points = PointSink::default();
         scan_nmea_bytes(&bytes, &mut points);
         assert_eq!(points.points.len(), 1);
         assert!((points.points[0].lat - 37.386666).abs() < 0.001);
+    }
+
+    fn sentence(body: &str) -> String {
+        let sum = body.bytes().fold(0u8, |acc, byte| acc ^ byte);
+        format!("${body}*{sum:02X}\r\n")
+    }
+
+    /// A damaged file: one flipped digit moves the car by kilometres. The
+    /// sentence's own checksum says so.
+    #[test]
+    fn a_sentence_failing_its_checksum_is_not_a_position() {
+        let good = sentence("GPRMC,120000.00,A,3723.2000,N,12658.0000,E,30.0,0.0,010124,0,E");
+        let flipped = good.replace("3723.2", "3753.2");
+        let mut points = PointSink::default();
+        scan_nmea_bytes(format!("{good}{flipped}").as_bytes(), &mut points);
+        assert_eq!(points.points.len(), 1);
+        assert!((points.points[0].lat - 37.386666).abs() < 0.001);
+        assert_eq!(points.bad_checksum, 1);
+    }
+
+    /// Review P1-2: recorders that write no (or no usable) checksum, with
+    /// binary data right behind the sentence, are not damaged files.
+    #[test]
+    fn a_sentence_without_a_usable_checksum_is_kept() {
+        let rmc = "$GPRMC,120000.00,A,3723.2000,N,12658.0000,E,30.0,0.0,010124,0,E";
+        let gga = sentence("GPGGA,120001.00,3723.2,N,12658.0,E,1,08,0.9,50,M,,M,,");
+        for (tail, points_expected) in [
+            (&b"\0\x01\x2a\x7f\x03\xff"[..], 1),
+            (&[b"\0", gga.as_bytes()].concat(), 2),
+            (gga.as_bytes(), 2),
+            (b"*00\r\n", 1),
+            (b"*\r\n", 1),
+            (b"*7\r\n", 1),
+            (b"\xb0\xa1*41", 1),
+        ] {
+            let mut points = PointSink::default();
+            scan_nmea_bytes(&[rmc.as_bytes(), tail].concat(), &mut points);
+            assert_eq!(points.points.len(), points_expected, "{tail:?}");
+            assert!(points.points[0].speed_kmh.is_some(), "{tail:?}");
+            assert_eq!(points.bad_checksum, 0, "{tail:?}");
+        }
+    }
+
+    /// GGA fix quality 0 = the receiver had no fix; latitudes beyond the
+    /// pole are not positions.
+    #[test]
+    fn sentences_without_a_fix_or_place_are_not_positions() {
+        assert!(parse_nmea("$GPGGA,120000,3723.2,N,12658.0,E,1,08,0.9,50,M,,M,,").is_some());
+        assert!(parse_nmea("$GPGGA,120000,3723.2,N,12658.0,E,0,00,,,M,,M,,").is_none());
+        assert!(parse_nmea("$GPGGA,120000,12658.0,N,12658.0,E,1,08,0.9,50,M,,M,,").is_none());
+    }
+
+    /// GGA carries no date, so its points have no time: they used to be
+    /// sorted in front of every RMC point, drawing the drive twice.
+    #[test]
+    fn the_track_keeps_its_order_when_only_some_points_have_a_time() {
+        let mut bytes = Vec::new();
+        for minute in [2, 0, 1] {
+            let lat = format!("37{minute:02}.0000");
+            bytes.extend(
+                sentence(&format!(
+                    "GPRMC,12{minute:02}00.00,A,{lat},N,12658.0000,E,30.0,0.0,010124,0,E"
+                ))
+                .bytes(),
+            );
+            bytes.extend(
+                sentence(&format!(
+                    "GPGGA,12{minute:02}00.00,{lat},N,12658.0000,E,1,08,0.9,50,M,,M,,"
+                ))
+                .bytes(),
+            );
+        }
+        let mut points = PointSink::default();
+        scan_nmea_bytes(&bytes, &mut points);
+        let track: Vec<_> = in_time_order(points.points)
+            .iter()
+            .map(|p| ((p.lat * 60.0).round() as i64 - 37 * 60, p.ts_unix.is_some()))
+            .collect();
+        assert_eq!(
+            track,
+            [
+                (0, true),
+                (0, false),
+                (1, true),
+                (1, false),
+                (2, true),
+                (2, false)
+            ]
+        );
     }
 
     /// Builds a camm case-6 GPS packet exactly as the public Camera Motion
@@ -1013,7 +1165,7 @@ mod tests {
     /// points stay capped, but every decoded point is counted.
     #[test]
     fn point_cap_is_reported_not_silent() {
-        let sentence = b"$GNRMC,120000.00,A,3723.2000,N,12658.0000,E,30.0,0.0,010124,0,E*00\r\n";
+        let sentence = b"$GNRMC,120000.00,A,3723.2000,N,12658.0000,E,30.0,0.0,010124,0,E*61\r\n";
         let mut bytes = Vec::with_capacity(sentence.len() * (MAX_POINTS + 5));
         for _ in 0..MAX_POINTS + 5 {
             bytes.extend_from_slice(sentence);
@@ -1023,7 +1175,7 @@ mod tests {
         assert_eq!(points.points.len(), MAX_POINTS);
         assert_eq!(points.total, MAX_POINTS + 5);
         assert!(points.truncated());
-        let note = build_note("nmea-data-stream", false, Some(points.total));
+        let note = build_note("nmea-data-stream", false, Some(points.total), 0, 0);
         assert!(note.starts_with("TRUNCATED: 20005 points"), "{note}");
         // The report serializes both fields.
         let report = TelemetryReport {

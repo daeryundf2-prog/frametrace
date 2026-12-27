@@ -11,7 +11,7 @@ function rangeValid(range) {
 }
 function normRange(range) {
   return rangeValid(range)
-    ? { in: Number.isFinite(range.in) ? range.in : null, out: Number.isFinite(range.out) ? range.out : null }
+    ? { in: Number.isFinite(range.in) ? range.in : null, out: Number.isFinite(range.out) ? range.out : null, ...(range.clock === "proxy" || range.clock === "source" ? { clock: range.clock } : {}) }
     : null;
 }
 function sameRange(a, b) {
@@ -38,7 +38,7 @@ function marksPayload(opts) {
   const rangeOfId = id => {
     const r = state.ranges && state.ranges[id];
     return r && (Number.isFinite(r.in) || Number.isFinite(r.out))
-      ? { in: Number.isFinite(r.in) ? r.in : null, out: Number.isFinite(r.out) ? r.out : null }
+      ? { in: Number.isFinite(r.in) ? r.in : null, out: Number.isFinite(r.out) ? r.out : null, ...(r.clock === "proxy" || r.clock === "source" ? { clock: r.clock } : {}) }
       : null;
   };
   const ids = new Set(state.dirtyIds || []);
@@ -2314,7 +2314,7 @@ state.pageSize = Number(els.pageSize.value) || 100;
 function rangeText(range) {
   const r = normRange(range);
   const p = v => Number.isFinite(v) ? `${v.toFixed(1)}s` : "—";
-  return r ? `${p(r.in)} ~ ${p(r.out)}` : t("range.none");
+  return r ? `${p(r.in)} ~ ${p(r.out)}${r.clock === "proxy" ? " · " + t("range.proxy") : ""}` : t("range.none");
 }
 
 // A2 (standalone, file://): ranges an older page kept in this browser's

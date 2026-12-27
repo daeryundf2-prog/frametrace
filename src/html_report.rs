@@ -794,7 +794,14 @@ function unplayable(a) {{
   if (UNPLAYABLE_EXTS.has(ext)) return true;
   return !BROWSER_EXTS.has(ext) && !!ext;
 }}
-const fmtSize = n => n >= 1e9 ? (n/1e9).toFixed(2)+" GB" : n >= 1e6 ? (n/1e6).toFixed(1)+" MB" : (n||0)+" B";
+const fmtBytes = value => {{
+  if (!Number.isFinite(value)) return "-";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let current = value;
+  let unit = 0;
+  while (current >= 1024 && unit < units.length - 1) {{ current /= 1024; unit += 1; }}
+  return `${{current.toFixed(unit === 0 ? 0 : 1)}} ${{units[unit]}}`;
+}};
 const hex = n => "0x" + (n||0).toString(16);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}})[c]);
 
@@ -845,7 +852,7 @@ document.getElementById("metrics").innerHTML = [
   ["인덱스 동일", dupN, ""],
   [unaudited("스캔 완료"), R.scan_complete ? "전체 완료" : "부분 스캔", R.scan_complete ? "" : "fail"],
   [unaudited("상한 도달"), R.candidate_limit_reached ? "예" : "아니오", R.candidate_limit_reached ? "fail" : ""],
-  [unaudited("원본 크기"), fmtSize(R.source_size_bytes), ""],
+  [unaudited("원본 크기"), fmtBytes(R.source_size_bytes), ""],
   [unaudited("경고"), warnN, warnN ? "warn" : ""],
 ].map(([k,v,c]) => `<div class="metric ${{c}}"><b>${{v}}</b>${{k}}</div>`).join("");
 
@@ -884,7 +891,7 @@ function rows() {{
   let list = ARTIFACTS.filter(a =>
     (!state.ext || (a.extension || "?") === state.ext) &&
     (!state.status || (a.validation_status || "?") === state.status) &&
-    (!state.big || (a.size_bytes || 0) > 50_000_000) &&
+    (!state.big || (a.size_bytes || 0) > 50 * 1024 * 1024) &&
     (!state.newOnly || !INDEXED_SHAS.has(a.sha256)) &&
     (!state.q || [a.id, a.output_path, a.validation_note].join(" ").toLowerCase().includes(state.q)));
   // Runs stay grouped (latest run first); the chosen column sorts within a run.
@@ -901,7 +908,7 @@ function render() {{
   const list = rows();
   document.getElementById("countLine").textContent = `${{list.length}} / ${{ARTIFACTS.length}} 표시`;
   tbody.innerHTML = list.map(a => `<tr data-id="${{esc(a.id)}}">
-    <td class="muted">${{esc(a.run_label || "-")}}</td><td>${{esc(a.id)}}</td><td>${{esc(a.extension || "-")}}</td><td>${{fmtSize(a.size_bytes)}}</td>
+    <td class="muted">${{esc(a.run_label || "-")}}</td><td>${{esc(a.id)}}</td><td>${{esc(a.extension || "-")}}</td><td>${{fmtBytes(a.size_bytes)}}</td>
     <td title="${{a.offset}}">${{hex(a.offset)}}</td>
     <td>${{!trusted(a) ? '<span class="badge">-</span>' : INDEXED_SHAS.has(a.sha256) ? '<span class="badge">중복</span>' : '<span class="badge ok">신규</span>'}}</td>
     <td><span class="badge ${{!trusted(a) ? "" : (a.validation_status||"").includes("failed") ? "failed" : (a.validation_status||"").includes("confirmed") ? "ok" : ""}}">${{esc(a.validation_status || "-")}}</span></td>
@@ -928,7 +935,7 @@ function showDetail(a) {{
   el.innerHTML = `
     <div class="kv"><b>ID</b>${{esc(a.id)}}</div>
     <div class="kv"><b>출력 경로</b>${{esc(a.output_path)}}</div>
-    <div class="kv"><b>오프셋 / 크기</b>${{hex(a.offset)}} (${{a.offset}}) / ${{fmtSize(a.size_bytes)}}</div>
+    <div class="kv"><b>오프셋 / 크기</b>${{hex(a.offset)}} (${{a.offset}}) / ${{fmtBytes(a.size_bytes)}}</div>
     <div class="kv"><b>SHA-256</b>${{esc(a.sha256)}}</div>
     <div class="kv"><b>검증 상태</b>${{esc(a.validation_status)}}</div>
     <div class="kv"><b>신뢰</b>${{esc(a.trust_label)}}${{trusted(a) ? "" : " — 이 항목은 카빙 결과로 보지 마십시오"}}</div>
@@ -1648,6 +1655,31 @@ process.on("exit", code => { if (code === 0) console.log("SHOWN:" + JSON.stringi
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.starts_with("2023-11-14 22:13:20 UTC (현지 "), "{text}");
         assert!(text.contains(" UTC+") || text.contains(" UTC-"), "{text}");
+    }
+
+    /// One size, one text: the carve report counted 1 MB as 1,000,000 bytes
+    /// while the viewer and the case report count 1,048,576.
+    #[test]
+    fn carve_report_sizes_read_like_the_viewer() {
+        let carve = render_carve_report_html("{}", "", "{}", "[]", Path::new("case"), "{}");
+        let sizes = |html: &str| {
+            let start = html
+                .find("const fmtBytes")
+                .or_else(|| html.find("function fmtBytes"))
+                .unwrap();
+            let end = html[start..].find("\n}").unwrap() + start + 2;
+            let output = Command::new("node")
+                .arg("-e")
+                .arg(format!(
+                    "{}\nprocess.stdout.write([0, 999, 52428800, 1200000000, null].map(fmtBytes).join());",
+                    &html[start..end]
+                ))
+                .output()
+                .expect("node is required for report rendering tests");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(sizes(&carve), "0 B,999 B,50.0 MB,1.1 GB,-");
+        assert_eq!(sizes(&carve), sizes(VIEWER_JS));
     }
 
     /// E4 follow-up: carve ids are run-unique, so every run is shown,

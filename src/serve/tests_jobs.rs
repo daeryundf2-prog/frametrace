@@ -914,6 +914,51 @@ fn double_export_returns_the_same_job_and_clip_sha256() {
     assert_ne!(other["job"]["id"], id.as_str());
 }
 
+/// What an export says about its clip (shorter than asked, pictures moved)
+/// must reach the job the viewer shows, not only a console.
+#[test]
+fn a_clips_warnings_are_on_its_job() {
+    let case_dir = temp_case("clip-warnings");
+    let exe = fake_cli(
+        &case_dir,
+        &format!(
+            "out=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"--output\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\nprintf clip > \"$out\"\necho \"{}short by 3.0 s\" >&2",
+            crate::util::tokened_marker(
+                crate::util::STEP_WARNING_MARKER,
+                &format!("${{{}}}", crate::util::STEP_WARNING_ENV)
+            )
+        ),
+        &format!(
+            "{CMD_FIND_OUTPUT}\necho clip> \"%out%\"\necho {}short by 3.0 s 1>&2\nexit /b 0",
+            crate::util::tokened_marker(
+                crate::util::STEP_WARNING_MARKER,
+                &format!("%{}%", crate::util::STEP_WARNING_ENV)
+            )
+        ),
+    );
+    let state = bound_state(&case_dir, "review-ready");
+    let req = request("POST", "/api/export-clip", "", &clip_body(""));
+    let first = parse(&export_clip_with_exe(&req, &state, &exe));
+    let query = format!("job={}", first["job"]["id"].as_str().unwrap());
+    let job = || {
+        parse(&api_export_clip_status(
+            &request("GET", "/api/export-clip-status", &query, ""),
+            &state,
+        ))["job"]
+            .clone()
+    };
+    wait_for("clip done", Duration::from_secs(20), || {
+        job()["state"] != "running"
+    });
+    let job = job();
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(
+        job["warnings"],
+        serde_json::json!(["short by 3.0 s"]),
+        "{job}"
+    );
+}
+
 /// SEC-06: the exhibit label is one `--exhibit=<value>` argv token, so a
 /// value starting with `-` cannot become a separate flag.
 #[test]

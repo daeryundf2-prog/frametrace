@@ -1082,6 +1082,9 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
         return "{\"ok\":false,\"error\":\"해당 폴더에 case.json이 없습니다 — 기존 케이스 폴더가 아닙니다.\"}"
             .to_string();
     }
+    if let Err(err) = crate::tool_policy::require_case_without_outside_links(&case_dir) {
+        return api_err(&err);
+    }
     let has_review = case_dir.join("review/index.html").is_file();
     // A case whose enrichment pass was cancelled (or failed) before
     // make-review still has a reviewable index (UX-02).

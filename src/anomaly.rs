@@ -1416,7 +1416,7 @@ fn dav_sequence_findings(row: &IndexedRow, frames: &[crate::dav::DavFrame]) -> V
     out
 }
 
-fn packed_date_seconds(frame: &crate::dav::DavFrame) -> Option<i64> {
+pub(crate) fn packed_date_seconds(frame: &crate::dav::DavFrame) -> Option<i64> {
     let (year, month, day, hour, minute, second) = frame.date_breakdown();
     let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
     let month_days = [

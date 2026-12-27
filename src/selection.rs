@@ -51,8 +51,13 @@ fn parse_range_field(
     let obj = raw.as_object().ok_or_else(|| bad("expected an object"))?;
     // Only an explicit {in, out} object may touch the stored range: an
     // object with other keys (e.g. start/end) must not silently clear it.
-    if let Some(unknown) = obj.keys().find(|key| !matches!(key.as_str(), "in" | "out")) {
-        return Err(bad(&format!("unknown key {unknown:?} (expected in/out)")));
+    if let Some(unknown) = obj
+        .keys()
+        .find(|key| !matches!(key.as_str(), "in" | "out" | "clock"))
+    {
+        return Err(bad(&format!(
+            "unknown key {unknown:?} (expected in/out/clock)"
+        )));
     }
     if !obj.contains_key("in") && !obj.contains_key("out") {
         return Err(bad("expected explicit in and/or out keys"));
@@ -73,7 +78,20 @@ fn parse_range_field(
     {
         return Err(bad("out must be greater than in"));
     }
-    Ok(Some(crate::case_db::RangeSpan { start, end }))
+    let clock = match obj.get("clock") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(crate::case_db::RangeClock::parse)
+                .ok_or_else(|| bad("clock must be \"source\" or \"proxy\""))?,
+        ),
+    };
+    Ok(Some(crate::case_db::RangeSpan {
+        start,
+        end,
+        clock: clock.filter(|_| start.is_some() || end.is_some()),
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

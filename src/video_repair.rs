@@ -1497,37 +1497,12 @@ fn repair_mp4(
         fs::write(&raw, &stream)
             .map_err(|err| format!("failed to write {}: {err}", raw.display()))?;
         let _ = fs::remove_file(&part);
-        let mut command = Command::new(&ffmpeg);
-        command
-            .args(["-y", "-v", "error", "-fflags", "+genpts", "-r"])
-            .arg(format!("{:.3}", config.fps))
-            .args(["-f", if config.hevc { "hevc" } else { "h264" }, "-i"])
-            .arg(&raw)
-            .args([
-                "-c:v",
-                "copy",
-                "-an",
-                "-movflags",
-                "+faststart",
-                "-f",
-                "mp4",
-            ])
-            .arg(&part);
-        let remuxed = crate::util::run_with_timeout(&mut command, Some(600));
+        let remuxed =
+            crate::es_remux::remux(&ffmpeg, &raw, config.hevc, config.fps, &part, Some(600));
         let _ = fs::remove_file(&raw);
-        match remuxed {
-            Ok(output) if output.status.success() && part.is_file() => {}
-            Ok(output) => {
-                last_error = format!(
-                    "ffmpeg remux failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-                continue;
-            }
-            Err(err) => {
-                last_error = err;
-                continue;
-            }
+        if let Err(err) = remuxed {
+            last_error = err;
+            continue;
         }
         let errors = decode_errors(&ffmpeg, &part);
         let better = best.as_ref().is_none_or(|(known, ..)| errors < *known);
@@ -1568,6 +1543,10 @@ fn repair_mp4(
             config.fps
         )),
     }
+    notes.push(
+        "프레임 시각은 이 프레임레이트로 일정하게 매긴 것이며 원본에 기록된 시각이 아닙니다"
+            .to_string(),
+    );
     if walk.resyncs > 0 || walk.skipped > 0 {
         notes.push(format!(
             "영상이 아닌 구간 {}곳({} 바이트)을 건너뛰었습니다",

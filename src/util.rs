@@ -1408,6 +1408,17 @@ pub fn print_step_warning(message: &str) {
     }
 }
 
+/// A warning that belongs to a command's result: beside it on the console,
+/// and on the job when the workstation runs the command
+/// ([`print_step_warning`]).
+pub fn print_result_warning(message: &str) {
+    if step_warning_token().is_some() {
+        print_step_warning(message);
+    } else {
+        println!("warning: {message}");
+    }
+}
+
 pub fn path_to_file_url(path: &Path) -> String {
     // `std::fs::canonicalize` returns `\\?\`-prefixed paths on Windows; those
     // prefixes would survive into the URL and break it (`file:////?/C:/...`),

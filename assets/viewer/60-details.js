@@ -114,6 +114,7 @@ function renderDetails() {
     els.mediaStage.querySelectorAll("video").forEach(v => {
       v.playbackRate = state.layout.rate || 1;
       v.addEventListener("loadedmetadata", applyVideoScale);
+      trackShownFrame(v);
     });
     mediaRenderedFor = mediaKey;
   }

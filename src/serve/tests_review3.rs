@@ -227,6 +227,7 @@ fn signoff_content_json_unchanged_by_revision_table() {
             range: Some(crate::case_db::RangeSpan {
                 start: Some(1.5),
                 end: Some(4.0),
+                clock: None,
             }),
         },
     ];
@@ -314,6 +315,7 @@ fn running_clip(id: &str, key: &str, output: PathBuf) -> ClipJob {
         sha256: None,
         size_bytes: None,
         error: None,
+        warnings: Vec::new(),
         cancel_requested: false,
         progress_path: None,
         expected_bytes: None,

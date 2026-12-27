@@ -335,9 +335,9 @@ function sanitizeSelector(value) {
 }
 
 function proxyPathFor(record) {
-  // Session-stored choice wins; otherwise fall back to a proxy that already
-  // existed on disk when the review bundle was generated.
-  return state.proxies?.[record.id] || record.proxyPath || "";
+  // The case's listing names the newest proxy; one this browser remembers
+  // may have been made again since.
+  return record.proxyPath || state.proxies?.[record.id] || "";
 }
 
 // When the viewer is served by the local examiner workstation (http://127.0.0.1),
@@ -345,10 +345,13 @@ function proxyPathFor(record) {
 // server's Range-enabled /media endpoint instead. Opening the page directly
 // from disk keeps the original file:// URL. An unplayable container prefers
 // its generated proxy in both modes — the original would never decode.
+function playsProxy(record) {
+  return !!proxyPathFor(record) && (!!state.proxies?.[record.id] || !!needsProxy(record));
+}
 function mediaSrcFor(record) {
   const proxy = proxyPathFor(record);
   const unplayable = needsProxy(record);
-  const preferProxy = !!proxy && (!!state.proxies?.[record.id] || !!unplayable);
+  const preferProxy = playsProxy(record);
   // An unplayable record without a proxy returns "" so the detail pane
   // renders the auto-build/offline-guidance fallback instead of a player
   // that can never decode the source.
@@ -847,13 +850,13 @@ function parseRate(value) {
   return Number.isFinite(fps) && fps > 0 ? fps : undefined;
 }
 function videoFps(video) {
-  const direct = parseRate(video.fps);
-  if (direct) return direct;
+  return parseRate(video.fps) || streamRate(video, "avg_frame_rate") || streamRate(video, "r_frame_rate");
+}
+function streamRate(video, key) {
   let probe = video.ffprobe;
   if (typeof probe === "string") { try { probe = JSON.parse(probe); } catch { probe = null; } }
   const stream = (probe && Array.isArray(probe.streams) ? probe.streams : []).find(st => st && st.codec_type === "video");
-  if (!stream) return undefined;
-  return parseRate(stream.avg_frame_rate) || parseRate(stream.r_frame_rate);
+  return stream ? parseRate(stream[key]) : undefined;
 }
 
 // R9 U1: a validation this PC could not authenticate never confirms a
@@ -1228,6 +1231,7 @@ const records = [
       modifiedUnix: video.modified_unix,
       inode: video.inode,
       fps: videoFps(video),
+      tickRate: streamRate(video, "r_frame_rate"),
       serverProxy: serverProxyOf(video),
       validation,
       validationFlags: validationFlagsByPath.get(normalizePath(video.source_path)) || []
@@ -1797,7 +1801,7 @@ function nextDraftSeq() {
 }
 function draftNormRange(r) {
   return r && typeof r === "object" && (Number.isFinite(r.in) || Number.isFinite(r.out))
-    ? { in: Number.isFinite(r.in) ? r.in : null, out: Number.isFinite(r.out) ? r.out : null }
+    ? { in: Number.isFinite(r.in) ? r.in : null, out: Number.isFinite(r.out) ? r.out : null, ...(r.clock === "proxy" || r.clock === "source" ? { clock: r.clock } : {}) }
     : null;
 }
 function draftRangeOf(id) {
