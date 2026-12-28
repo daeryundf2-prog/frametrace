@@ -1659,9 +1659,9 @@ fn repair_mp4(
         notes.push(leading_note(walk.leading_dropped));
     }
     match &reference {
-        _ if config.fps_assumed=>notes.push(format!("코덱 설정 출처: {}. 프레임 간격이 미상 또는 가변이라 {:.0}fps로 가정했습니다. 재생 속도와 길이는 실제와 다를 수 있습니다", if reference.is_some(){"참조 영상"}else if own.as_ref()==Some(&config){"자체 moov"}else{"영상 데이터"}, config.fps)),
+        _ if config.fps_assumed=>notes.push(format!("코덱 설정 출처: {}. 유효한 시간표가 없어 {:.0}fps로 가정했습니다. 재생 속도와 길이는 실제와 다를 수 있습니다", if reference.is_some(){"참조 영상"}else if own.as_ref()==Some(&config){"자체 moov"}else{"영상 데이터"}, config.fps)),
         Some((path, _)) => notes.push(format!(
-            "코덱 설정(SPS/PPS)과 프레임레이트({:.2}fps)는 참조 영상 {}에서 가져왔습니다",
+            "코덱 설정(SPS/PPS)과 평균 프레임레이트({:.2}fps)는 참조 영상 {}에서 가져왔습니다",
             config.fps,
             path.file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -1672,7 +1672,7 @@ fn repair_mp4(
             config.fps
         )),
         None => notes.push(format!(
-            "코덱 설정과 프레임레이트({:.2}fps)는 파일 자체의 moov에서 가져왔습니다",
+            "코덱 설정과 평균 프레임레이트({:.2}fps)는 파일 자체의 moov에서 가져왔습니다",
             config.fps
         )),
     }
@@ -2127,17 +2127,22 @@ fn sample_rate(data: &[u8], stbl: (usize, usize), timescale: Option<u32>) -> Opt
     let (start, end) = child(data, stbl, b"stts")?;
     let table = data.get(start..end)?;
     let count = be32(table, 4)? as usize;
-    if count == 0 || count != (table.len().checked_sub(8)? / 8) {
+    if count == 0 || count.checked_mul(8)? != table.len().checked_sub(8)? {
         return None;
     }
-    let delta = be32(table, 12)?;
-    if delta == 0
-        || (0..count)
-            .any(|i| be32(table, 8 + i * 8) == Some(0) || be32(table, 12 + i * 8) != Some(delta))
-    {
-        return None;
+    // Each stts run describes n samples, not one observation. Millisecond
+    // clocks regularly alternate deltas even for constant-rate recordings.
+    let (mut samples, mut ticks) = (0u64, 0u64);
+    for run in table[8..].chunks_exact(8) {
+        let n = u64::from(be32(run, 0)?);
+        let delta = u64::from(be32(run, 4)?);
+        if n == 0 || delta == 0 {
+            return None;
+        }
+        samples = samples.checked_add(n)?;
+        ticks = ticks.checked_add(n * delta)?;
     }
-    Some(f64::from(scale) / f64::from(delta))
+    Some(f64::from(scale) * samples as f64 / ticks as f64)
 }
 #[test]
 fn redo_unknown_rate() {
@@ -2148,5 +2153,23 @@ fn redo_unknown_rate() {
     ];
     assert_eq!(sample_rate(&table, (0, 32), Some(30)), Some(15.0));
     table[31] = 1;
+    assert_eq!(sample_rate(&table, (0, 32), Some(30)), Some(20.0));
+    for fps in 11..=40 {
+        let long = 1000 % fps;
+        let mut bytes = table.clone();
+        for (slot, value) in [fps - long, 1000 / fps, long, 1000 / fps + 1]
+            .into_iter()
+            .enumerate()
+        {
+            bytes[16 + slot * 4..20 + slot * 4].copy_from_slice(&u32::to_be_bytes(value));
+        }
+        if long > 0 {
+            assert_eq!(
+                sample_rate(&bytes, (0, 32), Some(1000)),
+                Some(f64::from(fps))
+            );
+        }
+    }
+    table[31] = 0;
     assert_eq!(sample_rate(&table, (0, 32), Some(30)), None);
 }
