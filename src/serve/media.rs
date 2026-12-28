@@ -131,21 +131,19 @@ const KEPT_FINISHED_CLIP_JOBS: usize = 32;
 /// [`api_export_clip`] parameterised on the CLI executable (tests).
 pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: &Path) -> String {
     let binding = body_value(&request.body, "caseBinding");
-    let (_lease, bound_dir) = match try_begin_write_op(state) {
+    let (_lease, case_dir) = match try_begin_write_op(state) {
         Ok(pair) => pair,
         Err(err) => return api_err(&err),
     };
-    if !state_lock(state).matches_binding(binding.as_deref()) {
-        return api_err("케이스가 바뀌었습니다. 다시 불러오십시오.");
-    }
-    // `busy` here is only a fast-path snapshot; the authoritative check is
-    // repeated under the registration lock below (finding 4).
-    let (case_dir, busy) = match open_case_and_busy(state) {
-        Ok(open) => open,
-        Err(err) => return api_err(&err),
+    // Registration below repeats the busy check under its own lock.
+    let busy = {
+        let guard = state_lock(state);
+        if !guard.matches_binding(binding.as_deref()) {
+            return api_err("케이스가 바뀌었습니다. 다시 불러오십시오.");
+        }
+        guard.busy.then(|| guard.busy_refusal(CLIP_BUSY_ERROR))
     };
     let id = body_value(&request.body, "id").unwrap_or_default();
-    debug_assert_eq!(case_dir, bound_dir);
     let start = body_value(&request.body, "start")
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(-1.0);
@@ -2151,16 +2149,7 @@ static EXPORT_PART_SEQ: AtomicUsize = AtomicUsize::new(0);
 /// `base_name[-N]` (no clobbering: the batch runs on parallel workers).
 /// Any failure removes the `.part`; the `Err` text is the item's skip
 /// reason (`copy-failed: …` / `hash-failed: …`).
-#[cfg(test)]
-pub(crate) fn copy_hashed_unique(
-    source: &Path,
-    dir: &Path,
-    base_name: &str,
-) -> Result<ExportCopy, String> {
-    copy_checked(source, dir, base_name, None)
-}
-
-fn copy_checked(
+pub(crate) fn copy_checked(
     source: &Path,
     dir: &Path,
     base_name: &str,
@@ -2247,10 +2236,10 @@ fn copy_checked(
     Err("copy-failed: could not allocate a unique export filename".to_string())
 }
 
-/// [`copy_hashed_unique`] returning only the published path (tests).
+/// [`copy_checked`] returning only the published path (tests).
 #[cfg(test)]
 pub(crate) fn copy_unique(source: &Path, dir: &Path, base_name: &str) -> Result<PathBuf, String> {
-    copy_hashed_unique(source, dir, base_name).map(|copy| copy.path)
+    copy_checked(source, dir, base_name, None).map(|copy| copy.path)
 }
 
 /// C4: note file present while a selection export is being written.

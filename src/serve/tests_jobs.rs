@@ -1627,6 +1627,7 @@ fn redo_copy_changed_bytes() {
             r[k].as_str().unwrap_or("").into()
         });
     assert!(result.exported.is_empty() && result.skip_reason.contains("mismatch"));
+    std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
 fn redo_changed_burn_in() {
@@ -1656,6 +1657,7 @@ fn redo_changed_burn_in() {
     .err()
     .unwrap();
     assert!(err.contains("mismatch"), "{err}");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1681,6 +1683,7 @@ fn redo_replaced_clip() {
     std::fs::write(&path, vec![0; len as usize]).unwrap();
     let next = parse(&export_clip_with_exe(&req, &state, &exe));
     assert_ne!(next["job"]["id"], id);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1709,6 +1712,7 @@ fn redo_stale_window() {
         (Some(false), Some(false))
     );
     assert!(!root.join("artifacts/captures").exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1718,6 +1722,7 @@ fn redo_queue_errors() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("conflicts.jsonl"), "{").unwrap();
     assert!(crate::serve::marks::unresolved_queue_conflict_count(&root).is_err());
+    std::fs::remove_dir_all(root).unwrap();
 }
 #[cfg(unix)]
 #[test]
@@ -1727,4 +1732,5 @@ fn redo_queue_dangling() {
     std::fs::create_dir_all(&dir).unwrap();
     std::os::unix::fs::symlink(dir.join("absent"), dir.join("1.json")).unwrap();
     assert_eq!(crate::serve::pending_marks_count(&root), None);
+    std::fs::remove_dir_all(root).unwrap();
 }

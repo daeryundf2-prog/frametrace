@@ -3533,6 +3533,7 @@ mod binding_tests {
         )
         .unwrap();
         assert!(read_unallocated(&root, &row, &root.join("preview")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn legacy_inode_preview_follows_the_case_only() {
@@ -3563,6 +3564,7 @@ mod binding_tests {
         fs::create_dir_all(out.parent().unwrap()).unwrap();
         fs::write(&out, b"B").unwrap();
         assert!(ensure_candidate(&root, &out).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn a_torn_row_does_not_hide_its_neighbors() {
@@ -3601,5 +3603,6 @@ mod binding_tests {
             )
             .is_err()
         );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

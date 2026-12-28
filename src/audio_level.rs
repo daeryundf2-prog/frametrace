@@ -3078,4 +3078,5 @@ fn redo_damaged_audio_index() {
     std::fs::create_dir_all(root.join("db")).unwrap();
     std::fs::write(root.join("db/videos.jsonl"), "{").unwrap();
     assert!(read_index(&root).is_err());
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -676,6 +676,7 @@ mod tests {
                 .unwrap()
                 .ends_with("tsk-files-100.jsonl")
         );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

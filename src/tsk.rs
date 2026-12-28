@@ -950,14 +950,6 @@ fn run_capture_streaming(
 /// progress. A timeout kills the child but keeps every line already
 /// captured (`timed_out: true`); the caller decides whether partial
 /// output is usable.
-#[cfg(test)]
-fn drain_streaming(
-    child: std::process::Child,
-    timeout_secs: Option<u64>,
-    on_lines: Option<&(dyn Fn(u64) + Send + Sync)>,
-) -> Result<StreamedOutput, String> {
-    drain_listing(child, timeout_secs, on_lines, None)
-}
 fn drain_listing(
     mut child: std::process::Child,
     timeout_secs: Option<u64>,
@@ -1347,7 +1339,7 @@ pub(crate) fn recovered_record_id(row: &serde_json::Value) -> String {
 mod tests {
     use super::{
         DEFAULT_MAX_ENTRIES, TskInspectOptions, TskRecoverOptions, choose_partition_offset,
-        drain_streaming, fls_args, icat_args, is_protective_mbr_only, parse_fls_entry,
+        drain_listing, fls_args, icat_args, is_protective_mbr_only, parse_fls_entry,
         parse_mmls_partitions,
     };
     use std::path::Path;
@@ -1612,7 +1604,7 @@ Units are in 512-byte sectors
 
     /// Spawns a shell child that prints `lines` to stdout and then sleeps
     /// `sleep_secs` before exiting — a stand-in for fls emitting entries
-    /// during a long walk. Tests drive `drain_streaming` directly so the
+    /// during a long walk. Tests drive `drain_listing` directly so the
     /// tool-whitelist policy never enters the picture.
     #[cfg(windows)]
     fn spawn_line_printer(lines: &[&str], sleep_secs: u64) -> std::process::Child {
@@ -1661,7 +1653,7 @@ Units are in 512-byte sectors
         let reports_clone = reports.clone();
         let progress = move |lines: u64| reports_clone.lock().unwrap().push(lines);
         let child = spawn_line_printer(&["alpha", "beta", "gamma"], 0);
-        let result = drain_streaming(child, Some(30), Some(&progress)).expect("drained");
+        let result = drain_listing(child, Some(30), Some(&progress), None).expect("drained");
         assert!(result.output.status_success);
         assert!(!result.timed_out);
         assert_eq!(result.lines_seen, 3);
@@ -1680,7 +1672,7 @@ Units are in 512-byte sectors
         // it exits — enough to prove partial capture without a
         // minute-long test.
         let child = spawn_line_printer(&["partial-entry"], 5);
-        let result = drain_streaming(child, Some(3), None).expect("drained");
+        let result = drain_listing(child, Some(3), None, None).expect("drained");
         assert!(result.timed_out);
         assert!(!result.output.status_success);
         // The line emitted before the kill must survive in the partial
@@ -1707,7 +1699,7 @@ Units are in 512-byte sectors
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn failing child");
-        let result = drain_streaming(child, Some(30), None).expect("drained");
+        let result = drain_listing(child, Some(30), None, None).expect("drained");
         assert!(!result.timed_out);
         assert!(!result.output.status_success);
         assert!(result.output.stdout.contains("doomed"));

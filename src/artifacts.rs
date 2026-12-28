@@ -988,6 +988,7 @@ fn redo_stale_proxy() {
     std::fs::write(dir.join("db/videos.jsonl"), row.to_string()).unwrap();
     std::fs::write(dir.join("artifacts/proxies/vid_1_proxy_01.mp4"), "old").unwrap();
     assert!(find_existing_proxy(&dir, "vid_1").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

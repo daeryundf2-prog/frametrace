@@ -762,4 +762,5 @@ fn redo_unknown_export_count() {
     let log = audit::read_lane_rows(&case.join("artifacts/clips/export-log.jsonl")).unwrap();
     let row = &log.usable().next_back().unwrap().value;
     assert!(row["exported_video_frames"].is_null());
+    std::fs::remove_dir_all(case).unwrap();
 }

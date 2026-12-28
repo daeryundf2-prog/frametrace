@@ -2196,6 +2196,7 @@ fn redo_jpeg_boundaries() {
         (truncated.len() as u64, jpeg.len() as u64, 0)
     );
     assert!(first.1.contains("truncated"));
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -2214,4 +2215,5 @@ fn redo_carve_warnings() {
     )
     .unwrap();
     assert!(result.warnings.iter().any(|s| s.contains("videos.jsonl")));
+    std::fs::remove_dir_all(root).unwrap();
 }

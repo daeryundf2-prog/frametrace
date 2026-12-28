@@ -164,12 +164,7 @@ pub(super) fn path_is_or_is_under_excluded_dir(path: &Path, excluded_dirs: &[Pat
         .any(|excluded| path == excluded || path.starts_with(excluded))
 }
 
-#[cfg(test)]
-pub(super) fn looks_like_video(path: &Path) -> bool {
-    check_video_candidate(path).unwrap_or(false)
-}
-
-fn check_video_candidate(path: &Path) -> std::io::Result<bool> {
+pub(super) fn check_video_candidate(path: &Path) -> std::io::Result<bool> {
     if path
         .extension()
         .and_then(|s| s.to_str())

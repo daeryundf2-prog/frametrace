@@ -4389,4 +4389,5 @@ fn redo_package_estimate() {
     std::fs::create_dir_all(root.join("reports")).unwrap();
     std::fs::write(root.join("reports/report.pdf"), vec![0; 10000]).unwrap();
     assert!(estimate_package_bytes(&root, &root.join("out")) >= 10000);
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -613,5 +613,6 @@ mod tests {
                 .unwrap();
             assert_eq!(begin(mode).resumed(), mode == ResumeMode::Auto);
         }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

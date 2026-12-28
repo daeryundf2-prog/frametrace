@@ -1710,7 +1710,7 @@ mod tests {
                 Some(&row("vid_000001", "/a", 3, Some("aa"))),
             );
             let source = temp_case(&format!("{tag}-s"), Some(&input));
-            let result = merge_cases(&t, &[source]);
+            let result = merge_cases(&t, std::slice::from_ref(&source));
             if tag == "torn" {
                 assert!(result.is_err());
             } else {
@@ -1720,6 +1720,8 @@ mod tests {
                     true
                 );
             }
+            fs::remove_dir_all(t).unwrap();
+            fs::remove_dir_all(source).unwrap();
         }
     }
 }

@@ -35,7 +35,7 @@ fn hash_with_restat_records_error_instead_of_aborting() {
 }
 
 use super::{
-    ResumeMode, RunCheckpoint, collect_video_candidates, excluded_case_dirs, looks_like_video,
+    ResumeMode, RunCheckpoint, check_video_candidate, collect_video_candidates, excluded_case_dirs,
     merge_existing_with_scan, scan_fingerprint, set_json_field,
 };
 use crate::model::{ProbeSummary, ScanOptions, ScanResult, SourceProfile, VideoRecord};
@@ -87,11 +87,11 @@ fn set_json_field_appends_when_top_level_key_missing() {
 
 #[test]
 fn recognizes_common_video_extensions() {
-    assert!(looks_like_video(&PathBuf::from("a.MP4")));
-    assert!(looks_like_video(&PathBuf::from("camera.dav")));
-    assert!(looks_like_video(&PathBuf::from("export.g64x")));
-    assert!(looks_like_video(&PathBuf::from("phone.glv")));
-    assert!(!looks_like_video(&PathBuf::from("notes.txt")));
+    assert!(check_video_candidate(&PathBuf::from("a.MP4")).unwrap_or(false));
+    assert!(check_video_candidate(&PathBuf::from("camera.dav")).unwrap_or(false));
+    assert!(check_video_candidate(&PathBuf::from("export.g64x")).unwrap_or(false));
+    assert!(check_video_candidate(&PathBuf::from("phone.glv")).unwrap_or(false));
+    assert!(!check_video_candidate(&PathBuf::from("notes.txt")).unwrap_or(false));
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn recognizes_mp4_magic_without_extension() {
         std::process::id()
     ));
     fs::write(&path, b"\0\0\0\x18ftypmp42").unwrap();
-    assert!(looks_like_video(&path));
+    assert!(check_video_candidate(&path).unwrap_or(false));
     let _ = fs::remove_file(path);
 }
 
@@ -116,7 +116,7 @@ fn rejects_files_that_mention_ftyp_in_text() {
         r#"{"signature":"mp4-ftyp","note":"audit text mentioning ftyp boxes"}"#,
     )
     .unwrap();
-    assert!(!looks_like_video(&path));
+    assert!(!check_video_candidate(&path).unwrap_or(false));
     let _ = fs::remove_file(path);
 }
 
@@ -1416,6 +1416,7 @@ fn redo_replacement() {
                 .contains(&crate::sha256::digest_bytes(b"AC"))
         );
         assert_ne!(seen[0], seen[1]);
+        fs::remove_dir_all(case.parent().unwrap()).unwrap();
     }
 }
 
@@ -1450,6 +1451,7 @@ fn redo_short_search() {
             .unwrap()
             .is_none()
     );
+    std::fs::remove_dir_all(case.parent().unwrap()).unwrap();
 }
 
 #[test]

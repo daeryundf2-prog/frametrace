@@ -399,6 +399,7 @@ fn redo_page_identity() {
     let reply = api_records(&get("/api/records", ""), &state);
     let page: serde_json::Value = serde_json::from_str(&reply).unwrap();
     assert!(page["caseBinding"].is_string());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -408,6 +409,7 @@ fn redo_index_read_failure() {
     std::fs::create_dir_all(root.join("db/video_index.json")).unwrap();
     let reply = api_records(&get("/api/records", ""), &state);
     assert!(reply.contains("video_index.json"), "{reply}");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -429,6 +431,7 @@ fn redo_overlay_reuse() {
         );
     }
     assert_eq!(super::records::OVERLAY_CALLS.with(|c| c.get()), 1);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -438,4 +441,5 @@ fn redo_path_stat_error() {
     let res = super::system::browse_json(path.to_str().unwrap(), false);
     let row: serde_json::Value = serde_json::from_str(&res).unwrap();
     assert_eq!(row["ok"], false);
+    std::fs::remove_dir_all(root).unwrap();
 }

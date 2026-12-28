@@ -2024,6 +2024,7 @@ fn redo_previous_repair() {
     )
     .unwrap();
     assert!(previous_repair(&root, "A").is_none());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn repair_bytes(raw: &Path, limit: u64) -> Result<Vec<u8>, String> {
@@ -2120,6 +2121,7 @@ fn redo_repair_limit() {
     let path = std::env::temp_dir().join(format!("ft-raw-{}", std::process::id()));
     fs::write(&path, b"1234").unwrap();
     assert!(repair_bytes(&path, 3).is_err());
+    std::fs::remove_file(path).unwrap();
 }
 
 fn sample_rate(data: &[u8], stbl: (usize, usize), timescale: Option<u32>) -> Option<f64> {

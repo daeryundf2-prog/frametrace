@@ -1266,14 +1266,6 @@ pub(crate) fn report_telemetry_json(case_dir: &Path) -> String {
     serde_json::Value::Object(out).to_string()
 }
 
-/// D9: marks accepted but not yet applied (`marks-pending/*.json`) and
-/// unresolved save conflicts (`marks-pending/conflicts.jsonl`: ids whose
-/// last journal line is a conflict, not a `resolved` line).
-#[cfg(test)]
-pub(crate) fn review_queue_state(case_dir: &Path) -> (usize, usize) {
-    crate::serve::checked_review_queue(case_dir).unwrap()
-}
-
 /// D9: the review-state warnings make-report prints and shows.
 fn review_state_warnings(case_dir: &Path) -> Vec<String> {
     let (queued, conflicts) = match crate::serve::checked_review_queue(case_dir) {
@@ -1924,11 +1916,6 @@ fn generate_review_thumbnails(
 }
 
 #[cfg(test)]
-fn thumbnail_is_fresh(source: &Path, thumb: &Path) -> bool {
-    crate::video_export::thumbnail_matches(source, thumb, None)
-}
-
-#[cfg(test)]
 mod annotation_json_tests {
     use super::{report_annotations_json, review_marks_json_from_rows, signoff_content_json_from};
     use crate::case_db::{RangeSpan, ReviewMarkRow};
@@ -2414,7 +2401,10 @@ mod report_output_tests {
             "{\"id\":\"vid_000001\",\"server_revision\":2}\n{\"id\":\"vid_000002\"}\n{\"resolved\":\"vid_000002\"}\n",
         )
         .unwrap();
-        assert_eq!(super::review_queue_state(&case_dir), (1, 1));
+        assert_eq!(
+            crate::serve::checked_review_queue(&case_dir).unwrap(),
+            (1, 1)
+        );
         make_report(&case_dir, false, false, None).unwrap();
         let html = report_html(&case_dir);
         let errors = embedded_json(&html, "readErrors");
@@ -3001,5 +2991,6 @@ fn redo_old_thumbnail() {
     let dst = dir.join("image");
     std::fs::write(&src, "new").unwrap();
     std::fs::write(&dst, "old").unwrap();
-    assert!(!thumbnail_is_fresh(&src, &dst));
+    assert!(!crate::video_export::thumbnail_matches(&src, &dst, None));
+    std::fs::remove_dir_all(dir).unwrap();
 }

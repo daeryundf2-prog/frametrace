@@ -295,10 +295,6 @@ struct Unplaced {
     not_searched: bool,
 }
 
-#[cfg(test)]
-fn page(moment: &Moment, found: &[Recording], unplaced: &Unplaced) -> String {
-    page_with_stale(moment, found, unplaced, 0)
-}
 fn page_with_stale(
     moment: &Moment,
     found: &[Recording],
@@ -532,7 +528,7 @@ mod tests {
                 &["2026-01-15 05:21:09", "2026-01-15 21:51:15"],
             ),
         ];
-        let html = page(&moment, &found, &Unplaced::default());
+        let html = page_with_stale(&moment, &found, &Unplaced::default(), 0);
         assert!(html.contains("1월 15일 14:00~15:00"), "{html}");
         assert!(html.contains("<b>1개가 남아 있습니다.</b>"));
         assert!(html.contains("<b>2개는 지워졌고"));
@@ -546,7 +542,7 @@ mod tests {
     #[test]
     fn an_empty_window_and_an_unsearched_card_are_said_so() {
         let moment = Moment::parse("2026-01-15T14:30", 0, 10).unwrap();
-        let html = page(
+        let html = page_with_stale(
             &moment,
             &[],
             &Unplaced {
@@ -554,6 +550,7 @@ mod tests {
                 deleted: 0,
                 not_searched: true,
             },
+            0,
         );
         assert!(html.contains("녹화 기록을 찾지 못했습니다"));
         assert!(html.contains("아직 찾아보지 않았습니다"));
@@ -578,4 +575,5 @@ fn redo_live_summary() {
     let html = render(&root, &Moment::parse("2026-01-01 10:30", 0, 1).unwrap()).unwrap();
     assert!(!html.contains("1개가 남아 있습니다"));
     assert!(html.contains("1개") && html.contains("확인 불가"));
+    std::fs::remove_dir_all(root).unwrap();
 }

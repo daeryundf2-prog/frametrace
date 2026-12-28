@@ -717,6 +717,7 @@ mod tests {
             )
             .is_err()
         );
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn card_slot_and_partial_walk_preserve_recovered_ids() {

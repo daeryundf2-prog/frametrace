@@ -1122,11 +1122,13 @@ mod tests {
         let mut events = vec![];
         audit_log_events(&root, &root.join("out"), &mut events).unwrap();
         assert_eq!(events.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn redo_carve_snapshot_error() {
         let root = temp_case("bad-snapshot");
         fs::write(root.join("db/carve_results.json"), "{").unwrap();
         assert!(carve_events(&root, &mut vec![]).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

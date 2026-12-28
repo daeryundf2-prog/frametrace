@@ -974,6 +974,7 @@ mod tests {
             id_reused: false,
         };
         assert!(super::needs_screening(&path, &target, false, false));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -996,6 +997,7 @@ mod tests {
         assert!(report_matches_target(&artifact, &target));
         fs::write(&target.path, "other").unwrap();
         assert!(!report_matches_target(&artifact, &target));
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn historical_path_reports_remain_visible_but_never_skip_screening() {
