@@ -670,7 +670,7 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
 }
 
 struct ReviewMedia {
-    warning: Option<&'static str>,
+    fls_entries: Vec<serde_json::Value>,
     thumbs: serde_json::Map<String, serde_json::Value>,
     proxies: Vec<String>,
     proxy_paths: serde_json::Map<String, serde_json::Value>,
@@ -681,6 +681,15 @@ fn review_media(case_dir: &Path, index: Option<&serde_json::Value>) -> ReviewMed
     let mut sources = crate::media_receipt::ReviewSources::default();
     let names = crate::artifacts::viewer_proxy_names(case_dir, index, &mut sources);
     let proxy_paths = record_proxy_paths(case_dir, index, &names);
+    let mut fls_entries: Vec<serde_json::Value> =
+        match crate::lazy_extract::viewer_listing(case_dir) {
+            Ok(text) => text
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect(),
+            Err(error) => vec![serde_json::json!({"kind":"recovery-warning","message":error})],
+        };
+    fls_entries.extend(crate::recovery_scan::viewer_candidates(case_dir));
     // Same thumb mapping the bundle generator emits: review/thumbs/<id>.jpg
     // relative to the served viewer page.
     let mut thumbs = serde_json::Map::new();
@@ -705,11 +714,14 @@ fn review_media(case_dir: &Path, index: Option<&serde_json::Value>) -> ReviewMed
             serde_json::Value::String(format!("thumbs/{stem}.jpg")),
         );
     }
+    if let Some(message) = sources.warning() {
+        fls_entries.push(serde_json::json!({"kind":"recovery-warning","message":message}));
+    }
     // Proxies already on disk so the viewer can prefer them for
     // browser-unplayable containers without a redundant generate pass.
     let proxies = crate::artifacts::proxy_paths(&case_dir.join("artifacts/proxies"), &names);
     ReviewMedia {
-        warning: sources.warning(),
+        fls_entries,
         thumbs,
         proxies,
         proxy_paths,
@@ -729,16 +741,6 @@ fn records_meta(
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or(serde_json::Value::Null)
     };
-    let read_jsonl = |path: PathBuf| -> serde_json::Value {
-        let items: Vec<serde_json::Value> = crate::util::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .collect();
-        serde_json::Value::Array(items)
-    };
     // The scan object minus the (paged) videos array — built from the
     // shared index cache so the (large) videos array is neither re-parsed
     // nor cloned here.
@@ -754,18 +756,6 @@ fn records_meta(
         }
         Some(other) => other.clone(),
         None => serde_json::Value::Null,
-    };
-    let fls_entries = crate::lazy_extract::published_entries_jsonl(&case_dir)
-        .map(read_jsonl)
-        .unwrap_or(serde_json::Value::Array(Vec::new()));
-    // The deleted-video triage rows ride in the same array (kind
-    // "recovery-candidate"), exactly as the bundle carries them.
-    let mut fls_entries = match fls_entries {
-        serde_json::Value::Array(mut rows) => {
-            rows.extend(crate::recovery_scan::viewer_candidates(&case_dir));
-            serde_json::Value::Array(rows)
-        }
-        other => other,
     };
     // `{marks, tags, revisions, writers}` — the object make-review embeds
     // plus `writers` (which window wrote each current revision, §10.2). A
@@ -875,14 +865,11 @@ fn records_meta(
         }),
     );
     let ReviewMedia {
-        warning,
+        fls_entries,
         thumbs,
         proxies,
         proxy_paths,
     } = load_media();
-    if let (Some(rows), Some(message)) = (fls_entries.as_array_mut(), warning) {
-        rows.push(serde_json::json!({"kind":"recovery-warning","message":message}));
-    }
     let body = serde_json::json!({
         "ok": true,
         "caseBinding":binding,

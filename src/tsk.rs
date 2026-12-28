@@ -446,6 +446,7 @@ pub struct RecoverContext {
     /// needs none, so a missing icat is an error only where it is used.
     icat: Result<(String, String), String>,
     native: std::sync::OnceLock<Result<NativeFiles, String>>,
+    names: std::sync::OnceLock<Option<crate::lazy_extract::ListedNames>>,
 }
 
 type NativeFiles = std::collections::HashMap<String, crate::native_image::NativeFile>;
@@ -459,6 +460,7 @@ impl RecoverContext {
                 .map(|resolved| (resolved, tsk_command_version(icat_bin, &["icat"])))
                 .map_err(|err| format!("{err} (install Sleuth Kit and ensure icat is in PATH)")),
             native: std::sync::OnceLock::new(),
+            names: std::sync::OnceLock::new(),
         })
     }
 
@@ -725,7 +727,20 @@ pub(crate) fn recover_candidate(
             options.partition_offset,
             json_escape(&options.inode),
             crate::audit::optional_string(candidate.map(|c| c.id.as_str())),
-            crate::audit::optional_string(candidate.and_then(|c| c.card_path.as_deref())),
+            crate::audit::optional_string(candidate.and_then(|c| c.card_path.as_deref()).or_else(
+                || {
+                    context
+                        .names
+                        .get_or_init(|| crate::lazy_extract::ListedNames::load(case_dir))
+                        .as_ref()?
+                        .get(
+                            case_dir,
+                            &image_path,
+                            options.partition_offset,
+                            &options.inode,
+                        )
+                }
+            )),
             json_escape(&output_path.to_string_lossy()),
             size_bytes,
             json_escape(&sha256),

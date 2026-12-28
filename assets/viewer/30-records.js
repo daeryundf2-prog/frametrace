@@ -3,8 +3,16 @@ const videos = Array.isArray(scan.videos) ? scan.videos : [];
 // The deleted-video triage rows (src/recovery_scan.rs) ride in flsEntries
 // with kind "recovery-candidate"; the filesystem listing is the rest.
 const RECOVERY_ROW_KIND = "recovery-candidate";
-const flsListing = (DATA.flsEntries || []).filter(entry => entry && !entry.kind);
+const flsListing = (DATA.flsEntries || []).filter(entry => entry &&
+  entry.kind !== RECOVERY_ROW_KIND && entry.kind !== "listing-origin" && entry.kind !== "recovery-warning");
 const recoveryRows = (DATA.flsEntries || []).filter(entry => entry && entry.kind === RECOVERY_ROW_KIND);
+const listingOrigin = (DATA.flsEntries || []).find(row => row?.kind === "listing-origin");
+const listedNames = new Map();
+for (const row of flsListing) {
+  if (row.inode == null || !row.path) continue;
+  const id = String(row.inode);
+  listedNames.set(id, listedNames.has(id) ? "" : row.path);
+}
 const TIME_PATTERNS = [
   // Dashcam style: 20260916-13h41m15s / 2026_09_16 13h41m15s
   { re: /(20\d{2})[_.\-]?(0[1-9]|1[0-2])[_.\-]?(0[1-9]|[12]\d|3[01])[ T_\-]+([01]\d|2[0-3])h([0-5]\d)m([0-5]\d)s/i, hasTime: true },
@@ -204,8 +212,10 @@ function originalNameFor(record) {
 }
 
 function originalPathFor(record) {
-  // Only a name carried by the recovery itself proves provenance.
-  return record.originalPath || "";
+  if (record.originalPath) return record.originalPath;
+  if (record.kind !== "filesystem" || !listingOrigin?.image_path ||
+      record.imagePath !== listingOrigin.image_path || record.offset !== listingOrigin.partition_offset) return "";
+  return listedNames.get(String(record.inode)) || "";
 }
 
 function fmtUnix(value) {

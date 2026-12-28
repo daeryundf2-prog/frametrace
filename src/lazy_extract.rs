@@ -167,9 +167,61 @@ pub fn latest_entries_jsonl(case_dir: &Path) -> Option<PathBuf> {
 
 /// Only a published listing may supply names, inodes or offsets for an image.
 pub(crate) fn published_entries_jsonl(case_dir: &Path) -> Option<PathBuf> {
+    published_listing(case_dir).map(|(path, _)| path)
+}
+
+fn published_listing(case_dir: &Path) -> Option<(PathBuf, serde_json::Value)> {
     let path = newest_in_filesystem_dir(case_dir, "tsk-inspection-", ".json")?;
     let summary = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
-    inspection_entries(&path, &summary)
+    Some((inspection_entries(&path, &summary)?, summary))
+}
+
+pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
+    let Some((path, summary)) = published_listing(case_dir) else {
+        return Ok(String::new());
+    };
+    let mut text =
+        crate::util::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    text.push('\n');
+    text.push_str(&serde_json::json!({"kind":"listing-origin","image_path":summary["image_path"],"partition_offset":summary["partition_offset"]}).to_string());
+    Ok(text)
+}
+
+pub(crate) struct ListedNames {
+    case_dir: PathBuf,
+    image: PathBuf,
+    offset: u64,
+    names: HashMap<String, Option<String>>,
+}
+impl ListedNames {
+    pub(crate) fn load(case_dir: &Path) -> Option<Self> {
+        let (path, summary) = published_listing(case_dir)?;
+        let mut names = HashMap::new();
+        for line in crate::util::read_to_string(&path).ok()?.lines() {
+            let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if let (Some(id), Some(name)) = (row["inode"].as_str(), row["path"].as_str()) {
+                // Hard links: the inode alone cannot tell two names apart.
+                names
+                    .entry(id.to_owned())
+                    .and_modify(|prev| *prev = None)
+                    .or_insert_with(|| Some(name.to_owned()));
+            }
+        }
+        Some(Self {
+            case_dir: case_dir.to_owned(),
+            image: PathBuf::from(summary["image_path"].as_str()?),
+            offset: summary["partition_offset"].as_u64()?,
+            names,
+        })
+    }
+    pub(crate) fn get(&self, case: &Path, image: &Path, offset: u64, inode: &str) -> Option<&str> {
+        if self.image != image || self.offset != offset || self.case_dir != case {
+            return None;
+        }
+        self.names.get(inode)?.as_deref()
+    }
 }
 
 fn newest_in_filesystem_dir(case_dir: &Path, prefix: &str, suffix: &str) -> Option<PathBuf> {
@@ -499,6 +551,24 @@ mod tests {
         fs::write(dir.join("tsk-files-100.jsonl"), entries).unwrap();
     }
 
+    #[test]
+    fn recovery_names_require_the_inspected_source() {
+        let case = crate::util::unique_dir(&std::env::temp_dir().join("listed-source"));
+        let lines=(0..30).map(|i|serde_json::json!({"inode":i.to_string(),"path":format!("20241001_1300{i:02}/clip.mp4")}).to_string()).collect::<Vec<_>>().join("\n");
+        write_inspection(&case, &lines);
+        let names = ListedNames::load(&case).unwrap();
+        let source = Path::new(r"C:\img\card.E01");
+        for i in 0..30 {
+            let id = i.to_string();
+            assert_eq!(
+                names.get(&case, source, 2048, &id).unwrap(),
+                format!("20241001_1300{i:02}/clip.mp4")
+            );
+            assert!(names.get(&case, source, 0, &id).is_none());
+            assert!(names.get(&case, Path::new("B"), 2048, &id).is_none());
+        }
+        fs::remove_dir_all(case).unwrap();
+    }
     #[test]
     fn listing_plans_live_videos_only_with_sizes() {
         let case = std::env::temp_dir().join(format!("ft-lazy-listing-{}", std::process::id()));

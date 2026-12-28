@@ -2,7 +2,6 @@ use crate::carve::CarveOptions;
 use crate::e01::E01Options;
 use crate::model::ScanOptions;
 use crate::tsk::{TskInspectOptions, TskRecoverOptions};
-use crate::util::read_to_string;
 use crate::validation::ValidationOptions;
 use std::env;
 use std::path::Path;
@@ -179,10 +178,7 @@ fn outcomes_json(outcomes: &[BatchOutcome]) -> String {
 /// Pass the newest listing to the viewer so recovered rows can show original
 /// names and recording times.
 fn latest_fls_entries_jsonl(case_dir: &Path) -> Result<String, String> {
-    let mut text = crate::lazy_extract::published_entries_jsonl(case_dir)
-        .map(|path| read_to_string(&path).map_err(|e| format!("{}: {e}", path.display())))
-        .transpose()?
-        .unwrap_or_default();
+    let mut text = crate::lazy_extract::viewer_listing(case_dir)?;
     // The deleted-video triage rows ride along (kind "recovery-candidate");
     // the viewer splits them out.
     for row in crate::recovery_scan::viewer_candidates(case_dir) {
