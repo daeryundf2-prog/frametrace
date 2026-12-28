@@ -38,7 +38,7 @@ pub(super) fn normalize_source_key(source_path: &str) -> String {
 /// (`crate::model::path_raw_hex`) after a NUL, which no real path string
 /// contains: they never collide with each other or with a UTF-8 path that
 /// literally contains U+FFFD.
-pub(super) fn source_key(path: &Path) -> String {
+pub(crate) fn source_key(path: &Path) -> String {
     let display = normalize_source_key(&path.to_string_lossy());
     match crate::model::path_raw_hex(path) {
         None => display,

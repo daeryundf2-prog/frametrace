@@ -161,6 +161,7 @@ pub struct VideoRecord {
     pub extension: String,
     pub size_bytes: u64,
     pub modified_unix: Option<u64>,
+    pub modified_nanos: Option<u32>,
     pub sha256: Option<String>,
     pub hash_status: String,
     /// The published JSONL contract flattens the probe summary
@@ -187,6 +188,8 @@ struct VideoRecordWire {
     extension: String,
     size_bytes: u64,
     modified_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified_nanos: Option<u32>,
     sha256: Option<String>,
     hash_status: String,
     #[serde(flatten, with = "probe_summary_flat")]
@@ -213,6 +216,7 @@ impl From<VideoRecordWire> for VideoRecord {
             extension: wire.extension,
             size_bytes: wire.size_bytes,
             modified_unix: wire.modified_unix,
+            modified_nanos: wire.modified_nanos,
             sha256: wire.sha256,
             hash_status: wire.hash_status,
             probe: wire.probe,
@@ -232,6 +236,7 @@ impl From<VideoRecord> for VideoRecordWire {
             extension: record.extension,
             size_bytes: record.size_bytes,
             modified_unix: record.modified_unix,
+            modified_nanos: record.modified_nanos,
             sha256: record.sha256,
             hash_status: record.hash_status,
             probe: record.probe,
@@ -381,6 +386,10 @@ impl VideoRecord {
         let file_url = path_to_file_url(&self.source_path);
         let sha256 = optional_string_json(self.sha256.as_deref());
         let modified_unix = optional_u64_json(self.modified_unix);
+        let nanos = self
+            .modified_nanos
+            .map(|ns| format!(",\"modified_nanos\":{ns}"))
+            .unwrap_or_default();
         let duration = optional_f64_json(self.probe.duration_seconds);
         let width = optional_u32_json(self.probe.width);
         let height = optional_u32_json(self.probe.height);
@@ -401,7 +410,7 @@ impl VideoRecord {
             None => "null".to_string(),
         };
         format!(
-            "{{\"id\":\"{}\",\"source_path\":\"{}\"{},\"file_url\":\"{}\",\"relative_path\":\"{}\",\"extension\":\"{}\",\"size_bytes\":{},\"modified_unix\":{},\"sha256\":{},\"hash_status\":\"{}\",\"confidence\":\"{}\",\"source_profile\":{},\"duration_seconds\":{},\"format_name\":{},\"video_codec\":{},\"audio_codec\":{},\"width\":{},\"height\":{}{},\"ffprobe_ok\":{},\"ffprobe_error\":{},\"ffprobe\":{}}}",
+            "{{\"id\":\"{}\",\"source_path\":\"{}\"{},\"file_url\":\"{}\",\"relative_path\":\"{}\",\"extension\":\"{}\",\"size_bytes\":{},\"modified_unix\":{}{nanos},\"sha256\":{},\"hash_status\":\"{}\",\"confidence\":\"{}\",\"source_profile\":{},\"duration_seconds\":{},\"format_name\":{},\"video_codec\":{},\"audio_codec\":{},\"width\":{},\"height\":{}{},\"ffprobe_ok\":{},\"ffprobe_error\":{},\"ffprobe\":{}}}",
             json_escape(&self.id),
             json_escape(&source_path),
             raw_path,
@@ -676,6 +685,7 @@ mod tests {
             extension: "mp4".to_string(),
             size_bytes: 12345,
             modified_unix: Some(1700000000),
+            modified_nanos: None,
             sha256: Some("abc".to_string()),
             hash_status: "complete".to_string(),
             probe: ProbeSummary {

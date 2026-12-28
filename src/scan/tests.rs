@@ -346,6 +346,7 @@ fn metadata_error_carries_record_forward_instead_of_stale() {
         extension: "mp4".to_string(),
         size_bytes: 1,
         modified_unix: None,
+        modified_nanos: None,
         sha256: None,
         hash_status: "skipped".to_string(),
         probe: ProbeSummary::skipped(),
@@ -400,6 +401,7 @@ fn stale_marking_dedupes_legacy_and_clean_spellings() {
         extension: "mp4".to_string(),
         size_bytes: 1,
         modified_unix: None,
+        modified_nanos: None,
         sha256: None,
         hash_status: "skipped".to_string(),
         probe: ProbeSummary::skipped(),
@@ -453,6 +455,7 @@ fn merges_scan_records_without_dropping_existing_case_index() {
         extension: "mp4".to_string(),
         size_bytes: 1,
         modified_unix: None,
+        modified_nanos: None,
         sha256: None,
         hash_status: "skipped".to_string(),
         probe: ProbeSummary::skipped(),
@@ -466,6 +469,7 @@ fn merges_scan_records_without_dropping_existing_case_index() {
         extension: "mp4".to_string(),
         size_bytes: 2,
         modified_unix: None,
+        modified_nanos: None,
         sha256: None,
         hash_status: "skipped".to_string(),
         probe: ProbeSummary::skipped(),
@@ -522,6 +526,7 @@ fn upgrades_legacy_extended_prefix_paths_without_duplicating_ids() {
         extension: "mp4".to_string(),
         size_bytes: 1,
         modified_unix: None,
+        modified_nanos: None,
         sha256: None,
         hash_status: "skipped".to_string(),
         probe: ProbeSummary::skipped(),
@@ -1376,4 +1381,40 @@ fn stale_record_donates_hash_when_file_returns_unchanged() {
     let text = fs::read_to_string(case_dir.join("db/videos.jsonl")).unwrap();
     assert!(!text.contains("\"index_status\""), "marker cleared: {text}");
     let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+#[test]
+fn redo_replacement() {
+    for incremental in [false, true] {
+        let (case, source) = incremental_fixture(if incremental {
+            "same-second"
+        } else {
+            "version"
+        });
+        let path = source.join("a.mp4");
+        let mut opts = ScanOptions {
+            hash_files: true,
+            use_ffprobe: false,
+            ..Default::default()
+        };
+        let mut seen = vec![];
+        for (n, data) in [(100, b"AB"), (900, b"AC")] {
+            fs::write(&path, data).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(10000 + n))
+                .unwrap();
+            super::scan_folder(&case, &source, &opts, ResumeMode::Auto, None).unwrap();
+            seen.push(read_jsonl_ids_with_hash(&case)[0].0.clone());
+            opts.incremental = incremental;
+        }
+        assert!(
+            fs::read_to_string(case.join("db/videos.jsonl"))
+                .unwrap()
+                .contains(&crate::sha256::digest_bytes(b"AC"))
+        );
+        assert_ne!(seen[0], seen[1]);
+    }
 }

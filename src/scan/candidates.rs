@@ -253,6 +253,7 @@ pub(super) fn record_is_unchanged(
     existing: &IndexedRecordLine,
     size_bytes: u64,
     modified_unix: Option<u64>,
+    modified_nanos: Option<u32>,
     options: &ScanOptions,
 ) -> bool {
     // Substring check, not a depth-aware key lookup: a planted nested
@@ -261,7 +262,7 @@ pub(super) fn record_is_unchanged(
     if existing.json_line.contains("\"index_status\"") {
         return false;
     }
-    if existing.record.size_bytes != size_bytes || existing.record.modified_unix != modified_unix {
+    if !same_file_state(&existing.record, size_bytes, modified_unix, modified_nanos) {
         return false;
     }
     if options.hash_files && existing.record.sha256.is_none() {
@@ -293,8 +294,13 @@ pub(super) fn same_file_state(
     record: &VideoRecord,
     size_bytes: u64,
     modified_unix: Option<u64>,
+    modified_nanos: Option<u32>,
 ) -> bool {
-    record.size_bytes == size_bytes && record.modified_unix == modified_unix
+    modified_unix.is_some()
+        && modified_nanos.is_some_and(|ns| ns != 0)
+        && record.modified_nanos == modified_nanos
+        && record.size_bytes == size_bytes
+        && record.modified_unix == modified_unix
 }
 
 fn has_hash(record: &VideoRecord) -> bool {
