@@ -451,6 +451,9 @@ async function hostedShellFlow(browser, backend) {
     check('hosted: the mark is still on the joined record after a page reload', /important/.test(chipAfter), chipAfter);
     check('hosted: no page errors', !errors.length, errors.join(' | '));
   } finally {
+    // A reload can start another status poll just before teardown. Let any
+    // in-flight route.fetch / fulfill finish while the page is still open.
+    await page.unrouteAll({ behavior: 'wait' });
     await ctx.close();
   }
 }
