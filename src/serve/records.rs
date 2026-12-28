@@ -650,21 +650,7 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
         Ok(other) => other.clone(),
         Err(_) => serde_json::Value::Null,
     };
-    let fls_entries = std::fs::read_dir(case_dir.join("db/filesystem"))
-        .ok()
-        .and_then(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            name.starts_with("tsk-files-") && name.ends_with(".jsonl")
-                        })
-                })
-                .max()
-        })
+    let fls_entries = crate::lazy_extract::published_entries_jsonl(&case_dir)
         .map(read_jsonl)
         .unwrap_or(serde_json::Value::Array(Vec::new()));
     // The deleted-video triage rows ride in the same array (kind

@@ -179,23 +179,9 @@ fn outcomes_json(outcomes: &[BatchOutcome]) -> String {
 /// Pass the newest listing to the viewer so recovered rows can show original
 /// names and recording times.
 fn latest_fls_entries_jsonl(case_dir: &Path) -> String {
-    let entries_dir = case_dir.join("db/filesystem");
-    let Ok(entries) = std::fs::read_dir(&entries_dir) else {
-        return String::new();
-    };
-    let best = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("tsk-files-") && name.ends_with(".jsonl"))
-        })
-        .max();
-    let Some(path) = best else {
-        return String::new();
-    };
-    let mut text = read_to_string(&path).unwrap_or_default();
+    let mut text = crate::lazy_extract::latest_entries_jsonl(case_dir)
+        .and_then(|path| read_to_string(&path).ok())
+        .unwrap_or_default();
     // The deleted-video triage rows ride along (kind "recovery-candidate");
     // the viewer splits them out.
     let candidates = crate::recovery_scan::latest_candidates_jsonl(case_dir);

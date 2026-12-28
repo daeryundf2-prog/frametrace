@@ -485,7 +485,7 @@ struct DeletedEntry {
 const MIN_SNIFF_BYTES: u64 = 256 * 1024;
 
 fn deleted_video_entries(case_dir: &Path) -> Result<Vec<DeletedEntry>, String> {
-    let Some(path) = crate::lazy_extract::latest_entries_jsonl(case_dir) else {
+    let Some(path) = crate::lazy_extract::published_entries_jsonl(case_dir) else {
         return Ok(Vec::new());
     };
     let text = fs::read_to_string(&path)
@@ -1037,7 +1037,7 @@ fn allocated_tails(
     unit: u64,
     tick: &(dyn Fn(u64) + Sync),
 ) -> Tails {
-    let files: Vec<(String, String, u64)> = crate::lazy_extract::latest_entries_jsonl(case_dir)
+    let files: Vec<(String, String, u64)> = crate::lazy_extract::published_entries_jsonl(case_dir)
         .and_then(|path| fs::read_to_string(path).ok())
         .unwrap_or_default()
         .lines()

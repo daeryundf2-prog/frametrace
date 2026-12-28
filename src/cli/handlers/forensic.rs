@@ -5,8 +5,8 @@ use crate::case_db;
 use crate::checkpoint::ResumeMode;
 use crate::e01::{self, E01Options};
 use crate::lazy_extract::{
-    allocated_video_selectors, deleted_video_selectors, latest_entries_jsonl,
-    legacy_extracted_file, legacy_extracted_relative_path, path_key, plan_extract_targets,
+    allocated_video_selectors, deleted_video_selectors, legacy_extracted_file,
+    legacy_extracted_relative_path, path_key, plan_extract_targets, published_entries_jsonl,
 };
 use crate::tsk::{self, TskInspectOptions, TskRecoverOptions};
 use crate::util::json_escape;
@@ -1157,7 +1157,7 @@ pub fn recover_batch(
 ) -> Result<(), String> {
     ensure_case(case_dir)?;
     let (selection, selection_label) = if allocated_videos {
-        let entries_jsonl = latest_entries_jsonl(case_dir).ok_or_else(|| {
+        let entries_jsonl = published_entries_jsonl(case_dir).ok_or_else(|| {
             "no filesystem inspection entries found; run inspect-image or inspect-e01 --filesystem first"
                 .to_string()
         })?;
@@ -1178,7 +1178,7 @@ pub fn recover_batch(
             entries_jsonl.display().to_string(),
         )
     } else if deleted_videos {
-        let entries_jsonl = latest_entries_jsonl(case_dir).ok_or_else(|| {
+        let entries_jsonl = published_entries_jsonl(case_dir).ok_or_else(|| {
             "no filesystem inspection entries found; run inspect-image or inspect-e01 --filesystem first"
                 .to_string()
         })?;
@@ -1241,7 +1241,7 @@ pub fn recover_batch(
         .unwrap_or_default();
     // Live-file sizes from the newest inspection (`fls -l`) size the
     // free-space reserve before the first copy has finished.
-    let listed_sizes = latest_entries_jsonl(case_dir)
+    let listed_sizes = published_entries_jsonl(case_dir)
         .and_then(|entries| crate::lazy_extract::listed_sizes(&entries).ok())
         .unwrap_or_default();
     // L1: `.part` files a killed extraction left anywhere in the tree

@@ -42,7 +42,7 @@ impl NativeFile {
 
 /// The files of the newest inspection by inode.
 pub(crate) fn listed_files(case_dir: &Path) -> Result<HashMap<String, NativeFile>, String> {
-    let path = crate::lazy_extract::latest_entries_jsonl(case_dir)
+    let path = crate::lazy_extract::published_entries_jsonl(case_dir)
         .ok_or("the listing of the image is missing")?;
     let text = std::fs::read_to_string(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;

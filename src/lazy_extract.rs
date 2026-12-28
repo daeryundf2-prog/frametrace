@@ -139,11 +139,37 @@ pub(crate) fn legacy_extracted_file(
     (fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)).then_some(path)
 }
 
-/// Newest `db/filesystem/tsk-files-*.jsonl` inspection output, or None
-/// when no inspect-image/inspect-e01 --filesystem run exists yet. The
-/// unix-timestamp suffix orders runs chronologically.
-pub(crate) fn latest_entries_jsonl(case_dir: &Path) -> Option<PathBuf> {
-    newest_in_filesystem_dir(case_dir, "tsk-files-", ".jsonl")
+/// A listing is published by its inspection summary. Never guess from
+/// the newest file: the following run may still be writing its list.
+fn inspection_entries(summary_path: &Path, summary: &serde_json::Value) -> Option<PathBuf> {
+    let name = if let Some(path) = summary["entries_jsonl_path"].as_str() {
+        path.rsplit(['/', '\\']).next()?.to_owned()
+    } else {
+        let run = summary_path
+            .file_stem()?
+            .to_str()?
+            .strip_prefix("tsk-inspection-")?;
+        format!("tsk-files-{run}.jsonl")
+    };
+    if !name.starts_with("tsk-files-") || !name.ends_with(".jsonl") {
+        return None;
+    }
+    let path = summary_path.with_file_name(name);
+    path.is_file().then_some(path)
+}
+
+/// Locate the latest standalone list for inventory, including older cases
+/// with no inspection metadata. An unbound list cannot identify an image.
+pub fn latest_entries_jsonl(case_dir: &Path) -> Option<PathBuf> {
+    published_entries_jsonl(case_dir)
+        .or_else(|| newest_in_filesystem_dir(case_dir, "tsk-files-", ".jsonl"))
+}
+
+/// Only a published listing may supply names, inodes or offsets for an image.
+pub(crate) fn published_entries_jsonl(case_dir: &Path) -> Option<PathBuf> {
+    let path = newest_in_filesystem_dir(case_dir, "tsk-inspection-", ".json")?;
+    let summary = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+    inspection_entries(&path, &summary)
 }
 
 fn newest_in_filesystem_dir(case_dir: &Path, prefix: &str, suffix: &str) -> Option<PathBuf> {
@@ -277,9 +303,7 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
     let Some(summary_path) = newest_in_filesystem_dir(case_dir, "tsk-inspection-", ".json") else {
         return Ok(None);
     };
-    let Some(entries_path) = latest_entries_jsonl(case_dir) else {
-        return Ok(None);
-    };
+
     let summary: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(&summary_path)
             .map_err(|err| format!("failed to read {}: {err}", summary_path.display()))?,
@@ -290,6 +314,8 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
             summary_path.display()
         )
     })?;
+    let entries_path = inspection_entries(&summary_path, &summary)
+        .ok_or_else(|| format!("missing inspection listing: {}", summary_path.display()))?;
     let image_path = summary
         .get("image_path")
         .and_then(|v| v.as_str())
@@ -572,5 +598,27 @@ mod tests {
         assert!(allocated_listing(&case).unwrap().is_none());
         assert!(!ensure_materialized(&case, &extracted_root(&case).join("a.avi")).unwrap());
         let _ = fs::remove_dir_all(&case);
+    }
+    #[test]
+    fn redo_incomplete_listing() {
+        let dir = std::env::temp_dir().join(format!("ft-orphan-{}", std::process::id()));
+        write_inspection(&dir, "");
+        fs::write(dir.join("db/filesystem/tsk-files-200.jsonl"), "new").unwrap();
+        assert!(
+            super::latest_entries_jsonl(&dir)
+                .unwrap()
+                .ends_with("tsk-files-100.jsonl")
+        );
+    }
+
+    #[test]
+    fn standalone_inventory_cannot_supply_image_offsets() {
+        let root = std::env::temp_dir().join(format!("ft-standalone-{}", std::process::id()));
+        fs::create_dir_all(root.join("db/filesystem")).unwrap();
+        let list = root.join("db/filesystem/tsk-files-1.jsonl");
+        fs::write(&list, "{}").unwrap();
+        assert_eq!(super::latest_entries_jsonl(&root), Some(list));
+        assert!(super::published_entries_jsonl(&root).is_none());
+        assert!(crate::native_image::listed_files(&root).is_err());
     }
 }
