@@ -575,7 +575,7 @@ const supersededValidations = [];
   const indexed = new Map((Array.isArray(scan.videos) ? scan.videos : []).map(row => [row.source_path, row.sha256]));
   for (const item of validationLog) {{
     const key = validationTarget(item), hash = indexed.get(key);
-    const bound = !indexed.has(key) || (hash && String(hash).toLowerCase() === String(item.target_sha256 || "").toLowerCase());
+    const bound = !hash || String(hash).toLowerCase() === String(item.target_sha256 || "").toLowerCase();
     (latest.get(key) === item && bound ? currentValidations : supersededValidations).push(item);
   }}
 }}
@@ -856,8 +856,9 @@ function validationForRow(row) {{
   const byExactPath = validationAll.filter(item => item && item.target_path === row.where);
   if (byExactPath.length && !usableEntry(byExactPath.at(-1))) return {{validation_status:"validation-unverified",validation_note:"최신 검증 인증 안 됨"}};
 
-  const eligible = byExactPath.filter(item => usableEntry(item) && /^[a-fA-F0-9]{{64}}$/.test(row.hash) &&
-    typeof item.target_sha256 === "string" && item.target_sha256.toLowerCase() === row.hash.toLowerCase());
+  const eligible = byExactPath.filter(item => usableEntry(item) &&
+    /^[a-fA-F0-9]{{64}}$/.test(item.target_sha256 || "") &&
+    (row.unhashedIndex || item.target_sha256.toLowerCase() === row.hash.toLowerCase()));
   if (eligible.length) {{
     const latest = eligible.sort((a, b) => (a.validated_unix ?? 0) - (b.validated_unix ?? 0)).at(-1);
     // R13 I2: before a lane-repair marker the latest is unknown.
@@ -887,6 +888,7 @@ function techniqueRows() {{
     where: video.source_path || video.relative_path || "-",
     when: video.modified_unix,
     meta: [video.video_codec || video.format_name || "-", video.width && video.height ? `${{video.width}}x${{video.height}}` : "", fmtDuration(video.duration_seconds), fmtBytes(video.size_bytes), `소리(측정값): ${{audioText(video)}}`].filter(Boolean).join(" · "),
+    unhashedIndex: !video.sha256 && !video.source_path_raw_hex,
     hash: video.sha256 || video.hash_status || "-"
   }}));
   carveLog.forEach(item => rows.push({{
@@ -1532,7 +1534,10 @@ mod tests {
             "",
             "",
         );
-        assert!(rows.contains("validation-unbound"));
+        // --hash is optional. A missing index digest supplies no conflicting
+        // identity; the validation still has its own measured digest.
+        assert!(rows.contains("ffprobe-video-stream-confirmed"));
+        assert!(!rows.contains("validation-unbound"));
         let tie = [
             event(
                 "/evidence/A.mp4",

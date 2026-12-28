@@ -944,9 +944,10 @@ function validationFlagRows(list, keyOf, usable) {
   }
   return out;
 }
-function boundValidation(path, hash) {
+function boundValidation(path, hash, indexed = false) {
   const item = validationsByPath.get(normalizePath(path));
-  if (!item || !hash || !item.target_sha256) return null;
+  if (!item || !/^[0-9a-f]{64}$/i.test(item.target_sha256 || "")) return null;
+  if (!hash) return indexed ? item : null;
   return String(item.target_sha256).toLowerCase() === String(hash).toLowerCase() ? item : null;
 }
 const validationFlagsByPath = validationFlagRows(validationLog, item => normalizePath(item.target_path), validationsByPath);
@@ -1251,7 +1252,7 @@ const records = [
     // A display spelling of a non-Unicode name may name a different file.
     const rawName = !!video.source_path_raw_hex;
     const knownHash = video.sha256 || (!rawName && extractedShaByKey.get(normalizePath(video.source_path)));
-    const validation = rawName ? null : boundValidation(video.source_path, knownHash);
+    const validation = rawName ? null : boundValidation(video.source_path, knownHash, true);
     const needsCheck = !validation && validationsByPath.has(normalizePath(video.source_path));
     const st = recordStatusOf(null, validation, untrustedValidationsByPath.get(normalizePath(video.source_path)), !needsCheck && video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
     return {
