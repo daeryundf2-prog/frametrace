@@ -531,8 +531,15 @@ try {
 
   // 8. axe on the dialog, both themes
   const axeRun = async (theme) => {
-    await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
-    await sleep(100);
+    await page.evaluate(async (t) => {
+      document.documentElement.dataset.theme = t;
+      // The kit transitions button colours for 120 ms. Audit the requested
+      // theme once the whole dialog has reached its final colours.
+      const dialog = document.querySelector('.modal.dlg.dlg-join');
+      await Promise.allSettled(dialog.getAnimations({ subtree: true })
+        .filter(animation => animation instanceof CSSTransition)
+        .map(animation => animation.finished));
+    }, theme);
     if (!(await page.evaluate(() => !!window.axe))) await page.evaluate(axeSource);
     return page.evaluate(async () => {
       const r = await window.axe.run(document.querySelector('.modal.dlg.dlg-join'), { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] }, resultTypes: ['violations'] });
