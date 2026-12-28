@@ -255,3 +255,5 @@ cargo run -- deepfake-scan ./case-001 --retry-failed
 `scan-folder --deepfake` screens each indexed file during the scan; `deepfake-screen` prints one file's JSON report (add `--json-out` to save it); `deepfake-scan` covers every case record that lacks an artifact — indexed videos plus carved and filesystem-recovered files from E01 pipelines — and `--force`/`--retry-failed` control re-screening. Reports land in `case-001/artifacts/deepfake/<id>.json` and surface as band-colored badges in the evidence viewer after `make-review`. Full contract, tool resolution order, and framing rules: `docs/DEEPFAKE_LENS.md`.
 
 `deepfake-screen --json-out`은 새 파일에만 기록합니다. `doctor`는 사건 폴더를 명시한 경우에만 그 폴더에서 쓰기와 여유 공간을 확인합니다.
+
+기기 시각 검색과 표시는 달력에 있는 날짜만 사용합니다. 원본 직접 재생은 알려진 양의 시작 PTS를 반영하고 프록시는 0초부터 계산합니다.

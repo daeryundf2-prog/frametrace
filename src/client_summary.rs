@@ -6,7 +6,7 @@
 //! video shows; somebody has to watch it.
 
 use crate::recovery_scan::RecoveryCandidate;
-use crate::rectime::{display_stamp, parse_name_time};
+use crate::rectime::{display_stamp, recording_name_time as parse_name_time};
 use std::path::{Path, PathBuf};
 
 /// Rows of one kind this close together become one line of the table.

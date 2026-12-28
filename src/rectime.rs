@@ -359,11 +359,20 @@ pub fn parse_name_time(text: &str) -> Option<NaiveRecTime> {
     None
 }
 
+/// Keep the lexical parser compatible with older indexes, but never use a
+/// date that overflowed into a different month for an evidence clock.
+pub fn recording_name_time(text: &str) -> Option<NaiveRecTime> {
+    parse_name_time(text).filter(|t| {
+        let (y, m, d) = civil_from_days(t.secs_naive.div_euclid(86400));
+        t.date == format!("{y:04}-{m:02}-{d:02}")
+    })
+}
+
 /// `recordingTimeFor` without the mtime fallback: the first candidate
 /// string that parses at all wins — even a date-only match, which then
 /// shadows later candidates exactly as in the viewer.
 pub fn parse_record_time(candidates: &[&str]) -> Option<NaiveRecTime> {
-    candidates.iter().find_map(|text| parse_name_time(text))
+    candidates.iter().find_map(|text| recording_name_time(text))
 }
 
 #[cfg(test)]
@@ -424,4 +433,10 @@ mod tests {
         assert_eq!(compact_stamp(t.secs_naive), "20260910-120000");
         assert_eq!(display_stamp(t.secs_naive), "2026-09-10 12:00:00");
     }
+}
+
+#[test]
+fn recording_dates_must_exist() {
+    assert!(parse_record_time(&["20260229_100000"]).is_none());
+    assert!(parse_record_time(&["20240229_100000"]).is_some());
 }

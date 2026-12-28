@@ -41,12 +41,21 @@ function parseTimeFromName(name) {
   return null;
 }
 
+function validDeviceDay(day) {
+  const ms = Date.parse(day + "T00:00:00Z");
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
+}
+function recordingNameTime(name) {
+  const parsed = parseTimeFromName(name);
+  return parsed && validDeviceDay(parsed.date) ? parsed : null;
+}
+
 // Footage found without a directory entry of its own (record.fragment) has no
 // recorded name, time or camera: a name it carries is another file's.
 function recordingTimeFor(record) {
   if (record.fragment) return null;
   for (const candidate of [record.originalPath, record.name, record.path]) {
-    const parsed = parseTimeFromName(candidate);
+    const parsed = recordingNameTime(candidate);
     if (parsed) return parsed;
   }
   if (record.kind === "video" && record.modifiedUnix) {
@@ -870,9 +879,13 @@ function parseRate(value) {
 function videoFps(video) {
   return parseRate(video.fps) || streamRate(video, "avg_frame_rate") || streamRate(video, "r_frame_rate");
 }
-function streamRate(video, key) {
+function rawProbe(video) {
   let probe = video.ffprobe;
   if (typeof probe === "string") { try { probe = JSON.parse(probe); } catch { probe = null; } }
+  return probe;
+}
+function streamRate(video, key) {
+  const probe = rawProbe(video);
   const stream = (probe && Array.isArray(probe.streams) ? probe.streams : []).find(st => st && st.codec_type === "video");
   return stream ? parseRate(stream[key]) : undefined;
 }
@@ -1257,6 +1270,7 @@ const records = [
       modifiedUnix: video.modified_unix,
       inode: video.inode,
       fps: videoFps(video),
+      sourceStart: Number(rawProbe(video)?.format?.start_time),
       tickRate: streamRate(video, "r_frame_rate"),
       serverProxy: serverProxyOf(video),
       validation,
