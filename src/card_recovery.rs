@@ -93,7 +93,6 @@ impl Recordings {
     }
 
     /// Whether both walks saw everything and saw different recordings.
-    #[cfg(any(windows, test))]
     fn differ_from(self, other: Self) -> bool {
         self.complete && other.complete && self != other
     }
@@ -152,9 +151,8 @@ impl CardSource {
             };
             if count && self.is_same_card(&present) {
                 present = present.with_recordings();
-                if !self.recordings.complete || !present.recordings.complete {
-                    return Err("녹화 목록이 불완전하여 동일 카드인지 확인할 수 없습니다".into());
-                }
+                // An incomplete walk must be corroborated by the raw scan.
+                present.recordings.complete &= self.recordings.complete;
             }
             if self.is_same_card(&present) {
                 return Ok(present);
@@ -192,7 +190,6 @@ impl CardSource {
         )
     }
 
-    #[cfg(any(windows, test))]
     fn is_same_card(&self, other: &Self) -> bool {
         self.serial == other.serial
             && self.total_bytes == other.total_bytes
@@ -276,8 +273,8 @@ pub fn recover_from_card<R: Read + Seek>(
     card: &CardSource,
     progress: Option<&ScanProgress<'_>>,
 ) -> Result<CardRecovery, String> {
-    if !card.recordings.complete {
-        return Err("녹화 목록이 불완전하여 카드 복구를 중단했습니다".into());
+    if source_of(case_dir).is_some_and(|saved| !saved.is_same_card(card)) {
+        return Err("다른 카드이거나 그 뒤에 다시 쓴 카드입니다".into());
     }
     let scanned_unix = crate::util::now_unix()?;
     let name = card.describe();
@@ -301,7 +298,24 @@ pub fn recover_from_card<R: Read + Seek>(
         .collect();
     // Formatted cards of one model look alike from outside; what was found on
     // this one before must still be there.
-    let known = |row: &RecoveryCandidate| earlier.iter().any(|old| old.id == row.id);
+    let serial = |description: &str| {
+        description
+            .rsplit_once("일련번호 ")
+            .map(|(_, s)| s.to_owned())
+    };
+    let known = |row: &RecoveryCandidate| {
+        earlier
+            .iter()
+            .any(|old| old.id == row.id && serial(&old.image_path) == serial(&name))
+    };
+    if !card.recordings.complete {
+        if !candidates.iter().any(known) {
+            return Err("녹화 목록이 불완전하여 동일 카드인지 확인할 수 없습니다".into());
+        }
+        done.scan
+            .warnings
+            .push("녹화 목록이 불완전합니다. 이전 삭제 영상과 대조했습니다".into());
+    }
     if !earlier.is_empty() && !candidates.iter().any(known) {
         return Err(format!(
             "{name}: 이 케이스에서 전에 찾은 삭제 영상이 이 카드에는 하나도 없습니다 — 다른 카드이거나 그 뒤에 다시 쓴 카드입니다. 새 케이스로 분석하십시오"
@@ -703,5 +717,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn card_slot_and_partial_walk_preserve_recovered_ids() {
+        let root = new_case("slot");
+        let image = fat32_scenario().image;
+        let run = |c: &CardSource| {
+            recover_from_card(
+                &root,
+                BlockReader::new(Cursor::new(&image), image.len() as u64),
+                c,
+                None,
+            )
+        };
+        run(&card()).unwrap();
+        let previous = crate::recovery_scan::latest_candidates(&root);
+        let mut present = card();
+        present.letter = 'F';
+        run(&present).unwrap();
+        present.recordings.complete = false;
+        let done = run(&present).unwrap();
+        assert!(done.scan.warnings.iter().any(|w| w.contains("불완전")));
+        assert_eq!(done.read_out, 0);
+        let ids =
+            |rows: &[RecoveryCandidate]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            ids(&previous),
+            ids(&crate::recovery_scan::latest_candidates(&root))
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

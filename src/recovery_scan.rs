@@ -1362,31 +1362,82 @@ pub(crate) fn write_candidates(
     write_run(case_dir, &scanned_unix.to_string(), candidates)
 }
 
-fn scope_candidates(case_dir: &Path, rows: &mut [RecoveryCandidate]) -> Result<(), String> {
-    // Keep the original case's ids stable (including a raw/E01 copy).
-    // Only a different image or partition within that case needs a namespace.
+// A location is not an identity. Sample the decoded volume, so a raw
+// image and its E01 copy have the same namespace after a move.
+fn volume_key(reader: &mut (impl Read + std::io::Seek), base: u64) -> Option<String> {
+    use std::io::SeekFrom;
+    let end = reader.seek(SeekFrom::End(0)).ok()?;
+    let len = end.checked_sub(base)?;
+    if len == 0 {
+        return None;
+    }
+    let mut sample = len.to_le_bytes().to_vec();
+    for (pos, count) in [
+        (base, 4 * 1024 * 1024),
+        (base + len / 2, 65536),
+        (base + len.saturating_sub(65536), 65536),
+    ] {
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        reader.take(count).read_to_end(&mut sample).ok()?;
+    }
+    Some(crate::sha256::digest_bytes(&sample))
+}
+
+fn image_key(path: &str, offset: u64) -> Option<String> {
+    let mut reader = crate::ewf::open_image(Path::new(path)).ok()?;
+    volume_key(&mut reader, offset.checked_mul(512)?)
+}
+
+fn scope_candidates(
+    case_dir: &Path,
+    rows: &mut [RecoveryCandidate],
+    key: Option<String>,
+) -> Result<(), String> {
     let Some(first) = rows.first() else {
         return Ok(());
     };
     let dir = case_dir.join("db/filesystem");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let origin = dir.join("recovery-origin.json");
-    if !origin.try_exists().map_err(|e| e.to_string())? {
-        let previous = checked_candidates(case_dir)?;
-        let initial = previous.first().unwrap_or(first);
-        let key = serde_json::json!([initial.image_path, initial.partition_offset]);
-        crate::util::write_text_atomic(&origin, &key.to_string()).map_err(|e| e.to_string())?;
-    }
-    let original: serde_json::Value =
-        serde_json::from_slice(&fs::read(&origin).map_err(|e| e.to_string())?)
+    let mut original: serde_json::Value = match fs::read(&origin) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let previous = checked_candidates(case_dir)?;
+            let initial = previous.first().unwrap_or(first);
+            serde_json::json!([initial.image_path, initial.partition_offset])
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let offset = original[1].as_u64().ok_or("invalid recovery origin")?;
+    let path = original[0].as_str().ok_or("invalid recovery origin")?;
+    let same_path = path == first.image_path;
+    if original.get(2).is_none() {
+        let known = if same_path && offset == first.partition_offset {
+            key.clone()
+        } else {
+            image_key(path, offset)
+        };
+        original = serde_json::json!([path, offset, known]);
+        crate::util::write_text_atomic(&origin, &original.to_string())
             .map_err(|e| e.to_string())?;
-    if original == serde_json::json!([first.image_path, first.partition_offset]) {
+    }
+    if offset == first.partition_offset
+        && match (original[2].as_str(), key.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => same_path,
+        }
+    {
         return Ok(());
     }
+    let source = crate::sha256::digest_bytes(
+        format!(
+            "{}:{}",
+            first.partition_offset,
+            key.as_deref().unwrap_or(&first.image_path)
+        )
+        .as_bytes(),
+    );
     for row in rows {
-        let source = crate::sha256::digest_bytes(
-            format!("{}:{}", row.partition_offset, row.image_path).as_bytes(),
-        );
         let scope = &source[..24];
         row.id = format!("{}:{scope}", row.id);
         row.preview_path = row.preview_path.replacen(
@@ -1914,7 +1965,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             ));
         }
         let first = candidates.len();
-        let reader = std::cell::RefCell::new(volume);
+        let reader = std::cell::RefCell::new(&mut *volume);
         add_region_candidates(
             &ImageTarget {
                 image: image.to_string(),
@@ -1968,7 +2019,16 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             ));
         }
     }
-    scope_candidates(case_dir, &mut candidates)?;
+    // Direct cards use the serial, size and previous deleted recordings
+    // in recover_from_card. Their display label includes the current slot.
+    if !image.starts_with(crate::card_recovery::CARD_PREFIX) {
+        let base = volume.base();
+        scope_candidates(
+            case_dir,
+            &mut candidates,
+            volume_key(volume.reader_mut(), base),
+        )?;
+    }
     Ok((candidates, scan))
 }
 
@@ -2503,7 +2563,11 @@ fn scan_deleted_tsk(
             .map_err(|e| e.to_string())?
             .subsec_nanos()
     );
-    scope_candidates(case_dir, &mut candidates)?;
+    scope_candidates(
+        case_dir,
+        &mut candidates,
+        image_key(&target.image, target.offset),
+    )?;
     for row in &mut candidates {
         row.map_run = Some(run.clone());
     }
@@ -2676,7 +2740,24 @@ pub(crate) fn verify_preview(
             .map(|entry| &entry.value)
     };
     let matches = |entry: &serde_json::Value| {
-        entry["image_path"] == row.image_path
+        (entry["image_path"] == row.image_path
+            || entry["image_path"].as_str().is_some_and(|old| {
+                if old.starts_with(crate::card_recovery::CARD_PREFIX) {
+                    return false;
+                }
+                let Ok(bytes) = fs::read(case_dir.join("db/filesystem/recovery-origin.json"))
+                else {
+                    return false;
+                };
+                let Ok(origin) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    return false;
+                };
+                origin[0] == old
+                    && origin[1] == row.partition_offset
+                    && origin[2].is_string()
+                    && image_key(&row.image_path, row.partition_offset).as_deref()
+                        == origin[2].as_str()
+            }))
             && entry["partition_offset"] == row.partition_offset
             && (entry["id"] == row.id
                 || entry["candidate_id"] == row.id
