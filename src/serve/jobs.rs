@@ -36,7 +36,13 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
         }
         _ => None,
     };
-    if !source_path.exists() {
+    if let Err(err) = source_path.metadata() {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return api_err(&format!(
+                "소스 경로를 확인할 수 없습니다 ({}): {err}",
+                source_path.display()
+            ));
+        }
         return format!(
             "{{\"ok\":false,\"error\":{}}}",
             json_string(&format!(

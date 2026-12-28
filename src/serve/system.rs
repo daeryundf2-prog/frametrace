@@ -351,9 +351,13 @@ pub(crate) fn browse_json(raw: &str, want_files: bool) -> String {
     }
     let path = PathBuf::from(raw);
     let display = path.display().to_string();
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return serde_json::json!({"ok": true, "exists": false, "kind": "missing", "path": display})
-            .to_string();
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return serde_json::json!({"ok":true,"exists":false,"kind":"missing","path":display})
+                .to_string();
+        }
+        Err(e) => return api_err(&format!("경로 상태를 확인할 수 없습니다 ({display}): {e}")),
     };
     if meta.is_file() {
         let magic = has_ewf_signature_file(&path);

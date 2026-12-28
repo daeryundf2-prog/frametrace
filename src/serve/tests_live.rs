@@ -430,3 +430,12 @@ fn redo_overlay_reuse() {
     }
     assert_eq!(super::records::OVERLAY_CALLS.with(|c| c.get()), 1);
 }
+
+#[test]
+fn redo_path_stat_error() {
+    let root = temp_case("bad-stat");
+    let path = root.join("case.json/subfile");
+    let res = super::system::browse_json(path.to_str().unwrap(), false);
+    let row: serde_json::Value = serde_json::from_str(&res).unwrap();
+    assert_eq!(row["ok"], false);
+}
