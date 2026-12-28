@@ -1634,6 +1634,10 @@ fn collect_index_videos(index_json: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(items) = crate::selection::json_array_field(index_json, "videos") {
         for object in crate::selection::json_objects_in_array(&items) {
+            if crate::selection::json_string_field(&object, "source_path_raw_hex").is_some() {
+                eprintln!("warning: non-Unicode thumbnail input cannot be passed as display text");
+                continue;
+            }
             if let (Some(id), Some(source)) = (
                 crate::selection::json_string_field(&object, "id"),
                 crate::selection::json_string_field(&object, "source_path"),
@@ -2929,4 +2933,11 @@ mod report_output_tests {
             super::VERIFY_PACKAGE_INCOMPLETE_EXIT_CODE
         );
     }
+}
+
+#[test]
+fn redo_raw_thumbnail_source() {
+    let path = crate::audit::test_non_unicode_twin("clip", 0);
+    let row = serde_json::json!({"videos":[{"id":"vid_1","source_path":path.to_string_lossy(),"source_path_raw_hex":crate::model::path_raw_hex(Path::new(&path))}]});
+    assert!(collect_index_videos(&row.to_string()).is_empty());
 }

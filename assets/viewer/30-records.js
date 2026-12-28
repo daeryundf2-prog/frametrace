@@ -367,6 +367,7 @@ function playsProxy(record) {
   return !!proxyPathFor(record) && (!!state.proxies?.[record.id] || !!needsProxy(record));
 }
 function mediaSrcFor(record) {
+  if (record.rawName) return "";
   const proxy = proxyPathFor(record);
   const unplayable = needsProxy(record);
   const preferProxy = playsProxy(record);
@@ -1239,16 +1240,19 @@ const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "d
 
 const records = [
   ...videos.map(video => {
-    const knownHash = video.sha256 || extractedShaByKey.get(normalizePath(video.source_path));
-    const validation = boundValidation(video.source_path, knownHash);
+    // A display spelling of a non-Unicode name may name a different file.
+    const rawName = !!video.source_path_raw_hex;
+    const knownHash = video.sha256 || (!rawName && extractedShaByKey.get(normalizePath(video.source_path)));
+    const validation = rawName ? null : boundValidation(video.source_path, knownHash);
     const needsCheck = !validation && validationsByPath.has(normalizePath(video.source_path));
     const st = recordStatusOf(null, validation, untrustedValidationsByPath.get(normalizePath(video.source_path)), !needsCheck && video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
     return {
       id: video.id,
       kind: "video",
       name: video.relative_path || video.id,
-      path: video.source_path,
-      fileUrl: video.file_url,
+      path: rawName ? "" : video.source_path,
+      fileUrl: rawName ? "" : video.file_url,
+      rawName,
       parser: video.source_profile?.parser || "-",
       vendor: video.source_profile?.vendor || "-",
       status: st.status,

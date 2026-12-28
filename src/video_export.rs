@@ -169,6 +169,7 @@ pub fn export_video(
         }
     }
     let source_path = resolve_video_source(case_dir, selector)?;
+    media_path(&source_path)?;
     crate::dav::refuse_mixed_channels(&source_path, "클립")?;
     let export_unix = now_unix()?;
     let output_path = if let Some(output_path) = &options.output_path {
@@ -1690,4 +1691,10 @@ mod tests {
             "a\\:b\\,c\\'d\\\\e%%f"
         );
     }
+}
+
+pub(crate) fn media_path(path: &Path) -> Result<&str, String> {
+    path.to_str().ok_or_else(|| {
+        "non-Unicode media path cannot be represented losslessly for this tool".into()
+    })
 }

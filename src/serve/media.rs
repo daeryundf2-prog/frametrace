@@ -2088,6 +2088,10 @@ pub(crate) fn export_one(
     let mut outcome = ExportOutcome::default();
     let id = field(item, "id");
     let path_text = field(item, "path");
+    if item["non_unicode_source"] == true {
+        outcome.skip_reason = "non-Unicode source path cannot be passed as display text".into();
+        return outcome;
+    }
     if path_text.is_empty() {
         outcome.skip_reason = "no-file(pre-recovery candidate)".to_string();
         return outcome;

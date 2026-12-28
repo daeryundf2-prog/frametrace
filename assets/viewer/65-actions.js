@@ -188,6 +188,7 @@ function exportItem(record) {
     id: record.id,
     name: record.name || "",
     path: record.path || "",
+    ...(record.rawName ? { non_unicode_source: true } : {}),
     kind: record.kind || "",
     status: record.status || "",
     mark: state.marks[record.id]?.status || "",
