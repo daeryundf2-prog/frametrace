@@ -2251,11 +2251,7 @@ pub(crate) fn serve_media(
     if let Some(case_dir) = case_dir.as_deref()
         && let Err(err) = crate::lazy_extract::ensure_materialized(case_dir, &candidate)
     {
-        return write_simple(
-            stream,
-            502,
-            format!("?대?吏?먯꽌 ?곸긽???쎌? 紐삵뻽?듬땲?? {err}").as_bytes(),
-        );
+        return write_simple(stream, 502, extract_failure(&err).as_bytes());
     }
     let canonical = match candidate.canonicalize() {
         Ok(path) => path,
@@ -2404,11 +2400,7 @@ pub(crate) fn serve_thumb(
                 .and_then(|_| stream.write_all(&bytes))
                 .map_err(|err| format!("write failed: {err}"))
         }
-        Err(err) => write_simple(
-            stream,
-            502,
-            format!("?몃꽕?쇱쓣 留뚮뱾吏 紐삵뻽?듬땲?? {err}").as_bytes(),
-        ),
+        Err(err) => write_simple(stream, 502, thumb_failure(&err).as_bytes()),
     }
 }
 
@@ -2840,4 +2832,19 @@ mod tests_origin_and_paths {
         let refusal = String::from_utf8_lossy(&remote_path_refusal(REMOTE_PATH_ERROR)).to_string();
         assert!(refusal.starts_with("HTTP/1.1 400 "), "{refusal}");
     }
+}
+
+fn extract_failure(err: &str) -> String {
+    format!("이미지에서 영상을 읽지 못했습니다 · {err}")
+}
+
+fn thumb_failure(err: &str) -> String {
+    format!("썸네일을 만들지 못했습니다 · {err}")
+}
+
+#[test]
+fn redo_failure_messages() {
+    assert!(extract_failure("E1").contains("이미지"));
+    assert!(thumb_failure("E2").contains("썸네일"));
+    assert!(thumb_failure("E2").contains("E2"));
 }
