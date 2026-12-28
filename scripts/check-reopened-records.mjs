@@ -1,0 +1,58 @@
+// Exercise the record builder and annotation hydration together, without a DOM.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const script = readFileSync(new URL("../assets/viewer/30-records.js", import.meta.url), "utf8");
+const ctx = {
+  viewerTrustFromBundle: () => false, anomaliesBySelector: new Map(),
+  window: {}, opts: {}, storage: {}, t: x => x, tf: x => x,
+  BS: "\\", EXT_PREFIX: "\\\\?\\", EXT_UNC: "\\\\?\\unc\\",
+  CASE_KEY: "test", PROXIES_KEY: "", EXAMINER_KEY: "", TAG_PRESETS_KEY: "",
+  ANNOTATIONS_KEY: "", RANGES_KEY: "", LOCALE_KEY: "", LAYOUT_KEY: "", DEFAULT_TAG_PRESETS: [],
+  DATA: {
+    annotations: { marks: [], tags: [] },
+    flsEntries: [{ kind: "listing-origin", image_path: "image", partition_offset: 0 }]
+  },
+  scan: { videos: [] }, logChains: {}, filesystemLog: [], carveLog: [], validationLog: []
+};
+const seconds = i => String(i).padStart(2, "0");
+for (let i = 0; i < 30; i++) {
+  const path = "/card/video" + i + ".mp4", id = "old" + i;
+  ctx.scan.videos.push({
+    id: "live" + i, source_path: path, previous_versions: [{ id, source_path: path }]
+  });
+  ctx.DATA.annotations.marks.push({ record_id: id, status: "important", note: "first" + i });
+  ctx.DATA.annotations.tags.push({ id: "missing" + i, tags: ["detached"] });
+  ctx.DATA.flsEntries.push({
+    inode: String(i), path: "20260701_1300" + seconds(i) + "/clip.mp4", kind: "file"
+  });
+  ctx.filesystemLog.push({
+    event: "recover-inode", image_path: "image", partition_offset: 0,
+    inode: String(i), output_path: "/case/recovered/" + i + ".mp4", trust: "sc"
+  });
+  ctx.validationLog.push({
+    target_path: path, target_sha256: "a".repeat(64), trust: "sc", validation_status: "ffprobe-confirmed"
+  });
+}
+vm.runInNewContext(script + "\nthis.result = {recordById, state, inspectionWarnings, originalPathFor, boundValidation};", ctx);
+const { recordById, state, inspectionWarnings, originalPathFor, boundValidation } = ctx.result;
+for (let i = 0; i < 30; i++) {
+  const id = "old" + i;
+  assert.equal(recordById.get(id).kind, "history");
+  assert.equal(recordById.get(id).path, "");
+  assert.equal(state.marks[id].status, "important");
+  assert.equal(state.notes[id], "first" + i);
+  assert.equal(recordById.get("missing" + i).kind, "history");
+  assert.equal(state.tags["missing" + i][0], "detached");
+  const active = recordById.get("live" + i);
+  assert.equal(active.validation?.target_sha256, "a".repeat(64));
+  assert.equal(boundValidation(active.path, "b".repeat(64), true), null);
+  assert.equal(state.notes[active.id], undefined);
+  const recovered = recordById.get("inode:0:" + i);
+  assert.equal(recovered.recWall, "2026-07-01T13:00:" + seconds(i));
+  assert.equal(originalPathFor({ ...recovered, originalPath: "", imagePath: "other" }), "");
+  assert.equal(originalPathFor({ ...recovered, originalPath: "", offset: 2 }), "");
+}
+assert.equal(inspectionWarnings.length, 60);
+console.log("30 reopened case record checks passed");

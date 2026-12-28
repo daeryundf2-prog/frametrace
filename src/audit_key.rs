@@ -482,6 +482,7 @@ pub const APP_ENV_VARS: &[&str] = &[
     "FRAMETRACE_BENCH_BUDGET_MS",
     "FRAMETRACE_IT",
     "FRAMETRACE_BIN",
+    "FRAMETRACE_LEGACY_BIN",
 ];
 
 /// R13-I3: why `name` may not be a `--key-source env:VAR` /
