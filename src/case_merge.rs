@@ -890,6 +890,12 @@ mod tests {
             .filter_map(|r| r["source_path_raw_hex"].as_str())
             .collect();
         assert_eq!(raws.len(), 2, "{rows:?}");
+        assert_eq!(
+            crate::case_db::load_video_record_lines(&target)
+                .unwrap()
+                .len(),
+            3
+        );
         // Merging again recognises both by their lossless key (no growth).
         let again = merge_cases(&target, std::slice::from_ref(&source)).unwrap();
         assert_eq!(again.merged_records, 0);

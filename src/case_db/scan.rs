@@ -251,7 +251,11 @@ pub(crate) fn upsert_indexed_record(
         "#,
         params![
             record.id.as_str(),
-            record.source_path.as_str(),
+            // SQLite's UNIQUE source_path is the lossless key. record_json
+            // retains the original display text for presentation.
+            serde_json::from_str::<serde_json::Value>(&record.record_json).ok()
+              .filter(|v|v["source_path_raw_hex"].is_string())
+              .map(|v|crate::model::record_path_key(&v)).unwrap_or_else(||record.source_path.clone()),
             record.file_url.as_str(),
             record.relative_path.as_str(),
             record.extension.as_str(),
@@ -362,7 +366,7 @@ pub(crate) fn upsert_scanned_record(
         "#,
         params![
             record.id.as_str(),
-            record.source_path.to_string_lossy().to_string(),
+            crate::scan::source_key(&record.source_path),
             path_to_file_url(&record.source_path),
             record.relative_path.as_str(),
             record.extension.as_str(),
