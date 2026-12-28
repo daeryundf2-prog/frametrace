@@ -1018,11 +1018,13 @@ function setRangePoint(which) {
   const panes = [...els.mediaStage.querySelectorAll("video")].slice(1);
   const mates = panes.length ? matesOf(record).slice(0, panes.length) : [];
   const players = [video, ...panes], items = [record, ...mates];
-  if (players.length !== items.length || players.some(v => v.readyState < 2)) {
-    toast(t("toast.pictureUnknown")); return;
-  }
+  // A queued frame step may still be seeking when IN/OUT is pressed.
+  // Check readiness after it settles, but reject unrelated moves since the key.
+  const moves = players.map(v => shownFrames.get(v)?.moves);
   return inPlayerOrder(async () => {
-    const moves = players.map(v => shownFrames.get(v)?.moves);
+    if (players.length !== items.length || players.some(v => v.readyState < 2)) {
+      toast(t("toast.pictureUnknown")); return;
+    }
     const pictures = await Promise.all(players.map(pictureShown));
     const live = els.mediaStage.querySelectorAll("video");
     if (selectedRecord() !== record || players.some((v, i) => live[i] !== v ||

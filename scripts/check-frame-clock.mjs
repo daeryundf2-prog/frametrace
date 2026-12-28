@@ -76,13 +76,24 @@ ${range}
 const currentVideo=()=>panes[0], selectedRecord=()=>primary, matesOf=()=>[mate];
 const primary={fps:30},mate={fps:60},shownFrames=new Map(),panes=[{},{}];
 const els={mediaStage:{querySelectorAll:()=>panes}}, refuseLockedEdit=()=>false;
-const inPlayerOrder=fn=>fn(), pictureShown=async v=>v.picture, t=x=>x;
+const inPlayerOrder=fn=>Promise.resolve().then(fn), pictureShown=async v=>v.picture, t=x=>x;
 let result,warning;
 function toast(w){warning=w;}
 function storeRangePoints(which,values){result=values;}
 (async()=>{
 for(let i=0;i<30;i++){
  for(const v of panes) Object.assign(v,{currentTime:i,readyState:4,picture:i});
+ // Press IN while an earlier step is still waiting for its frame.
+ panes[0].readyState=1;
+ const queued=setRangePoint("in");
+ panes[0].readyState=4;
+ await queued;
+ assert.equal(result[0].now,i);
+ result=null;
+ const moved=setRangePoint("in");
+ shownFrames.set(panes[0],{moves:i+1});
+ await moved;
+ assert.equal(result,null);
  await setRangePoint("out");
  assert.equal(result.length,2);
  assert.equal(result[0].now,result[1].now);
