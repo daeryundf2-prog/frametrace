@@ -400,3 +400,33 @@ fn redo_page_identity() {
     let page: serde_json::Value = serde_json::from_str(&reply).unwrap();
     assert!(page["caseBinding"].is_string());
 }
+
+#[test]
+fn redo_index_read_failure() {
+    let root = temp_case("index-error");
+    let state = shared(&root, "review-ready");
+    std::fs::create_dir_all(root.join("db/video_index.json")).unwrap();
+    let reply = api_records(&get("/api/records", ""), &state);
+    assert!(reply.contains("video_index.json"), "{reply}");
+}
+
+#[test]
+fn redo_overlay_reuse() {
+    let root = temp_case("repaging");
+    write_index(&root, &[video("vid_000001", None)]);
+    let state = shared(&root, "review-partial");
+    state_lock(&state).busy = true;
+    std::fs::write(
+        root.join("db/scan-progress.jsonl"),
+        format!("{}\n", video("vid_000002", None)),
+    )
+    .unwrap();
+    super::records::OVERLAY_CALLS.with(|c| c.set(0));
+    for n in 0..2 {
+        let _ = api_records(
+            &get("/api/records", &format!("live=1&limit=1&offset={n}")),
+            &state,
+        );
+    }
+    assert_eq!(super::records::OVERLAY_CALLS.with(|c| c.get()), 1);
+}

@@ -290,8 +290,15 @@ pub(crate) fn cached_thumb_stems(case_dir: &Path) -> Arc<Vec<String>> {
 pub(crate) fn cached_index(
     state: &SharedState,
     case_dir: &Path,
-) -> Result<Arc<serde_json::Value>, &'static str> {
+) -> Result<Arc<serde_json::Value>, String> {
     let index_path = case_dir.join("db/video_index.json");
+    let index_error = |err: std::io::Error| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            "no case index yet".to_string()
+        } else {
+            format!("{}: {err}", index_path.display())
+        }
+    };
     let meta = index_path
         .metadata()
         .or_else(|_| {
@@ -299,7 +306,7 @@ pub(crate) fn cached_index(
             std::thread::sleep(std::time::Duration::from_millis(50));
             index_path.metadata()
         })
-        .map_err(|_| "no case index yet")?;
+        .map_err(index_error)?;
     let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
     let len = meta.len();
     if let Some(cache) = &state_lock(state).index_cache
@@ -320,7 +327,7 @@ pub(crate) fn cached_index(
         std::thread::sleep(std::time::Duration::from_millis(50));
         read = crate::util::read_to_string(&index_path);
     }
-    let text = read.map_err(|_| "no case index yet")?;
+    let text = read.map_err(index_error)?;
     let value = Arc::new(
         serde_json::from_str::<serde_json::Value>(&text)
             .map_err(|_| "case index is not valid JSON")?,
@@ -360,6 +367,7 @@ pub(crate) fn index_generation(state: &SharedState, case_dir: &Path) -> u64 {
     };
     let mut guard = state_lock(state);
     if guard.index_fingerprint.as_ref() != Some(&fingerprint) {
+        guard.overlay_cache = None;
         guard.index_generation = guard.index_generation.wrapping_add(1);
         guard.index_fingerprint = Some(fingerprint);
     }
@@ -427,11 +435,18 @@ pub(crate) fn overlay_live_records(
     live: Vec<serde_json::Value>,
 ) -> Vec<serde_json::Value> {
     let key_of = |video: &serde_json::Value, field: &str| {
+        if field == "source_path"
+            && let Some(raw) = video["source_path_raw_hex"].as_str()
+        {
+            return Some(format!("\0{raw}"));
+        }
         video
             .get(field)
             .and_then(|v| v.as_str())
             .map(str::to_string)
     };
+    #[cfg(test)]
+    OVERLAY_CALLS.with(|n| n.set(n.get() + 1));
     let mut merged: Vec<serde_json::Value> = base.to_vec();
     let mut by_id: HashMap<String, usize> = HashMap::new();
     let mut by_path: HashMap<String, usize> = HashMap::new();
@@ -514,8 +529,15 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
         Ok(index) => Some(index),
         // A first scan still running has no index yet — the checkpoint
         // alone is the live list.
-        Err(_) if live && scan_progress_path(&case_dir).is_file() => None,
-        Err(err) => return api_err(err),
+        Err(err)
+            if err == "no case index yet" && live && scan_progress_path(&case_dir).is_file() =>
+        {
+            None
+        }
+        Err(err) if err == "no case index yet" && !live_phase => {
+            return api_err("db/video_index.json 파일이 없습니다");
+        }
+        Err(err) => return api_err(&err),
     };
     let empty = Vec::new();
     let base = index
@@ -531,12 +553,26 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
     let live_count = live_records.len();
     let overlaid;
     let videos: &Vec<serde_json::Value> = if live && live_count > 0 {
-        overlaid = overlay_live_records(base, live_records.iter().cloned().collect());
+        let cached = state_lock(state)
+            .overlay_cache
+            .as_ref()
+            .filter(|(g, _)| *g == generation)
+            .map(|(_, rows)| Arc::clone(rows));
+        overlaid = cached.unwrap_or_else(|| {
+            let merged = Arc::new(overlay_live_records(base, (*live_records).clone()));
+            let mut guard = state_lock(state);
+            if guard.index_generation == generation {
+                guard.overlay_cache = Some((generation, Arc::clone(&merged)));
+            }
+            merged
+        });
         &overlaid
     } else {
         base
     };
-    let query = query_value(&request.query, "q").map(|q| q.to_lowercase());
+    let query = query_value(&request.query, "q")
+        .filter(|q| !q.is_empty())
+        .map(|q| q.to_lowercase());
     // FTS5 trigram index accelerates the same substring contract for
     // DB-indexed records; `None` (no db, short query, or any error)
     // falls back to the full substring scan rather than returning an
@@ -574,19 +610,21 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(500)
         .clamp(1, 5000);
-    let filtered: Vec<&serde_json::Value> = videos
-        .iter()
-        .enumerate()
-        .filter(|(position, _)| matched_index(*position))
-        .map(|(_, video)| video)
-        .collect();
-    let total = filtered.len();
-    let page: Vec<serde_json::Value> = filtered
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .cloned()
-        .collect();
+    let mut page = Vec::new();
+    let mut total = 0;
+    if query.is_none() {
+        total = videos.len();
+        page.extend(videos.iter().skip(offset).take(limit).cloned());
+    } else {
+        for (position, video) in videos.iter().enumerate() {
+            if matched_index(position) {
+                if total >= offset && page.len() < limit {
+                    page.push(video.clone());
+                }
+                total += 1;
+            }
+        }
+    }
     serde_json::json!({
         "ok": true,
         "caseBinding":binding,
@@ -1004,3 +1042,6 @@ mod tests_r18_records;
 #[cfg(test)]
 #[path = "tests_r19_records.rs"]
 mod tests_r19_records;
+
+#[cfg(test)]
+thread_local! { pub(super) static OVERLAY_CALLS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)}; }

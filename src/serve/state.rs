@@ -169,6 +169,7 @@ pub(crate) struct JobState {
     /// Monotonic counter bumped whenever the case index (or the live scan
     /// checkpoint overlaid on it) changes on disk; the viewer polls it to
     /// learn that a refetch would show newer data.
+    pub(crate) overlay_cache: Option<(u64, Arc<Vec<serde_json::Value>>)>,
     pub(crate) index_generation: u64,
     /// File fingerprint the current `index_generation` was taken from.
     pub(crate) index_fingerprint: Option<IndexFingerprint>,
@@ -418,6 +419,7 @@ impl JobState {
             warnings: Vec::new(),
             restored: false,
             enrichment: None,
+            overlay_cache: None,
             index_generation: 0,
             index_fingerprint: None,
             marks_epoch: 0,
