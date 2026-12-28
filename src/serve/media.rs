@@ -192,8 +192,18 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     let hash_source = body_value(&request.body, "hash_source").as_deref() == Some("true");
     // The range was marked on the review proxy (it begins at 0).
     let from_proxy = body_value(&request.body, "from_proxy").as_deref() == Some("true");
+    let source_version = match crate::video_export::resolve_video_source(&case_dir, &selector) {
+        Ok(source) => match audit::digest_file(&source) {
+            Ok(hash) => hash,
+            Err(err) => return api_err(&err),
+        },
+        Err(_) if case_dir.join("db/videos.jsonl").is_file() => {
+            return api_err("색인에서 원본을 확인할 수 없습니다.");
+        }
+        Err(_) => String::new(),
+    };
     let key = format!(
-        "{}\u{1f}{selector}\u{1f}{start:.3}\u{1f}{duration:.3}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}\u{1f}{from_proxy}",
+        "{source_version}:{}\u{1f}{selector}\u{1f}{start:.3}\u{1f}{duration:.3}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}\u{1f}{from_proxy}",
         case_dir.display(),
         exhibit.as_deref().unwrap_or_default()
     );
@@ -420,7 +430,10 @@ fn find_reusable_clip_job(state: &SharedState, key: &str) -> Option<ClipJob> {
         .collect();
     candidates.into_iter().find(|job| {
         job.state == "running"
-            || std::fs::metadata(&job.output).is_ok_and(|meta| Some(meta.len()) == job.size_bytes)
+            || (std::fs::metadata(&job.output).is_ok_and(|meta| Some(meta.len()) == job.size_bytes)
+                && job.sha256.as_deref().is_some_and(|expected| {
+                    audit::digest_file(&job.output).is_ok_and(|actual| actual == expected)
+                }))
     })
 }
 

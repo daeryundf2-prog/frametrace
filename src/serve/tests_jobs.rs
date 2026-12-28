@@ -1657,3 +1657,28 @@ fn redo_changed_burn_in() {
     .unwrap();
     assert!(err.contains("mismatch"), "{err}");
 }
+
+#[test]
+fn redo_replaced_clip() {
+    let root = temp_case("replaced-clip");
+    let state = bound_state(&root, "review-ready");
+    let exe = fake_cli(&root, FAKE_EXPORT, &fake_export_cmd());
+    let req = request("POST", "/api/export-clip", "", &clip_body(""));
+    let first = parse(&export_clip_with_exe(&req, &state, &exe));
+    let id = first["job"]["id"].as_str().unwrap();
+    let query = format!("job={id}");
+    let status = || {
+        parse(&api_export_clip_status(
+            &request("GET", "/api/export-clip-status", &query, ""),
+            &state,
+        ))
+    };
+    wait_for("done", Duration::from_secs(20), || {
+        status()["job"]["state"] == "done"
+    });
+    let path = root.join(status()["path"].as_str().unwrap());
+    let len = path.metadata().unwrap().len();
+    std::fs::write(&path, vec![0; len as usize]).unwrap();
+    let next = parse(&export_clip_with_exe(&req, &state, &exe));
+    assert_ne!(next["job"]["id"], id);
+}
