@@ -1458,18 +1458,31 @@ pub fn package_case_with_pending(
     package_name: Option<&str>,
 ) -> Result<(), String> {
     ensure_case(case_dir)?;
-    let (queued, conflicts) = crate::serve::checked_review_queue(case_dir)?;
-    if queued > 0 || conflicts > 0 {
-        let state = format!(
+    let pending = match crate::serve::checked_review_queue(case_dir) {
+        Ok((0, 0)) => None,
+        Ok((queued, conflicts)) => Some(format!(
             "저장 대기 중인 판독 마크 묶음 {queued}건, 해결되지 않은 저장 충돌 {conflicts}건"
-        );
+        )),
+        Err(err) if !allow_pending => {
+            return Err(format!("package-case refused: {err} (--allow-pending)"));
+        }
+        Err(err) => {
+            eprintln!("warning: {err}");
+            Some("판독 저장 대기 또는 충돌 상태 확인 불가".to_string())
+        }
+    };
+    let warning = if let Some(state) = pending {
         if !allow_pending {
             return Err(format!(
                 "package-case refused: {state} — 반영·해결한 뒤 다시 패키징하거나, 그대로 봉인하려면 --allow-pending을 주십시오."
             ));
         }
-        eprintln!("warning: packaging with {state} (--allow-pending)");
-    }
+        let message = format!("packaging with {state} (--allow-pending)");
+        eprintln!("warning: {message}");
+        Some(message)
+    } else {
+        None
+    };
     // A package should never ship without its custody statement; refresh it
     // best-effort so a stale statement can't be sealed into a checksum
     // manifest. Generation failure must not block packaging — the missing
@@ -1477,8 +1490,12 @@ pub fn package_case_with_pending(
     if let Err(err) = write_custody_statement(case_dir) {
         eprintln!("warning: custody statement not refreshed: {err}");
     }
-    let result =
-        package::package_case_named(case_dir, options.output_dir.as_deref(), package_name)?;
+    let result = package::package_with_review_warning(
+        case_dir,
+        options.output_dir.as_deref(),
+        package_name,
+        warning,
+    )?;
     println!("case package written");
     println!("output: {}", result.output_dir.display());
     println!("files: {}", result.file_count);
@@ -2764,6 +2781,36 @@ mod report_output_tests {
     /// it; the refreshed page is recorded as generated. Before, it was
     /// rewritten through `custody::generate` without a record, so the
     /// workstation served the case's custody page sandboxed afterwards.
+    #[test]
+    fn pending_override_is_disclosed_for_unknown_conflict_state() {
+        let (root, case, _) = scanned_case("torn-override");
+        let journal = case.join("marks-pending/conflicts.jsonl");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(&journal, "\u{feff}{\"id\":\"review\"}\n{\"future\":1}\n").unwrap();
+        assert_eq!(crate::serve::checked_review_queue(&case).unwrap(), (0, 1));
+        fs::write(&journal, "{").unwrap();
+        let package = |allow| {
+            super::package_case_with_pending(
+                &case,
+                super::PackageOptions {
+                    output_dir: Some(root.join("package")),
+                },
+                allow,
+                None,
+            )
+        };
+        assert!(package(false).is_err());
+        package(true).unwrap();
+        for file in ["README.txt", "package-manifest.json"] {
+            assert!(
+                fs::read_to_string(root.join("package").join(file))
+                    .unwrap()
+                    .contains("--allow-pending")
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn package_case_records_the_refreshed_custody_statement() {
         use crate::util::generated_pages::page_is_trusted;

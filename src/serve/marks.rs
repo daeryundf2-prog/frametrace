@@ -302,7 +302,9 @@ fn replay_conflict_journal_seq(text: &str) -> (Vec<OpenQueueConflict>, u64) {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line.trim_start_matches('\u{feff}')).ok()
+        })
         .collect();
     let (seqs, high) = journal_line_seqs(&values);
     // One slot per open run; a resolved id's slot is emptied and a later
@@ -394,14 +396,26 @@ fn validate_journal_rows(path: &Path, bytes: &[u8]) -> Result<(), String> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
+        let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
         let row: serde_json::Value = serde_json::from_slice(line)
             .map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
         if !row["id"].is_string() && !row["resolved"].is_string() && !row["seq_high"].is_u64() {
-            return Err(format!(
-                "{}:{}: invalid conflict entry",
+            if !row.is_object()
+                || ["id", "resolved", "seq_high"]
+                    .iter()
+                    .any(|key| row.get(key).is_some())
+            {
+                return Err(format!(
+                    "{}:{}: invalid conflict entry",
+                    path.display(),
+                    i + 1
+                ));
+            }
+            eprintln!(
+                "warning: {}:{}: unknown conflict journal entry preserved",
                 path.display(),
                 i + 1
-            ));
+            );
         }
     }
     Ok(())
@@ -475,7 +489,7 @@ pub(crate) fn compact_conflict_journal(case_dir: &Path) -> Result<(usize, usize)
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let parsed: Vec<Option<serde_json::Value>> = lines
         .iter()
-        .map(|l| serde_json::from_str(l.trim()).ok())
+        .map(|l| serde_json::from_str(l.trim().trim_start_matches('\u{feff}')).ok())
         .collect();
     // R5-S11: kept lines keep their sequence numbers (stamped in when they
     // had none), and the high-water mark survives as a `seq_high` line.

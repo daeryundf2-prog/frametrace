@@ -127,6 +127,15 @@ pub fn package_case_named(
     output_dir: Option<&Path>,
     package_name: Option<&str>,
 ) -> Result<PackageResult, String> {
+    package_with_review_warning(case_dir, output_dir, package_name, None)
+}
+
+pub(crate) fn package_with_review_warning(
+    case_dir: &Path,
+    output_dir: Option<&Path>,
+    package_name: Option<&str>,
+    review_warning: Option<String>,
+) -> Result<PackageResult, String> {
     if let Some(name) = package_name {
         if output_dir.is_some() {
             return Err("--package-name and --output cannot be combined".to_string());
@@ -181,7 +190,13 @@ pub fn package_case_named(
     // The default name was reserved by creating it; an explicit output
     // may exist only as an empty directory (checked below).
     let reserved_default = output_dir.is_none();
-    let result = package_case_into(case_dir, output_dir, &work_dir, created_unix);
+    let result = package_case_into(
+        case_dir,
+        output_dir,
+        &work_dir,
+        created_unix,
+        review_warning,
+    );
     let release_reservation = || {
         if reserved_default {
             crate::join::release_reservation(&final_dir, pid);
@@ -563,6 +578,7 @@ fn package_case_into(
     requested_output: Option<&Path>,
     work_dir: &Path,
     created_unix: u64,
+    review_warning: Option<String>,
 ) -> Result<PackageResult, String> {
     let mut context = PackageContext {
         redaction: package_redaction_mode(case_dir)?.then(|| PackageRedaction {
@@ -647,6 +663,7 @@ fn package_case_into(
         )?;
     }
     let (signoff_source, mut warnings) = copy_signoff(case_dir, &output_dir, &mut files)?;
+    warnings.extend(review_warning);
     context.excluded_evidence.sort();
     if !context.excluded_evidence.is_empty() {
         warnings.push(format!(
