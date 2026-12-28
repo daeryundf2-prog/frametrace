@@ -246,7 +246,25 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        if let Ok(report) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Ok(mut report) = serde_json::from_str::<serde_json::Value>(&text) {
+            // A path-bound report made before source hashes is useful as
+            // history. It must not suppress a fresh screening.
+            if let Some(target) = by_id.get(id)
+                && report.get(TARGET_SHA_KEY).is_none()
+                && target
+                    .path
+                    .to_str()
+                    .is_some_and(|path| report[TARGET_PATH_KEY] == path)
+                && valid_report(&report)
+            {
+                report["frametrace_legacy"] = true.into();
+                eprintln!(
+                    "warning: historical screening without source digest: {}",
+                    path.display()
+                );
+                map.insert(id.to_owned(), report);
+                continue;
+            }
             if !by_id.is_empty()
                 && !by_id
                     .get(id)
@@ -290,13 +308,15 @@ fn report_matches_target(artifact: &Path, target: &ScreenTarget) -> bool {
 }
 
 const TARGET_SHA_KEY: &str = "frametrace_target_sha256";
-fn matches_report(value: &serde_json::Value, target: &ScreenTarget) -> bool {
-    if !value.is_object()
-        || !(value["ok"].is_boolean()
+fn valid_report(value: &serde_json::Value) -> bool {
+    value.is_object()
+        && (value["ok"].is_boolean()
             || value["score"].is_number()
             || value["band"].is_string()
             || value["verdict"].is_string())
-    {
+}
+fn matches_report(value: &serde_json::Value, target: &ScreenTarget) -> bool {
+    if !valid_report(value) {
         return false;
     }
     let Some(path) = target.path.to_str() else {
@@ -310,7 +330,8 @@ fn matches_report(value: &serde_json::Value, target: &ScreenTarget) -> bool {
         Ok(true) => {
             recorded == Some(path)
                 && value[TARGET_SHA_KEY].as_str().is_some_and(|hash| {
-                    crate::audit::digest_file(&target.path).is_ok_and(|digest| digest == hash)
+                    crate::media_receipt::review_digest(&target.path)
+                        .is_ok_and(|digest| digest == hash)
                 })
         }
         Ok(false) => value.get(TARGET_SHA_KEY).is_none(),
@@ -329,7 +350,7 @@ fn screened_report(target: &ScreenTarget) -> Result<(String, bool), String> {
     Ok((body, summary.error.is_some()))
 }
 
-/// Screening decision/// Screening decision for one target (shared by both screen passes).
+/// Screening decision for one target (shared by both screen passes).
 fn needs_screening(
     artifact: &Path,
     target: &ScreenTarget,
@@ -975,5 +996,32 @@ mod tests {
         assert!(report_matches_target(&artifact, &target));
         fs::write(&target.path, "other").unwrap();
         assert!(!report_matches_target(&artifact, &target));
+    }
+    #[test]
+    fn historical_path_reports_remain_visible_but_never_skip_screening() {
+        let case = temp_dir();
+        let dir = case.join("artifacts/deepfake");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(case.join("db")).unwrap();
+        let mut text = String::new();
+        for i in 0..30 {
+            let id = format!("vid_{i:06}");
+            let path = case.join(format!("{id}.mp4"));
+            fs::write(&path, [i as u8]).unwrap();
+            text.push_str(&format!(
+                "{}\n",
+                serde_json::json!({"id":id,"source_path":path})
+            ));
+            let report = serde_json::json!({"frametrace_target_path":path,"score":i});
+            fs::write(dir.join(format!("{id}.json")), report.to_string()).unwrap();
+        }
+        fs::write(case.join("db/videos.jsonl"), text).unwrap();
+        let map = collect_reports(&case);
+        assert_eq!(map.as_object().unwrap().len(), 30);
+        for target in collect_targets(&case) {
+            let file = dir.join(format!("{}.json", target.id));
+            assert!(needs_screening(&file, &target, false, false));
+        }
+        fs::remove_dir_all(case).unwrap();
     }
 }

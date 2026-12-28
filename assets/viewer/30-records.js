@@ -1527,10 +1527,12 @@ records.forEach(record => {
   // Artifact filenames sanitize record ids (inode:<off>:<ino> →
   // inode_<off>_<ino>) — mirror the same mapping for the lookup.
   const report = DATA.deepfake?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
+  const historical = report?.frametrace_legacy === true && report.frametrace_target_sha256 == null;
   record.dfl = report && report.frametrace_target_path === record.path &&
-    /^[0-9a-f]{64}$/i.test(report.frametrace_target_sha256 || "") &&
-    (!record.sha256 || record.sha256 === "-" || record.sha256.toLowerCase() === report.frametrace_target_sha256.toLowerCase())
+    (historical || (/^[0-9a-f]{64}$/i.test(report.frametrace_target_sha256 || "") &&
+    (!record.sha256 || record.sha256 === "-" || record.sha256.toLowerCase() === report.frametrace_target_sha256.toLowerCase())))
     ? report : null;
+  if (historical && record.dfl) record.warnings = [...(record.warnings || []), "입력 해시가 없는 과거 합성 영상 검사입니다. 현재 파일은 다시 검사하십시오."];
   record.telemetry = DATA.telemetry?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
   recordAnomalies(record);
 });
