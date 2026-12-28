@@ -522,18 +522,20 @@ pub fn probe_audio_streams(ffprobe: &str, path: &Path) -> Result<Vec<AudioStream
 
 /// Reads `db/videos.jsonl` (missing → empty).
 pub fn read_index(case_dir: &Path) -> Result<Vec<IndexRow>, String> {
-    let path = case_dir.join("db/videos.jsonl");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
-    };
-    Ok(text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|row| IndexRow::from_json(&row))
-        .collect())
+    let (rows, skipped) = measurement_index(case_dir)?;
+    if skipped > 0 && rows.is_empty() {
+        return Err(format!(
+            "db/videos.jsonl: {skipped} invalid rows, no usable records"
+        ));
+    }
+    Ok(rows)
+}
+
+fn measurement_index(case_dir: &Path) -> Result<(Vec<IndexRow>, usize), String> {
+    let (values, skipped) = crate::scan::index_values(case_dir)?;
+    let rows: Vec<_> = values.iter().filter_map(IndexRow::from_json).collect();
+    let skipped = skipped + values.len() - rows.len();
+    Ok((rows, skipped))
 }
 
 /// True when `result` was measured on the bytes the record describes now:
@@ -1715,6 +1717,7 @@ impl Default for MeasureOptions {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MeasureSummary {
+    pub skipped_index_rows: usize,
     pub targets: usize,
     pub measured: usize,
     pub resumed: usize,
@@ -1734,6 +1737,7 @@ pub struct MeasureSummary {
 impl MeasureSummary {
     pub fn to_json(&self) -> Value {
         json!({
+            "skipped_index_rows":self.skipped_index_rows,
             "targets": self.targets,
             "measured": self.measured,
             "resumed": self.resumed,
@@ -1765,12 +1769,15 @@ pub fn measure_case(
     options: &MeasureOptions,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<MeasureSummary, String> {
-    let rows = read_index(case_dir)?;
+    let (rows, skipped_index_rows) = measurement_index(case_dir)?;
     // D1/R5-P8: a result from a lane whose chain does not verify vouches
     // for nothing — its record is measured again (into a new lane, see
     // `active_lane_for_append`).
     let logged = latest_logged_results(case_dir)?;
-    let mut summary = MeasureSummary::default();
+    let mut summary = MeasureSummary {
+        skipped_index_rows,
+        ..Default::default()
+    };
 
     let selected: Vec<&IndexRow> = match &options.selectors {
         None => rows.iter().filter(|r| !r.stale).collect(),
@@ -3063,4 +3070,12 @@ mod tests {
         assert_eq!(logged["vid_1"].1, 9);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn redo_damaged_audio_index() {
+    let root = std::env::temp_dir().join(format!("ft-audio-torn-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("db")).unwrap();
+    std::fs::write(root.join("db/videos.jsonl"), "{").unwrap();
+    assert!(read_index(&root).is_err());
 }

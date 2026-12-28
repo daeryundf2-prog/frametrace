@@ -24,6 +24,7 @@ mod tests;
 use candidates::*;
 pub(crate) use index_merge::source_key;
 use index_merge::*;
+pub(crate) use index_rows::index_values;
 pub use index_rows::{IndexRow, IndexRows, read_index_rows};
 pub(crate) use json_line::tsv_escape;
 use json_line::*;

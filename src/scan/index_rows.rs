@@ -152,3 +152,31 @@ mod tests {
         assert_eq!(rows.warnings().len(), 2);
     }
 }
+
+/// Preserve fields needed by stream-aware consumers and account for every nonblank line.
+pub(crate) fn index_values(case_dir: &Path) -> Result<(Vec<serde_json::Value>, usize), String> {
+    let path = case_dir.join("db/videos.jsonl");
+    let text = match read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], 0)),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut rows = Vec::new();
+    let mut skipped = 0;
+    for line in text.lines().filter(|s| !s.trim().is_empty()) {
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(v)
+                if ["id", "source_path"]
+                    .iter()
+                    .all(|k| v[*k].as_str().is_some_and(|s| !s.is_empty())) =>
+            {
+                rows.push(v)
+            }
+            _ => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        eprintln!("warning: {}: {skipped} unusable index rows", path.display());
+    }
+    Ok((rows, skipped))
+}

@@ -338,14 +338,25 @@ pub fn artifact_name(id: &str) -> String {
 /// covers E01/carve/recover pipelines that never pass through
 /// `scan-folder`.
 pub fn collect_targets(case_dir: &Path) -> Vec<ScreenTarget> {
+    checked_targets(case_dir)
+        .map(|(rows, _)| rows)
+        .unwrap_or_else(|e| {
+            eprintln!("warning: {e}");
+            vec![]
+        })
+}
+fn checked_targets(case_dir: &Path) -> Result<(Vec<ScreenTarget>, usize), String> {
     let mut out = Vec::new();
-    // A torn tail line (documented crash-survivability mode) is not
-    // valid JSON — skipped rather than aborting the pass.
-    let index_rows: Vec<serde_json::Value> = fs::read_to_string(case_dir.join("db/videos.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line.trim()).ok())
-        .collect();
+    let (mut index_rows, mut skipped) = crate::scan::index_values(case_dir)?;
+    index_rows.retain(|row| {
+        if row["source_path_raw_hex"].is_string() {
+            skipped += 1;
+            eprintln!("warning: non-Unicode screening path unsupported");
+            false
+        } else {
+            true
+        }
+    });
     collect_jsonl_targets(&index_rows, "id", "source_path", "index", &mut out);
     // R9 P3: lane rows through the one reader — only entries usable here
     // name a target to screen.
@@ -379,7 +390,7 @@ pub fn collect_targets(case_dir: &Path) -> Vec<ScreenTarget> {
             });
         }
     }
-    out
+    Ok((out, skipped))
 }
 
 fn collect_jsonl_targets(
@@ -429,6 +440,7 @@ fn collect_jsonl_targets(
 
 #[derive(Default)]
 pub struct ScreenCaseStats {
+    pub skipped_index_rows: usize,
     pub screened: usize,
     pub skipped_existing: usize,
     pub skipped_missing: usize,
@@ -464,12 +476,15 @@ pub fn screen_case(
     retry_failed: bool,
     progress: &dyn Fn(usize, usize, &str),
 ) -> Result<ScreenCaseStats, String> {
-    let targets = collect_targets(case_dir);
+    let (targets, skipped_index_rows) = checked_targets(case_dir)?;
     let artifact_dir = case_dir.join("artifacts/deepfake");
     fs::create_dir_all(&artifact_dir)
         .map_err(|err| format!("deepfake artifact dir failed: {err}"))?;
     let total = targets.len();
-    let mut stats = ScreenCaseStats::default();
+    let mut stats = ScreenCaseStats {
+        skipped_index_rows,
+        ..Default::default()
+    };
     for (idx, target) in targets.into_iter().enumerate() {
         progress(idx, total, &target.id);
         let artifact = artifact_dir.join(format!("{}.json", artifact_name(&target.id)));
@@ -512,11 +527,14 @@ pub fn screen_case_parallel(
     progress: &dyn Fn(usize, usize, &str),
     workers: usize,
 ) -> Result<ScreenCaseStats, String> {
-    let targets = collect_targets(case_dir);
+    let (targets, skipped_index_rows) = checked_targets(case_dir)?;
     let artifact_dir = case_dir.join("artifacts/deepfake");
     fs::create_dir_all(&artifact_dir)
         .map_err(|err| format!("deepfake artifact dir failed: {err}"))?;
-    let mut stats = ScreenCaseStats::default();
+    let mut stats = ScreenCaseStats {
+        skipped_index_rows,
+        ..Default::default()
+    };
 
     // Policy skips are resolved up front so the worker pool only carries
     // records that will actually invoke deepfake-lens.
@@ -682,6 +700,7 @@ mod tests {
         .unwrap();
         let stats = screen_case(&dir, false, false, &|_, _, _| {}).unwrap();
         assert_eq!(stats.skipped_missing, 1);
+        assert_eq!(stats.skipped_index_rows, 1);
         assert_eq!(stats.screened, 0);
         assert!(!dir.join("artifacts/deepfake/vid_1.json").is_file());
         let _ = fs::remove_dir_all(dir);
