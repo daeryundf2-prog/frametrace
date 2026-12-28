@@ -201,6 +201,33 @@ fn export_dav_with(
     Ok(())
 }
 
+fn decoded_frames(output: &Path) -> Option<u64> {
+    let binary = crate::tool_policy::resolve_tool_binary("ffprobe", &["ffprobe"]).ok()?;
+    let mut probe = std::process::Command::new(binary);
+    probe
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_frames",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(output);
+    let result = crate::util::run_with_timeout(&mut probe, Some(600)).ok()?;
+    if !result.status.success() || !result.stderr.is_empty() {
+        return None;
+    }
+    std::str::from_utf8(&result.stdout)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// Logs (and prints) one MP4 of an export-dav run. `split_channel`: the
 /// file holds that channel alone of a multi-camera recording.
 #[allow(clippy::too_many_arguments)]
@@ -222,34 +249,12 @@ fn log_dav_export(
     };
     let channel = split_channel.or_else(|| summary.and_then(|s| s.first_video_channel));
 
-    // The ES path carries one video channel; ffmpeg's demuxer is used only
-    // for a file whose walk found one channel (or could not be walked).
-    let channel_frames = |channel: u16| {
-        summary
-            .and_then(|s| s.video_frames_by_channel.get(&channel).copied())
-            .map_or_else(|| "null".to_string(), |count| count.to_string())
-    };
-    let (exported_video_frames, exported_note) = match (summary, method, split_channel) {
-        (_, _, Some(channel)) => (
-            channel_frames(channel),
-            "one MP4 per DHAV channel: this file holds only this channel (ffmpeg's dhav demuxer would mix the channels into one stream); audio not carried",
-        ),
-        (Some(summary), "ffmpeg-dhav-demux", None) => (
-            summary.video_frames().to_string(),
-            "single video channel: ffmpeg dhav demuxer exported it",
-        ),
-        (None, "ffmpeg-dhav-demux", None) => (
-            "null".to_string(),
-            "frame walk failed: channels not verified; ffmpeg dhav demuxer chose the exported stream",
-        ),
-        (Some(summary), _, None) => (
-            summary.pinned_channel_frames().to_string(),
-            "es-extract-remux exports only the first video channel",
-        ),
-        (None, _, None) => (
-            "null".to_string(),
-            "es-extract-remux exports only the first video channel; frame count not verified",
-        ),
+    let exported_video_frames =
+        decoded_frames(requested_raw).map_or_else(|| "null".into(), |count| count.to_string());
+    let exported_note = if exported_video_frames == "null" {
+        "output frame count not verified"
+    } else {
+        "decoded video frames in the first output video stream"
     };
     let null = || "null".to_string();
     // The ES path has no time table: say which rate its frames got, on
@@ -304,13 +309,7 @@ fn log_dav_export(
 
     println!(
         "method: {method} · video frames: {} · channel: {}",
-        if split_channel.is_some() {
-            exported_video_frames.clone()
-        } else {
-            summary
-                .map(|s| s.video_frames().to_string())
-                .unwrap_or_else(|| "확인 불가".to_string())
-        },
+        exported_video_frames,
         channel
             .map(|value| value.to_string())
             .unwrap_or_else(|| "-".to_string())
@@ -724,4 +723,32 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&case);
     }
+}
+
+#[test]
+fn redo_unknown_export_count() {
+    let case = std::env::temp_dir().join(format!("ft-dav-{}", std::process::id()));
+    std::fs::create_dir_all(case.join("artifacts/clips")).unwrap();
+    let out = case.join("clip.mp4");
+    std::fs::write(&out, b"bad").unwrap();
+    let summary = crate::dav::DavFrameSummary {
+        video_frames_by_channel: [(0, 15)].into(),
+        audio_frames: 0,
+        first_video_channel: Some(0),
+    };
+    log_dav_export(
+        &case,
+        &case.join("a.dav"),
+        "clip",
+        Some(&summary),
+        None,
+        None,
+        &out,
+        "ffmpeg-dhav-demux",
+        "abc",
+    )
+    .unwrap();
+    let log = audit::read_lane_rows(&case.join("artifacts/clips/export-log.jsonl")).unwrap();
+    let row = &log.usable().next_back().unwrap().value;
+    assert!(row["exported_video_frames"].is_null());
 }
