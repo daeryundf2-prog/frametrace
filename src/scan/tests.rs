@@ -1418,3 +1418,14 @@ fn redo_replacement() {
         assert_ne!(seen[0], seen[1]);
     }
 }
+
+#[test]
+fn redo_audio_probe() {
+    let mut probe = crate::model::ProbeSummary::skipped();
+    probe.ok = true;
+    probe.audio_codec = Some("aac".into());
+    assert_ne!(
+        super::classify_confidence("wav", &probe),
+        "ffprobe-confirmed"
+    );
+}

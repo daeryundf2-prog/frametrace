@@ -1246,7 +1246,7 @@ const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "d
 const records = [
   ...videos.map(video => {
     const validation = validationsByPath.get(normalizePath(video.source_path));
-    const st = recordStatusOf(null, validation, untrustedValidationsByPath.get(normalizePath(video.source_path)), video.ffprobe_ok ? "ffprobe-confirmed" : "candidate-unvalidated");
+    const st = recordStatusOf(null, validation, untrustedValidationsByPath.get(normalizePath(video.source_path)), video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
     return {
       id: video.id,
       kind: "video",
