@@ -131,7 +131,9 @@ async function hGoHome() {
   hClosePopovers(false);
   if (!(await hLeaveViewer("새 증거 넣기"))) return false;
   hCloseSheet("jobs", false);
-  setTimeout(() => { try { $("sourcePath").focus(); } catch (e) {} }, 0);
+  // FTStore has already shown the input card. A timer here can steal
+  // focus back from the next control, even as it opens a dialog.
+  $("sourcePath").focus();
   return true;
 }
 $("hProjectNew").addEventListener("click", () => { hGoHome(); });

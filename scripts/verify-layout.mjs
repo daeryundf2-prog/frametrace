@@ -389,6 +389,8 @@ try {
       await page.click('#hProjectBtn');
       await page.click('#hProjectNew');
       await page.waitForSelector('#inputCard:not([hidden])');
+      check(`${label}: new evidence opens with the source field focused`,
+        await page.evaluate(() => document.activeElement === document.getElementById('sourcePath')));
       await until(() => page.locator('#recentCaseRow li').count(), 8000);
       const e = await page.evaluate(() => {
         const vis = (el) => !!el && el.getClientRects().length > 0;
