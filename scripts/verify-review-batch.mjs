@@ -704,7 +704,7 @@ async function unitTests() {
   // Browser-playability gate: AVI/bin/proprietary records must prefer a
   // proxy and never reach a dead <video>; playable mp4 keeps the original.
   const consts = [...source.matchAll(/^const (BROWSER_CODECS|BROWSER_CONTAINERS|PROPRIETARY_EXTS|PLAYABLE_EXTS) = .*$/gm)].map(m => m[0]).join('\n');
-  const mediaFns = consts + '\n' + [fn('extOfPath'), fn('needsProxy'), fn('sanitizeSelector'), fn('proxyPathFor'), fn('fileUrl'), fn('playsProxy'), fn('mediaSrcFor')].join('\n');
+  const mediaFns = consts + '\n' + [fn('extOfPath'), fn('isJpeg'), fn('needsProxy'), fn('sanitizeSelector'), fn('proxyPathFor'), fn('fileUrl'), fn('playsProxy'), fn('mediaSrcFor')].join('\n');
   const media = {
     state: { proxies: {} },
     location: { protocol: 'http:' },
@@ -714,6 +714,8 @@ async function unitTests() {
   const runMedia = expr => runInNewContext('{' + mediaFns + '\n' + expr + '}', media);
   const avi = { id: 'v1', kind: 'video', path: 'D:/e/x.avi', fileUrl: 'file:///D:/e/x.avi', ext: 'avi', container: 'avi', codec: 'h264', probeOk: true, proxyPath: '' };
   media.avi = avi;
+  media.photo = {kind:"carved",path:"D:/e/frame.jpg",ext:"jpg",parser:"jpeg"};
+  assert.equal(runMedia('mediaSrcFor(photo)'), '/media?path=' + encodeURIComponent(media.photo.path));
   assert.ok(runMedia('needsProxy(avi)').includes('container'), 'avi container flagged');
   assert.equal(runMedia('mediaSrcFor(avi)'), '', 'unplayable without proxy yields no src');
   avi.proxyPath = 'D:\\case\\artifacts\\proxies\\v1_proxy_9.mp4';

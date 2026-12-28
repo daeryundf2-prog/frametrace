@@ -94,7 +94,9 @@ function renderDetails() {
   if (mediaRenderedFor !== mediaKey || !els.mediaStage.firstElementChild) {
     const why = needsProxy(record);
     const online = location.protocol === "http:" || location.protocol === "https:";
-    if (mediaSrc && dualMates.length) {
+    if (mediaSrc && isJpeg(record)) {
+      els.mediaStage.innerHTML = `<img src="${escapeHtml(mediaSrc)}" alt="${escapeHtml(record.name || record.id)}" style="max-width:100%;max-height:100%;object-fit:contain">`;
+    } else if (mediaSrc && dualMates.length) {
       els.mediaStage.innerHTML = `<div class="dual-stage">${[record, ...dualMates].map(r =>
         `<div class="dual-pane"><video controls preload="metadata" src="${escapeHtml(mediaSrcFor(r))}"></video>` +
         `<span class="dual-label">${escapeHtml(`${channelLabel(channelCodeOf(r))} · ${r.originalName || r.name || r.id}`)}</span></div>`

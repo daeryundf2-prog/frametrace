@@ -929,8 +929,9 @@ tbody.addEventListener("click", e => {{
 function showDetail(a) {{
   const el = document.getElementById("detail");
   if (!a) {{ el.hidden = true; return; }}
-  const proxy = proxyFor(a);
-  const needs = unplayable(a);
+  const photo = a.parser === "jpeg" || /\.jpe?g$/i.test(a.output_path || "");
+  const proxy = photo ? "" : proxyFor(a);
+  const needs = !photo && unplayable(a);
   const src = proxy ? mediaHref(proxy) : needs ? "" : mediaHref(a.output_path);
   el.innerHTML = `
     <div class="kv"><b>ID</b>${{esc(a.id)}}</div>
@@ -941,7 +942,7 @@ function showDetail(a) {{
     <div class="kv"><b>신뢰</b>${{esc(a.trust_label)}}${{trusted(a) ? "" : " — 이 항목은 카빙 결과로 보지 마십시오"}}</div>
     <div class="kv"><b>검증 비고</b>${{esc(a.validation_note)}}</div>
     ${{proxy ? `<div class="kv"><b>프록시</b>${{esc(proxy)}}</div>` : ""}}
-    ${{src
+    ${{src && photo ? `<img src="${{esc(src)}}" alt="JPEG" style="max-width:100%">` : src
       ? `<video controls preload="metadata" src="${{esc(src)}}"></video>` + (proxy ? `<div class="subtle">프록시 재생 (원본 컨테이너 재생불가)</div>` : "")
       : `<div class="subtle">${{needs ? "브라우저 재생불가 — 프록시가 없습니다. make-review --build-proxies 또는 워크스테이션의 프록시 요청을 사용하십시오." : "재생할 소스가 없습니다."}}</div>`}}
     <div class="kv"><a href="${{esc(downloadHref(a.output_path))}}">원본 저장</a>${{proxy ? ` · <a href="${{esc(downloadHref(proxy))}}">프록시 저장</a>` : ""}}</div>`;

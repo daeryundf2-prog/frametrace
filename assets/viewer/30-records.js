@@ -327,7 +327,11 @@ function extOfPath(path) {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
+function isJpeg(record) {
+  return /^(jpg|jpeg)$/i.test(record.ext || extOfPath(record.path)) || record.parser === "jpeg";
+}
 function needsProxy(record) {
+  if (isJpeg(record)) return "";
   const ext = record.ext || "";
   if (PROPRIETARY_EXTS.includes(ext)) return "proprietary extension ." + ext;
   if (record.probeOk === false) return "ffprobe parse failed — proprietary or corrupt container";
@@ -353,6 +357,7 @@ function sanitizeSelector(value) {
 }
 
 function proxyPathFor(record) {
+  if (isJpeg(record)) return "";
   // The case's listing names the newest proxy; one this browser remembers
   // may have been made again since.
   return record.proxyPath || state.proxies?.[record.id] || "";
