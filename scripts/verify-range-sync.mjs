@@ -262,6 +262,25 @@ const work = mkdtempSync(join(tmpdir(), 'ft-range-sync-'));
 try {
   const ctx = await browser.newContext({ viewport: { width: 1366, height: 768 } });
   const page = await ctx.newPage();
+  // The mock server has no media. Drive the same presentation callback as
+  // Chromium so a seek position alone cannot stand in for a decoded frame.
+  await page.addInitScript(() => {
+    const callbacks = new WeakMap();
+    HTMLVideoElement.prototype.requestVideoFrameCallback = function (fn) {
+      callbacks.set(this, fn);
+    };
+    window.present = (video, position, mediaTime) => {
+      // Present the initial paused picture before seeking away from it.
+      if (!video.readyState) callbacks.get(video)(performance.now(), { mediaTime: 0 });
+      Object.defineProperties(video, {
+        currentTime: { value: position, configurable: true },
+        readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA, configurable: true },
+      });
+      video.dispatchEvent(new Event('seeking'));
+      callbacks.get(video)(performance.now(), { mediaTime });
+      video.dispatchEvent(new Event('seeked'));
+    };
+  });
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   // Loads the page with exactly `ls` in localStorage (null = nothing).
@@ -287,11 +306,13 @@ try {
     await page.waitForSelector('#mediaStage video', { state: 'attached' });
   };
   const setPoint = async (which, t) => {
-    await page.evaluate((v) => {
+    await page.evaluate(([point, time]) => {
       const video = document.querySelector('#mediaStage video');
-      Object.defineProperty(video, 'currentTime', { get: () => v, configurable: true });
-    }, t);
-    await page.evaluate((w) => document.getElementById(w === 'in' ? 'btnSetIn' : 'btnSetOut').click(), which);
+      // IN takes the frame start, OUT the position within the frame.
+      const isIn = point === 'in';
+      window.present(video, isIn ? time + 0.01 : time, isIn ? time : time - 0.01);
+      document.getElementById(isIn ? 'btnSetIn' : 'btnSetOut').click();
+    }, [which, t]);
   };
   const addTag = async (tag) => {
     await page.evaluate(() => document.getElementById('btnTagMenu').click());
@@ -309,6 +330,9 @@ try {
   // ① i/o → payload → server → saved.
   await open(null);
   await select(A);
+  await page.evaluate(() => document.getElementById('btnSetIn').click());
+  check('① no presented picture: IN refused without a draft', /장면을 확인하지 못해/.test(await page.locator('#toastHost').innerText()) &&
+    await page.evaluate(() => FTViewer.summary().pending === 0) && imports.length === 0);
   await setPoint('in', 12.5);
   await setPoint('out', 20);
   await saveNow();
