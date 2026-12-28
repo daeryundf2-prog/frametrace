@@ -1112,16 +1112,16 @@ fn read_lane_rows_text(
 ) -> Result<LaneRows, String> {
     let forced = key_error.is_some();
     let source = path.display().to_string();
-    let body = text.strip_suffix('\n').unwrap_or(&text);
+    let body = text.strip_suffix('\n').unwrap_or(text);
     let lines: Vec<&str> = if text.is_empty() {
         Vec::new()
     } else {
         body.split('\n').collect()
     };
-    let (mut verification, mut failure) = match verify_chained_jsonl_text(&text, &source, keys) {
+    let (mut verification, mut failure) = match verify_chained_jsonl_text(text, &source, keys) {
         Ok(verification) => (verification, None),
         Err(err) => {
-            let (count, bytes) = verified_prefix(&text, keys);
+            let (count, bytes) = verified_prefix(text, keys);
             let prefix = verify_chained_jsonl_text(&text[..bytes], &source, keys)
                 .map_err(|err| format!("audit lane {source}: verified prefix: {err}"))?;
             debug_assert_eq!(prefix.entries, count);

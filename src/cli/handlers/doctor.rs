@@ -722,7 +722,7 @@ pub fn doctor(case_dir: Option<&Path>, json: bool) -> Result<(), String> {
                 format!("{} — 쓰기 불가: {err}", probe_dir.display()),
             )),
         }
-        match fs2::free_space(&probe_dir) {
+        match fs2::free_space(probe_dir) {
             Ok(free) => {
                 let gib = free as f64 / (1024.0 * 1024.0 * 1024.0);
                 checks.push(if free < 10 * 1024 * 1024 * 1024 {

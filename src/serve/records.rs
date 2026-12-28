@@ -803,7 +803,7 @@ fn records_meta(
         let lane = crate::audit::read_lane_rows(&path);
         if name == "anomalyLog" {
             anomaly_withheld = crate::report::anomaly_lane_read_withheld_json(&lane);
-            anomaly_head = crate::report::anomaly_head_check(&case_dir, &lane)
+            anomaly_head = crate::report::anomaly_head_check(case_dir, &lane)
                 .to_json_in(crate::report::HeadLane::Anomaly);
         }
         match lane {
@@ -876,7 +876,7 @@ fn records_meta(
         "manifest": read_json(case_dir.join("case.json")),
         // The viewer absolutizes relative carve/recovery artifact paths
         // against this — same field name as the standalone data bundle.
-        "caseDir": crate::audit::path_string(&case_dir),
+        "caseDir": crate::audit::path_string(case_dir),
         "scan": scan,
         "carveLog": carve_log,
         "filesystemLog": filesystem_log,
@@ -886,8 +886,8 @@ fn records_meta(
         "flsEntries": fls_entries,
         "thumbs": thumbs,
         "annotations": annotations,
-        "deepfake": crate::deepfake::collect_reports(&case_dir),
-        "telemetry": crate::telemetry::collect_reports(&case_dir),
+        "deepfake": crate::deepfake::collect_reports(case_dir),
+        "telemetry": crate::telemetry::collect_reports(case_dir),
         "proxies": proxies,
         // R5-S15 (contract with the viewer, U16): `{record id: proxy path}`.
         "proxy_paths": proxy_paths,
