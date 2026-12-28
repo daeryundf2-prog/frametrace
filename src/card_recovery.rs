@@ -334,17 +334,18 @@ pub fn recover_from_card<R: Read + Seek>(
             .iter()
             .any(|old| old.id == row.id && serial(&old.image_path) == serial(&name))
     };
+    let matched_recovery = candidates.iter().any(known);
     if !card.recordings.complete {
-        if !candidates.iter().any(known)
-            && !(earlier.is_empty() && holds_indexed_videos(case_dir, &scan.live))
-        {
+        let identified =
+            matched_recovery || (earlier.is_empty() && holds_indexed_videos(case_dir, &scan.live));
+        if !identified {
             return Err("녹화 목록이 불완전하여 동일 카드인지 확인할 수 없습니다".into());
         }
         done.scan.warnings.push(
             "녹화 목록이 불완전합니다. 이전 삭제 영상 또는 색인된 영상과 대조했습니다".into(),
         );
     }
-    if !earlier.is_empty() && !candidates.iter().any(known) {
+    if !earlier.is_empty() && !matched_recovery {
         return Err(format!(
             "{name}: 이 케이스에서 전에 찾은 삭제 영상이 이 카드에는 하나도 없습니다 — 다른 카드이거나 그 뒤에 다시 쓴 카드입니다. 새 케이스로 분석하십시오"
         ));
