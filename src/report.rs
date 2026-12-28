@@ -571,14 +571,13 @@ const currentValidations = [];
 const supersededValidations = [];
 {{
   const latest = new Map();
-  validationLog.forEach((item, order) => {{
-    const key = validationTarget(item);
-    const prior = latest.get(key);
-    const ts = Number.isFinite(item.validated_unix) ? item.validated_unix : -Infinity;
-    if (!prior || ts >= prior.ts) latest.set(key, {{item, ts, order}});
-  }});
-  const keep = new Set([...latest.values()].map(entry => entry.order));
-  validationLog.forEach((item, order) => (keep.has(order) ? currentValidations : supersededValidations).push(item));
+  for (const item of validationAll) if (item && !isLaneRepair(item)) latest.set(validationTarget(item), item);
+  const indexed = new Map((Array.isArray(scan.videos) ? scan.videos : []).map(row => [row.source_path, row.sha256]));
+  for (const item of validationLog) {{
+    const key = validationTarget(item), hash = indexed.get(key);
+    const bound = !indexed.has(key) || (hash && String(hash).toLowerCase() === String(item.target_sha256 || "").toLowerCase());
+    (latest.get(key) === item && bound ? currentValidations : supersededValidations).push(item);
+  }}
 }}
 // R13 I2: a target's newest validation positioned BEFORE a lane-repair
 // marker is not known to be the latest (the repair cut a tail that may
@@ -854,8 +853,10 @@ function markCell(id) {{
   return parts.length ? parts.join("<br>") : "-";
 }}
 function validationForRow(row) {{
-  const byExactPath = validationLog.filter(item => item.target_path === row.where);
-  const eligible = byExactPath.filter(item => /^[a-fA-F0-9]{{64}}$/.test(row.hash) &&
+  const byExactPath = validationAll.filter(item => item && item.target_path === row.where);
+  if (byExactPath.length && !usableEntry(byExactPath.at(-1))) return {{validation_status:"validation-unverified",validation_note:"최신 검증 인증 안 됨"}};
+
+  const eligible = byExactPath.filter(item => usableEntry(item) && /^[a-fA-F0-9]{{64}}$/.test(row.hash) &&
     typeof item.target_sha256 === "string" && item.target_sha256.toLowerCase() === row.hash.toLowerCase());
   if (eligible.length) {{
     const latest = eligible.sort((a, b) => (a.validated_unix ?? 0) - (b.validated_unix ?? 0)).at(-1);
@@ -863,6 +864,7 @@ function validationForRow(row) {{
     if ((validationPosition.get(latest) ?? -1) < validationRepairAt) {{
       return {{validation_status: "validation-unknown-after-repair", validation_note: `최신 여부 알 수 없음 — 검증 기록 레인이 이 검증(${{latest.validation_status || "-"}}) 뒤에서 수리됨(lane-repair): 잘린 꼬리에 더 최근 검증이 있었을 수 있음`}};
     }}
+    if (latest !== byExactPath.at(-1)) return {{validation_status:"validation-unbound", validation_note:"최신 검증이 현재 해시와 다름 · 이전 이력: " + latest.validation_status}};
     return latest;
   }}
   if (byExactPath.length) return {{validation_status: "validation-unbound", validation_note: "No validation is bound to the recorded evidence SHA-256; missing or different hashes cannot confirm these bytes."}};
@@ -3555,5 +3557,22 @@ mod tests {
             "{current}"
         );
         assert!(!current.contains("현재 결과 —"), "{current}");
+    }
+    #[test]
+    fn redo_newest_untrusted_validation_blocks_success() {
+        let sha = "a".repeat(64);
+        let index = serde_json::json!({"videos":[{"id":"vid_1","source_path":"a","sha256":sha}]})
+            .to_string();
+        let line = |trust: &str| {
+            serde_json::json!({"target_path":"a","target_sha256":sha,"validation_status":"confirmed","trust":trust}).to_string()
+        };
+        let log = [line("auth"), line("unauth")].join("\n");
+        let e = rendered_elements(&[("index", &index), ("validation", &log)]);
+        for id in ["techniques", "validation-results"] {
+            assert!(
+                !e[id]["innerHTML"].as_str().unwrap().contains("confirmed"),
+                "{id}"
+            );
+        }
     }
 }

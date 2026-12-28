@@ -272,7 +272,7 @@ function recTimeText(record, opts) {
 function normalizePath(value) {
   let text = String(value || "");
   if (text.slice(0, 4).toLowerCase() === EXT_PREFIX) text = text.slice(4);
-  return text.split(BS).join("/").toLowerCase();
+  return text.split(BS).join("/");
 }
 
 // Carve/recovery logs can carry paths relative to the case dir or its
@@ -949,6 +949,11 @@ function validationFlagRows(list, keyOf, usable) {
   }
   return out;
 }
+function boundValidation(path, hash) {
+  const item = validationsByPath.get(normalizePath(path));
+  if (!item || !hash || !item.target_sha256) return null;
+  return String(item.target_sha256).toLowerCase() === String(hash).toLowerCase() ? item : null;
+}
 const validationFlagsByPath = validationFlagRows(validationLog, item => normalizePath(item.target_path), validationsByPath);
 // Allocated (not deleted) videos copied out of the image log an
 // extract-inode event (a recover-inode one in cases made before that split),
@@ -1165,7 +1170,7 @@ function recoveryRecord(row) {
   const path = absolutizeArtifactPath(row.preview_path);
   const key = normalizePath(path);
   const read = recoveryReadByKey.get(key) || null;
-  const validation = validationsByPath.get(key);
+  const validation = boundValidation(path, read?.sha256);
   const st = recordStatusOf(read, validation, untrustedValidationsByPath.get(key), "candidate-unvalidated");
   const entry = isDeletedEntry(row);
   return {
@@ -1209,7 +1214,7 @@ function recoveryRecord(row) {
 function repairedRecord(item) {
   const path = absolutizeArtifactPath(item.output_path);
   const key = normalizePath(path);
-  const validation = validationsByPath.get(key);
+  const validation = boundValidation(path, item.sha256);
   const st = recordStatusOf(item, validation, untrustedValidationsByPath.get(key), "derived");
   const name = path.split(/[\\\/]/).pop() || String(item.output_path);
   const sourceName = String(item.source_path || "").split(/[\\\/]/).pop();
@@ -1245,8 +1250,10 @@ const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "d
 
 const records = [
   ...videos.map(video => {
-    const validation = validationsByPath.get(normalizePath(video.source_path));
-    const st = recordStatusOf(null, validation, untrustedValidationsByPath.get(normalizePath(video.source_path)), video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
+    const knownHash = video.sha256 || extractedShaByKey.get(normalizePath(video.source_path));
+    const validation = boundValidation(video.source_path, knownHash);
+    const needsCheck = !validation && validationsByPath.has(normalizePath(video.source_path));
+    const st = recordStatusOf(null, validation, untrustedValidationsByPath.get(normalizePath(video.source_path)), !needsCheck && video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
     return {
       id: video.id,
       kind: "video",
@@ -1259,15 +1266,15 @@ const records = [
       statusTrust: st.trust,
       statusNewer: !!st.newer,
       statusNote: st.note || "",
-      sha256: validation?.target_sha256 || video.sha256 || extractedShaByKey.get(normalizePath(video.source_path)) || video.hash_status || "-",
+      sha256: knownHash || video.hash_status || "-",
       duration: validation?.duration_seconds ?? video.duration_seconds,
       codec: validation?.video_codec || video.video_codec || "-",
-      audioCodec: video.audio_codec || "",
+      audioCodec: validation?.ffprobe_ok ? validation.audio_codec || "" : video.audio_codec || "",
       ext: video.extension || extOfPath(video.relative_path || video.source_path),
       container: video.format_name || "",
-      probeOk: video.ffprobe_ok ?? validation?.ffprobe_ok,
+      probeOk: validation?.ffprobe_ok ?? video.ffprobe_ok,
       size: video.size_bytes,
-      note: validation?.validation_note || video.source_profile?.recommended_action || "-",
+      note: needsCheck ? "현재 파일과 검증 해시가 일치하지 않습니다. 재검증 필요" : validation?.validation_note || video.source_profile?.recommended_action || "-",
       indexStatus: video.index_status || "active",
       modifiedUnix: video.modified_unix,
       inode: video.inode,
@@ -1280,7 +1287,7 @@ const records = [
     };
   }),
   ...carveLog.map(item => {
-    const validation = validationsByPath.get(normalizePath(item.output_path));
+    const validation = boundValidation(item.output_path, item.sha256);
     const st = recordStatusOf(item, validation, untrustedValidationsByPath.get(normalizePath(item.output_path)), item.validation_status || "candidate-unvalidated");
     return {
       id: item.id || item.output_path,
@@ -1347,7 +1354,7 @@ const records = [
     }),
   ...recoveredFilesystemLog.map(item => {
     const original = item.inode && flsEntryByInode.get(String(item.inode));
-    const validation = validationsByPath.get(normalizePath(item.output_path));
+    const validation = boundValidation(item.output_path, item.sha256);
     const st = recordStatusOf(item, validation, untrustedValidationsByPath.get(normalizePath(item.output_path)), item.validation_status || "candidate-unvalidated");
     return {
       id: `inode:${item.partition_offset ?? 0}:${item.inode || item.output_path}`,
