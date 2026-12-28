@@ -1614,3 +1614,46 @@ fn marks_imported_json_is_rewritten_atomically_without_temp_leftovers() {
     );
     let _ = std::fs::remove_dir_all(case_dir);
 }
+
+#[test]
+fn redo_copy_changed_bytes() {
+    let root = temp_case("copy-mismatch").canonicalize().unwrap();
+    let path = root.join("a.mp4");
+    std::fs::write(&path, b"new").unwrap();
+    let row =
+        serde_json::json!({"id":"a","path":path,"sha256":crate::sha256::digest_bytes(b"old")});
+    let result =
+        crate::serve::media::export_one(&row, std::slice::from_ref(&root), &root, &|r, k| {
+            r[k].as_str().unwrap_or("").into()
+        });
+    assert!(result.exported.is_empty() && result.skip_reason.contains("mismatch"));
+}
+#[test]
+fn redo_changed_burn_in() {
+    use crate::video_export::*;
+    let root = temp_case("burn-change").canonicalize().unwrap();
+    let path = root.join("a.mp4");
+    std::fs::write(&path, b"new").unwrap();
+    std::fs::create_dir_all(root.join("db")).unwrap();
+    let row = serde_json::json!({"id":"vid_000001","source_path":path,"sha256":crate::sha256::digest_bytes(b"old")});
+    std::fs::write(root.join("db/videos.jsonl"), row.to_string()).unwrap();
+    let err = export_video(
+        &root,
+        "vid_000001",
+        &ExportOptions {
+            format: ExportFormat::Mp4,
+            start_seconds: None,
+            duration_seconds: None,
+            from_proxy: false,
+            output_path: None,
+            timeout_secs: None,
+            burn_in: Some(BurnInSpec {
+                exhibit: "A".into(),
+            }),
+            hash_source: false,
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("mismatch"), "{err}");
+}

@@ -206,12 +206,17 @@ pub fn export_video(
     // --hash-source asks for a live digest so a stale index cannot carry
     // the deliverable's identity; burn-in auto-digests rather than stamp
     // "unhashed" on a court submission.
-    let export_sha256 =
-        if options.hash_source || (options.burn_in.is_some() && indexed_sha256.is_none()) {
-            Some(audit::digest_file(&source_path)?)
-        } else {
-            None
-        };
+    let export_sha256 = if options.hash_source || options.burn_in.is_some() {
+        Some(audit::digest_file(&source_path)?)
+    } else {
+        None
+    };
+    if options.burn_in.is_some()
+        && let (Some(index), Some(current)) = (&indexed_sha256, &export_sha256)
+        && !index.eq_ignore_ascii_case(current)
+    {
+        return Err("source SHA-256 mismatch — 원본이 바뀌어 각인을 중단했습니다".into());
+    }
     // A fresh digest is the honest current-state identity, so it wins the
     // burn-in label when present; otherwise the acquisition-time indexed
     // hash is the evidence identity.

@@ -2069,7 +2069,8 @@ pub(crate) fn export_one(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| field(item, "name"));
     let base_name = format!("{}__{}", export_safe_name(&id), export_safe_name(&filename));
-    match copy_hashed_unique(&canonical, export_dir, &base_name) {
+    let expected = field(item, "sha256");
+    match copy_checked(&canonical, export_dir, &base_name, Some(&expected)) {
         Ok(copy) => {
             outcome.exported = copy
                 .path
@@ -2101,10 +2102,20 @@ static EXPORT_PART_SEQ: AtomicUsize = AtomicUsize::new(0);
 /// `base_name[-N]` (no clobbering: the batch runs on parallel workers).
 /// Any failure removes the `.part`; the `Err` text is the item's skip
 /// reason (`copy-failed: …` / `hash-failed: …`).
+#[cfg(test)]
 pub(crate) fn copy_hashed_unique(
     source: &Path,
     dir: &Path,
     base_name: &str,
+) -> Result<ExportCopy, String> {
+    copy_checked(source, dir, base_name, None)
+}
+
+fn copy_checked(
+    source: &Path,
+    dir: &Path,
+    base_name: &str,
+    expected: Option<&str>,
 ) -> Result<ExportCopy, String> {
     let mut reader =
         std::fs::File::open(source).map_err(|err| format!("copy-failed: open source: {err}"))?;
@@ -2141,6 +2152,15 @@ pub(crate) fn copy_hashed_unique(
             return Err(format!("hash-failed: {err}"));
         }
     };
+    if let Some(expected) =
+        expected.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        && !expected.eq_ignore_ascii_case(&sha256)
+    {
+        remove_part();
+        return Err(format!(
+            "source SHA-256 mismatch: copy={sha256} — 사본 제외"
+        ));
+    }
     let size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     let base = Path::new(base_name);
     let stem = base
