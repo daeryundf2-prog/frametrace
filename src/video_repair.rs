@@ -66,18 +66,7 @@ pub struct RepairReport {
 /// Returns the `repair-video` entry (plus `reused`: an earlier repair of the
 /// same bytes was handed back instead of a new copy).
 pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value, String> {
-    let size = fs::metadata(source)
-        .map_err(|err| format!("failed to read {}: {err}", source.display()))?
-        .len();
-    if size > MAX_SOURCE_BYTES {
-        return Err(format!(
-            "{} is larger than the {} GiB repair limit",
-            source.display(),
-            MAX_SOURCE_BYTES >> 30
-        ));
-    }
-    let data =
-        fs::read(source).map_err(|err| format!("failed to read {}: {err}", source.display()))?;
+    let data = repair_bytes(source, MAX_SOURCE_BYTES)?;
     let source_sha256 = crate::sha256::digest_bytes(&data);
     // The same bytes repaired before: hand back that copy, not another one.
     if let Some(mut previous) = previous_repair(case_dir, &source_sha256) {
@@ -164,7 +153,7 @@ pub(crate) fn rebuild_frames(
     kind: crate::frame_carve::RunKind,
     target: &Path,
 ) -> Result<serde_json::Value, String> {
-    let data = fs::read(raw).map_err(|err| format!("failed to read {}: {err}", raw.display()))?;
+    let data = repair_bytes(raw, MAX_SOURCE_BYTES)?;
     let source_sha256 = crate::sha256::digest_bytes(&data);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
@@ -195,9 +184,7 @@ pub(crate) fn rebuild_frames(
                         .unwrap_or_default()
                 ),
             );
-            let reference_sha256 = fs::read(&reference)
-                .ok()
-                .map(|b| crate::sha256::digest_bytes(&b));
+            let reference_sha256 = Some(crate::audit::digest_file(&reference)?);
             RepairReport {
                 method: "avi-frames-rebuild",
                 output_path: target.to_string_lossy().to_string(),
@@ -243,11 +230,11 @@ fn reference_avi_header(case_dir: &Path) -> Option<(PathBuf, Vec<u8>)> {
     text.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|row| row.get("extension").and_then(|v| v.as_str()) == Some("avi"))
-        .filter_map(|row| Some(PathBuf::from(row.get("source_path")?.as_str()?)))
+        .filter_map(|row| crate::model::record_os_path(&row))
         .take(12)
         .find_map(|path| {
             crate::lazy_extract::ensure_materialized(case_dir, &path).ok()?;
-            let data = fs::read(&path).ok()?;
+            let data = read_header(&path, true)?;
             if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"AVI " {
                 return None;
             }
@@ -803,7 +790,7 @@ pub(crate) fn reference_config(case_dir: &Path) -> Option<(VideoConfig, PathBuf)
         .into_iter()
         .find_map(|path| {
             crate::lazy_extract::ensure_materialized(case_dir, &path).ok()?;
-            let config = video_config(&fs::read(&path).ok()?)?;
+            let config = video_config(&read_header(&path, false)?)?;
             Some((config, path))
         })
 }
@@ -1003,6 +990,7 @@ fn video_config(data: &[u8]) -> Option<VideoConfig> {
             (Some(scale), Some(delta)) if scale > 0 && delta > 0 => scale as f64 / delta as f64,
             _ => 30.0,
         };
+
         let stsd = child(data, stbl, b"stsd")?;
         // stsd: version/flags + entry count, then the first sample entry;
         // its child boxes follow the 8 + 78 byte visual sample entry header.
@@ -1526,7 +1514,7 @@ fn reference_candidates(case_dir: &Path, source: &Path) -> Vec<PathBuf> {
             )
         })
         .filter_map(|row| {
-            let path = PathBuf::from(row.get("source_path")?.as_str()?);
+            let path = crate::model::record_os_path(&row)?;
             if crate::lazy_extract::path_key(&path) == source_key {
                 return None;
             }
@@ -1590,11 +1578,11 @@ fn repair_mp4(
             break;
         }
         if crate::lazy_extract::ensure_materialized(case_dir, &reference).unwrap_or(false)
-            && let Ok(bytes) = fs::read(&reference)
+            && let Some(bytes) = read_header(&reference, false)
             && let Some(config) = video_config(&bytes)
             && !configs.iter().any(|(known, _)| known == &config)
         {
-            let sha = crate::sha256::digest_bytes(&bytes);
+            let sha = crate::audit::digest_file(&reference)?;
             configs.push((config, Some((reference, sha))));
         }
     }
@@ -2034,4 +2022,100 @@ fn redo_previous_repair() {
     )
     .unwrap();
     assert!(previous_repair(&root, "A").is_none());
+}
+
+fn repair_bytes(raw: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = fs::File::open(raw).map_err(|e| format!("{}: {e}", raw.display()))?;
+    let too_large = || {
+        format!(
+            "{} is larger than the {} byte repair limit",
+            raw.display(),
+            limit
+        )
+    };
+    if file.metadata().map_err(|e| e.to_string())?.len() > limit {
+        return Err(too_large());
+    }
+    let mut data = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(data)
+}
+
+// Skip media payloads even when moov follows a multi-gigabyte mdat.
+fn read_header(path: &Path, avi: bool) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_HEADER: u64 = 32 * 1024 * 1024;
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut at = 0u64;
+    if avi {
+        let mut riff = [0; 12];
+        file.read_exact(&mut riff).ok()?;
+        if &riff[..4] != b"RIFF" || &riff[8..] != b"AVI " {
+            return None;
+        }
+        at = 12;
+    }
+    for _ in 0..65536 {
+        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut h = [0; 8];
+        file.read_exact(&mut h).ok()?;
+        let mut size = if avi {
+            u64::from(u32::from_le_bytes(h[4..].try_into().ok()?)) + 8
+        } else {
+            u64::from(u32::from_be_bytes(h[..4].try_into().ok()?))
+        };
+        let mut min = 8;
+        if !avi && size == 1 {
+            let mut large = [0; 8];
+            file.read_exact(&mut large).ok()?;
+            size = u64::from_be_bytes(large);
+            min = 16;
+        } else if !avi && size == 0 {
+            size = len.checked_sub(at)?
+        }
+        if size < min || at.checked_add(size)? > len {
+            return None;
+        }
+        let wanted = if avi {
+            let mut kind = [0; 4];
+            &h[..4] == b"LIST"
+                && size >= 12
+                && file.read_exact(&mut kind).is_ok()
+                && &kind == b"hdrl"
+        } else {
+            &h[4..] == b"moov"
+        };
+        if wanted {
+            if size > MAX_HEADER {
+                eprintln!("warning: {} header exceeds repair limit", path.display());
+                return None;
+            }
+            file.seek(SeekFrom::Start(at)).ok()?;
+            let mut data = if avi {
+                b"RIFF    AVI ".to_vec()
+            } else {
+                Vec::new()
+            };
+            file.take(size).read_to_end(&mut data).ok()?;
+            return Some(data);
+        }
+        at = at
+            .checked_add(size)?
+            .checked_add(if avi { size % 2 } else { 0 })?;
+    }
+    None
+}
+
+#[test]
+fn redo_repair_limit() {
+    let path = std::env::temp_dir().join(format!("ft-raw-{}", std::process::id()));
+    fs::write(&path, b"1234").unwrap();
+    assert!(repair_bytes(&path, 3).is_err());
 }
