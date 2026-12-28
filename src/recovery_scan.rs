@@ -1388,6 +1388,22 @@ fn image_key(path: &str, offset: u64) -> Option<String> {
     volume_key(&mut reader, offset.checked_mul(512)?)
 }
 
+/// The same finds at the same places: the image of an earlier scan whose
+/// recorded location no longer exists.
+fn same_finds(previous: &[RecoveryCandidate], rows: &[RecoveryCandidate], origin: &str) -> bool {
+    let keys = |rows: &[RecoveryCandidate]| {
+        let mut keys: Vec<_> = rows
+            .iter()
+            .map(|r| (r.id.clone(), r.name.clone(), r.size_bytes, r.image_offset))
+            .collect();
+        keys.sort();
+        keys
+    };
+    !previous.is_empty()
+        && previous.iter().all(|row| row.image_path == origin)
+        && keys(previous) == keys(rows)
+}
+
 fn scope_candidates(
     case_dir: &Path,
     rows: &mut [RecoveryCandidate],
@@ -1409,13 +1425,28 @@ fn scope_candidates(
         Err(e) => return Err(e.to_string()),
     };
     let offset = original[1].as_u64().ok_or("invalid recovery origin")?;
-    let path = original[0].as_str().ok_or("invalid recovery origin")?;
+    let path = original[0]
+        .as_str()
+        .ok_or("invalid recovery origin")?
+        .to_owned();
     let same_path = path == first.image_path;
-    if original.get(2).is_none() {
+    if original.get(2).is_none_or(serde_json::Value::is_null) {
         let known = if same_path && offset == first.partition_offset {
             key.clone()
         } else {
-            image_key(path, offset)
+            image_key(&path, offset).or_else(|| {
+                (offset == first.partition_offset
+                    && crate::lazy_extract::same_listing(
+                        case_dir,
+                        &path,
+                        &first.image_path,
+                        offset,
+                    )
+                    && checked_candidates(case_dir)
+                        .is_ok_and(|previous| same_finds(&previous, rows, &path)))
+                .then(|| key.clone())
+                .flatten()
+            })
         };
         original = serde_json::json!([path, offset, known]);
         crate::util::write_text_atomic(&origin, &original.to_string())

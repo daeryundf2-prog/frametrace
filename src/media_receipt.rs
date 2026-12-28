@@ -111,12 +111,17 @@ impl ReviewSources {
         size: Option<u64>,
         seconds: Option<u64>,
         nanos: Option<u32>,
+        made_unix: Option<u64>,
     ) -> bool {
         self.legacy = true;
         match self.metadata(path) {
             Ok(meta) => {
                 meta.is_file()
                     && size == Some(meta.len())
+                    // Made before the present source was written: another
+                    // file's picture. A date ahead of now is a wrong clock.
+                    && (made_unix.zip(seconds).is_none_or(|(made, at)| made >= at)
+                        || crate::util::now_unix().is_ok_and(|now| seconds > Some(now)))
                     && crate::audit::modified_nanos(meta).is_some_and(|ns| {
                         Some((ns / 1_000_000_000) as u64) == seconds
                             && nanos.is_none_or(|n| u128::from(n) == ns % 1_000_000_000)

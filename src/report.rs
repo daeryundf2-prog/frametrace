@@ -572,10 +572,10 @@ const supersededValidations = [];
 {{
   const latest = new Map();
   for (const item of validationAll) if (item && !isLaneRepair(item)) latest.set(validationTarget(item), item);
-  const indexed = new Map((Array.isArray(scan.videos) ? scan.videos : []).map(row => [row.source_path, row.sha256]));
+  const indexed = new Map((Array.isArray(scan.videos) ? scan.videos : []).map(row => [row.source_path, row]));
   for (const item of validationLog) {{
-    const key = validationTarget(item), hash = indexed.get(key);
-    const bound = !hash || String(hash).toLowerCase() === String(item.target_sha256 || "").toLowerCase();
+    const key = validationTarget(item), row = indexed.get(key), hash = row?.sha256;
+    const bound = !hash ? !row || fitsUnhashed(item, row) : String(hash).toLowerCase() === String(item.target_sha256 || "").toLowerCase();
     (latest.get(key) === item && bound ? currentValidations : supersededValidations).push(item);
   }}
 }}
@@ -852,13 +852,20 @@ function markCell(id) {{
   if (tags.length) parts.push(`<span class="muted">태그: ${{tags.map(escapeHtml).join(", ")}}</span>`);
   return parts.length ? parts.join("<br>") : "-";
 }}
+function fitsUnhashed(item, video) {{
+  // No index hash to compare: any fact that contradicts the validation unbinds it.
+  if (/^vid_/.test(item.selector || "") && item.selector !== video.id) return false;
+  if (video.modified_unix > item.validated_unix && !(video.modified_unix > scan.scanned_unix)) return false;
+  if (Number.isFinite(video.duration_seconds) && Number.isFinite(item.duration_seconds) && Math.abs(video.duration_seconds - item.duration_seconds) > 0.1) return false;
+  return !(video.video_codec && item.video_codec && video.video_codec !== item.video_codec);
+}}
 function validationForRow(row) {{
   const byExactPath = validationAll.filter(item => item && item.target_path === row.where);
   if (byExactPath.length && !usableEntry(byExactPath.at(-1))) return {{validation_status:"validation-unverified",validation_note:"최신 검증 인증 안 됨"}};
 
   const eligible = byExactPath.filter(item => usableEntry(item) &&
     /^[a-fA-F0-9]{{64}}$/.test(item.target_sha256 || "") &&
-    (row.unhashedIndex || item.target_sha256.toLowerCase() === row.hash.toLowerCase()));
+    (row.unhashedIndex ? fitsUnhashed(item, row.unhashedIndex) : item.target_sha256.toLowerCase() === row.hash.toLowerCase()));
   if (eligible.length) {{
     const latest = eligible.sort((a, b) => (a.validated_unix ?? 0) - (b.validated_unix ?? 0)).at(-1);
     // R13 I2: before a lane-repair marker the latest is unknown.
@@ -888,7 +895,7 @@ function techniqueRows() {{
     where: video.source_path || video.relative_path || "-",
     when: video.modified_unix,
     meta: [video.video_codec || video.format_name || "-", video.width && video.height ? `${{video.width}}x${{video.height}}` : "", fmtDuration(video.duration_seconds), fmtBytes(video.size_bytes), `소리(측정값): ${{audioText(video)}}`].filter(Boolean).join(" · "),
-    unhashedIndex: !video.sha256 && !video.source_path_raw_hex,
+    unhashedIndex: !video.sha256 && !video.source_path_raw_hex ? video : null,
     hash: video.sha256 || video.hash_status || "-"
   }}));
   carveLog.forEach(item => rows.push({{
@@ -946,7 +953,7 @@ function techniqueRows() {{
   function historical(id, old) {{
     if (!id || present.has(id)) return;
     present.add(id);
-    rows.push({{id, kind:"이전 판독 기록", how:old ? "원본 교체" : "현재 목록에 없음", parser:"-",
+    rows.push({{id, kind:old ? "이전 판독 기록" : "판독 기록만 있음", how:old ? "원본 교체" : "이 보고서의 목록에 없음 — 아직 꺼내지 않은 삭제 영상 후보이거나 현재 색인에 없는 기록", parser:"-",
       where:old?.source_path || "-", when:old?.modified_unix, meta:old?.video_codec || "-", hash:old?.sha256 || "-", historical:true}});
   }}
   for (const video of videos) if (Array.isArray(video.previous_versions)) for (const old of video.previous_versions) historical(old?.id, old);

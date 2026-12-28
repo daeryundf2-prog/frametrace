@@ -952,10 +952,17 @@ function validationFlagRows(list, keyOf, usable) {
   }
   return out;
 }
-function boundValidation(path, hash, indexed = false) {
+function fitsUnhashed(item, video) {
+  // No index hash to compare: any fact that contradicts the validation unbinds it.
+  if (/^vid_/.test(item.selector || "") && item.selector !== video.id) return false;
+  if (video.modified_unix > item.validated_unix && !(video.modified_unix > scan.scanned_unix)) return false;
+  if (Number.isFinite(video.duration_seconds) && Number.isFinite(item.duration_seconds) && Math.abs(video.duration_seconds - item.duration_seconds) > 0.1) return false;
+  return !(video.video_codec && item.video_codec && video.video_codec !== item.video_codec);
+}
+function boundValidation(path, hash, video = null) {
   const item = validationsByPath.get(normalizePath(path));
   if (!item || !/^[0-9a-f]{64}$/i.test(item.target_sha256 || "")) return null;
-  if (!hash) return indexed ? item : null;
+  if (!hash) return video && fitsUnhashed(item, video) ? item : null;
   return String(item.target_sha256).toLowerCase() === String(hash).toLowerCase() ? item : null;
 }
 const validationFlagsByPath = validationFlagRows(validationLog, item => normalizePath(item.target_path), validationsByPath);
@@ -1263,7 +1270,7 @@ const records = [
     // A display spelling of a non-Unicode name may name a different file.
     const rawName = !!video.source_path_raw_hex;
     const knownHash = video.sha256 || (!rawName && extractedShaByKey.get(normalizePath(video.source_path)));
-    const validation = rawName ? null : boundValidation(video.source_path, knownHash, true);
+    const validation = rawName ? null : boundValidation(video.source_path, knownHash, video);
     const needsCheck = !validation && validationsByPath.has(normalizePath(video.source_path));
     const st = recordStatusOf(null, validation, untrustedValidationsByPath.get(normalizePath(video.source_path)), !needsCheck && video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
     return {

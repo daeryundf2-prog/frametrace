@@ -213,6 +213,32 @@ pub fn source_of(case_dir: &Path) -> Option<CardSource> {
     serde_json::from_str(&fs::read_to_string(source_file(case_dir)).ok()?).ok()
 }
 
+/// Whether most videos indexed in the case are on the card, by path and size.
+fn holds_indexed_videos(case_dir: &Path, live: &[crate::fatfs::Entry]) -> bool {
+    let key = |path: &str| {
+        let path = path.replace('\\', "/");
+        path.split_once(":/")
+            .map_or(path.as_str(), |(_, rest)| rest)
+            .to_lowercase()
+    };
+    let on_card: std::collections::HashSet<(String, u64)> = live
+        .iter()
+        .map(|entry| (key(&entry.card_path()), entry.size))
+        .collect();
+    let Ok(index) = crate::scan::read_index_rows(case_dir) else {
+        return false;
+    };
+    let rows: Vec<_> = index.rows.iter().filter(|row| !row.stale).collect();
+    let found = rows
+        .iter()
+        .filter(|row| {
+            row.size_bytes
+                .is_some_and(|size| on_card.contains(&(key(&row.source_path), size)))
+        })
+        .count();
+    found > 0 && found * 2 > rows.len()
+}
+
 /// What [`recover_from_card`] did.
 #[derive(Debug, Default)]
 pub struct CardRecovery {
@@ -309,12 +335,14 @@ pub fn recover_from_card<R: Read + Seek>(
             .any(|old| old.id == row.id && serial(&old.image_path) == serial(&name))
     };
     if !card.recordings.complete {
-        if !candidates.iter().any(known) {
+        if !candidates.iter().any(known)
+            && !(earlier.is_empty() && holds_indexed_videos(case_dir, &scan.live))
+        {
             return Err("녹화 목록이 불완전하여 동일 카드인지 확인할 수 없습니다".into());
         }
-        done.scan
-            .warnings
-            .push("녹화 목록이 불완전합니다. 이전 삭제 영상과 대조했습니다".into());
+        done.scan.warnings.push(
+            "녹화 목록이 불완전합니다. 이전 삭제 영상 또는 색인된 영상과 대조했습니다".into(),
+        );
     }
     if !earlier.is_empty() && !candidates.iter().any(known) {
         return Err(format!(
@@ -747,5 +775,27 @@ mod tests {
             ids(&crate::recovery_scan::latest_candidates(&root))
         );
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn first_partial_walk_is_corroborated_by_the_index() {
+        let image = fat32_scenario().image;
+        let mut partial = card();
+        partial.recordings.complete = false;
+        for (tag, name, accepted) in [
+            ("own", "LIVE_VIDEO.MP4", true),
+            ("other", "OTHER.MP4", false),
+        ] {
+            let root = new_case(&format!("first-{tag}"));
+            record_source(&root, &partial).unwrap();
+            fs::write(
+                root.join("db/videos.jsonl"),
+                serde_json::json!({"id":"vid_000001","source_path":format!("E:\\{name}"),"size_bytes":3 * 512 + 100}).to_string(),
+            )
+            .unwrap();
+            let reader = BlockReader::new(Cursor::new(&image), image.len() as u64);
+            let done = recover_from_card(&root, reader, &partial, None);
+            assert_eq!(done.is_ok(), accepted, "{tag}: {:?}", done.err());
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }

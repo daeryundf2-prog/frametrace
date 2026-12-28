@@ -532,6 +532,7 @@ fn matching_proxy_names(
                             r.size_bytes,
                             r.modified_unix,
                             r.modified_nanos,
+                            event["created_unix"].as_u64(),
                         )
                     })
                 {

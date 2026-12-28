@@ -1569,7 +1569,7 @@ fn repair_mp4(
     // Configurations to try: the file's own moov (tables broken, config
     // intact), then healthy videos of the case.
     let mut configs: Vec<(VideoConfig, Option<(PathBuf, String)>)> = Vec::new();
-    let own = own_moov.then(|| video_config(data)).flatten();
+    let mut own = own_moov.then(|| video_config(data)).flatten();
     if let Some(own) = &own {
         configs.push((own.clone(), None));
     }
@@ -1585,6 +1585,17 @@ fn repair_mp4(
             let sha = crate::audit::digest_file(&reference)?;
             configs.push((config, Some((reference, sha))));
         }
+    }
+    // A fragmented file's moov has no sample times: a reference of the same
+    // camera settings knows the rate.
+    if own.as_ref().is_some_and(|own| {
+        own.fps_assumed
+            && configs[1..]
+                .iter()
+                .any(|(known, _)| !known.fps_assumed && known.parameter_sets == own.parameter_sets)
+    }) {
+        configs.remove(0);
+        own = None;
     }
     // The parameter sets inside the stream are its own; another camera's may
     // decode it wrongly. A reference that has the same ones also knows the

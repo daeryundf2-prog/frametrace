@@ -1765,6 +1765,11 @@ pub(crate) fn indexed_thumbnail(
             row["modified_nanos"]
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok()),
+            output
+                .metadata()
+                .ok()
+                .and_then(|meta| crate::audit::modified_nanos(&meta))
+                .map(|ns| (ns / 1_000_000_000) as u64),
         )
     {
         return true;

@@ -176,6 +176,36 @@ fn published_listing(case_dir: &Path) -> Option<(PathBuf, serde_json::Value)> {
     Some((inspection_entries(&path, &summary)?, summary))
 }
 
+/// Whether the newest inspections of two image locations listed exactly the
+/// same files.
+pub(crate) fn same_listing(case_dir: &Path, a: &str, b: &str, offset: u64) -> bool {
+    let newest = |image: &str| {
+        let mut found: Vec<PathBuf> = fs::read_dir(case_dir.join("db/filesystem"))
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("tsk-inspection-") && name.ends_with(".json")
+                    })
+            })
+            .collect();
+        found.sort();
+        found.iter().rev().find_map(|path| {
+            let summary: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+            (summary["image_path"] == image && summary["partition_offset"] == offset)
+                .then(|| fs::read_to_string(inspection_entries(path, &summary)?).ok())
+                .flatten()
+        })
+    };
+    newest(a)
+        .zip(newest(b))
+        .is_some_and(|(a, b)| !a.trim().is_empty() && a == b)
+}
+
 pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
     let Some((path, summary)) = published_listing(case_dir) else {
         return Ok(String::new());
