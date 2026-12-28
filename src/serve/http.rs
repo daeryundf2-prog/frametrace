@@ -1312,7 +1312,15 @@ pub(crate) fn serve_case_file_with(
     extras: &RequestExtras,
     state: &SharedState,
 ) -> Result<(), String> {
-    let case_dir = state_lock(state).case_dir.clone();
+    // Snapshot the same epoch and directory, even if a different case
+    // opens while verifying the generated review script.
+    let (case_dir, binding) = {
+        let guard = state_lock(state);
+        (
+            guard.case_dir.clone(),
+            (guard.case_epoch != 0).then(|| guard.case_binding()),
+        )
+    };
     let Some(case_dir) = case_dir else {
         return write_simple(stream, 404, b"no case loaded");
     };
@@ -1358,10 +1366,20 @@ pub(crate) fn serve_case_file_with(
     let head_only = HEAD_ONLY.with(std::cell::Cell::get);
     let mut verified_stream: Option<VerifiedStream> = None;
     let mut memory_body: Option<Vec<u8>> = None;
+    let mut suffix = String::new();
     let mut safety = content_safety_headers(&path, false, false);
     if is_script || is_page {
         match verify_for_serving(&case_dir, &path, total, is_page, head_only) {
             ServeVerdict::Trusted { script_src, body } => {
+                if is_script
+                    && full == case_dir.join("review/data-bundle.js")
+                    && let Some(binding) = binding
+                {
+                    suffix = format!(
+                        "\n;window.__FRAMETRACE_DATA__.caseBinding = {};\n",
+                        serde_json::json!(binding)
+                    );
+                }
                 if is_page {
                     safety = trusted_page_headers(script_src.as_deref());
                 }
@@ -1422,8 +1440,14 @@ pub(crate) fn serve_case_file_with(
     } else {
         ("private, max-age=60", String::new())
     };
+    let cache = if full == case_dir.join("review/data-bundle.js") {
+        "no-store"
+    } else {
+        cache
+    };
+    let wire_len = total + suffix.len() as u64;
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {total}\r\nCache-Control: {cache}\r\n{etag_header}X-Content-Type-Options: nosniff\r\n{REFERRER_POLICY}{safety}Connection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {wire_len}\r\nCache-Control: {cache}\r\n{etag_header}X-Content-Type-Options: nosniff\r\n{REFERRER_POLICY}{safety}Connection: close\r\n\r\n",
         mime_for(&path),
     );
     stream
@@ -1432,7 +1456,13 @@ pub(crate) fn serve_case_file_with(
     match verified_stream {
         Some(verified) => stream_verified(stream, &path, verified),
         None => stream_body(stream, &mut file, total),
+    }?;
+    if !head_only && !suffix.is_empty() {
+        stream
+            .write_all(suffix.as_bytes())
+            .map_err(|err| err.to_string())?;
     }
+    Ok(())
 }
 
 /// R7-S2: files up to this size are verified by reading them into memory
