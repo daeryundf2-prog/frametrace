@@ -434,6 +434,8 @@ fn redo_overlay_reuse() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+// Windows reports a path below a file as not found, so this read error exists only on Unix.
+#[cfg(unix)]
 #[test]
 fn redo_path_stat_error() {
     let root = temp_case("bad-stat");
