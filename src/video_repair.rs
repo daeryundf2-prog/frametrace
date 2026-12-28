@@ -780,6 +780,7 @@ pub(crate) struct VideoConfig {
     /// Parameter-set NAL units (SPS/PPS, VPS) in decoding order.
     parameter_sets: Vec<Vec<u8>>,
     fps: f64,
+    fps_assumed: bool,
 }
 
 /// The codec configuration of the first healthy MP4 of the case (read out
@@ -841,6 +842,7 @@ pub(crate) fn inband_config(data: &[u8]) -> Option<VideoConfig> {
         length_size: 4,
         parameter_sets,
         fps: 30.0,
+        fps_assumed: true,
     })
 }
 
@@ -852,6 +854,7 @@ pub(crate) fn test_config() -> VideoConfig {
         length_size: 4,
         parameter_sets: vec![vec![0x67, 0x64, 0, 0x28], vec![0x68, 0x80]],
         fps: 30.0,
+        fps_assumed: true,
     }
 }
 
@@ -985,12 +988,8 @@ fn video_config(data: &[u8]) -> Option<VideoConfig> {
             }
         });
         let stbl = child(data, mdia, b"minf").and_then(|minf| child(data, minf, b"stbl"))?;
-        let delta = child(data, stbl, b"stts").and_then(|stts| be32(data, stts.0 + 12));
-        let fps = match (timescale, delta) {
-            (Some(scale), Some(delta)) if scale > 0 && delta > 0 => scale as f64 / delta as f64,
-            _ => 30.0,
-        };
-
+        let rate = sample_rate(data, stbl, timescale);
+        let fps = rate.unwrap_or(30.0);
         let stsd = child(data, stbl, b"stsd")?;
         // stsd: version/flags + entry count, then the first sample entry;
         // its child boxes follow the 8 + 78 byte visual sample entry header.
@@ -1015,6 +1014,7 @@ fn video_config(data: &[u8]) -> Option<VideoConfig> {
             length_size,
             parameter_sets,
             fps,
+            fps_assumed: rate.is_none(),
         });
     }
     None
@@ -1659,6 +1659,7 @@ fn repair_mp4(
         notes.push(leading_note(walk.leading_dropped));
     }
     match &reference {
+        _ if config.fps_assumed=>notes.push(format!("코덱 설정 출처: {}. 프레임 간격이 미상 또는 가변이라 {:.0}fps로 가정했습니다. 재생 속도와 길이는 실제와 다를 수 있습니다", if reference.is_some(){"참조 영상"}else if own.as_ref()==Some(&config){"자체 moov"}else{"영상 데이터"}, config.fps)),
         Some((path, _)) => notes.push(format!(
             "코덱 설정(SPS/PPS)과 프레임레이트({:.2}fps)는 참조 영상 {}에서 가져왔습니다",
             config.fps,
@@ -1868,6 +1869,7 @@ mod tests {
             length_size: 4,
             parameter_sets: vec![vec![0x67, 0x64, 0, 0x28], vec![0x68, 0x80]],
             fps: 30.0,
+            fps_assumed: true,
         }
     }
 
@@ -2118,4 +2120,33 @@ fn redo_repair_limit() {
     let path = std::env::temp_dir().join(format!("ft-raw-{}", std::process::id()));
     fs::write(&path, b"1234").unwrap();
     assert!(repair_bytes(&path, 3).is_err());
+}
+
+fn sample_rate(data: &[u8], stbl: (usize, usize), timescale: Option<u32>) -> Option<f64> {
+    let scale = timescale.filter(|s| *s != 0)?;
+    let (start, end) = child(data, stbl, b"stts")?;
+    let table = data.get(start..end)?;
+    let count = be32(table, 4)? as usize;
+    if count == 0 || count != (table.len().checked_sub(8)? / 8) {
+        return None;
+    }
+    let delta = be32(table, 12)?;
+    if delta == 0
+        || (0..count)
+            .any(|i| be32(table, 8 + i * 8) == Some(0) || be32(table, 12 + i * 8) != Some(delta))
+    {
+        return None;
+    }
+    Some(f64::from(scale) / f64::from(delta))
+}
+#[test]
+fn redo_unknown_rate() {
+    assert!(sample_rate(&[], (0, 0), Some(90000)).is_none());
+    let mut table = vec![
+        0, 0, 0, 32, 115, 116, 116, 115, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+        1, 0, 0, 0, 2,
+    ];
+    assert_eq!(sample_rate(&table, (0, 32), Some(30)), Some(15.0));
+    table[31] = 1;
+    assert_eq!(sample_rate(&table, (0, 32), Some(30)), None);
 }
