@@ -2640,6 +2640,26 @@ pub(crate) fn newest_named(case_dir: &Path, prefix: &str, suffix: &str) -> Optio
 }
 
 pub(crate) fn checked_candidates(case_dir: &Path) -> Result<Vec<RecoveryCandidate>, String> {
+    let (rows, error) = readable_candidates(case_dir);
+    match error {
+        Some(err) => Err(err),
+        None => Ok(rows),
+    }
+}
+
+// The viewer and individual reads can use independently valid rows.
+// Summaries and scans still require an intact snapshot.
+pub(crate) fn readable_candidates(case_dir: &Path) -> (Vec<RecoveryCandidate>, Option<String>) {
+    let mut warning = None;
+    match read_candidates(case_dir, &mut warning) {
+        Ok(rows) => (rows, warning),
+        Err(e) => (Vec::new(), Some(e)),
+    }
+}
+fn read_candidates(
+    case_dir: &Path,
+    warning: &mut Option<String>,
+) -> Result<Vec<RecoveryCandidate>, String> {
     let dir = case_dir.join("db/filesystem");
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -2663,45 +2683,66 @@ pub(crate) fn checked_candidates(case_dir: &Path) -> Result<Vec<RecoveryCandidat
     let Some((_, path)) = best else {
         return Ok(vec![]);
     };
-    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let run = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap()
         .trim_start_matches("recovery-candidates-");
-    text.lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
-        .map(|(i, line)| {
-            let mut row: RecoveryCandidate = serde_json::from_str(line)
-                .map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
-            if row.map_run.as_ref().is_some_and(|v| v != run) {
-                return Err(format!("{}:{}: map run mismatch", path.display(), i + 1));
+    let mut rows = Vec::new();
+    for (i, line) in text.split(|b| *b == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let parsed = serde_json::from_slice::<RecoveryCandidate>(line)
+            .map_err(|e| e.to_string())
+            .and_then(|mut row| {
+                if row.map_run.as_ref().is_some_and(|v| v != run) {
+                    return Err("map run mismatch".into());
+                }
+                if row.byte_runs.is_empty() && row.stream_offset.is_some() {
+                    row.map_run = Some(run.into());
+                }
+                Ok(row)
+            });
+        match parsed {
+            Ok(row) => rows.push(row),
+            Err(err) => {
+                warning.get_or_insert_with(|| {
+                    format!(
+                        "{}:{}: {err} (partial recovery listing)",
+                        path.display(),
+                        i + 1
+                    )
+                });
             }
-            if row.byte_runs.is_empty() && row.stream_offset.is_some() {
-                row.map_run = Some(run.into());
-            }
-            Ok(row)
-        })
-        .collect()
+        }
+    }
+    Ok(rows)
 }
 
-pub(crate) fn candidates_jsonl(case_dir: &Path) -> Result<String, String> {
-    checked_candidates(case_dir)?
-        .iter()
-        .map(|row| serde_json::to_string(row).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, _>>()
-        .map(|rows| rows.join("\n"))
+pub(crate) fn viewer_candidates(case_dir: &Path) -> Vec<serde_json::Value> {
+    let (rows, warning) = readable_candidates(case_dir);
+    let mut entries: Vec<_> = rows
+        .into_iter()
+        .map(|r| serde_json::to_value(r).expect("candidate"))
+        .collect();
+    if let Some(w) = warning {
+        eprintln!("warning: {w}");
+        entries.push(serde_json::json!({"kind":"recovery-warning","message":w}));
+    }
+    entries
 }
 
 pub fn latest_candidates_jsonl(case_dir: &Path) -> String {
-    match candidates_jsonl(case_dir) {
-        Ok(text) => text,
-        Err(e) => {
-            eprintln!("warning: {e}");
-            String::new()
-        }
+    let (rows, warning) = readable_candidates(case_dir);
+    if let Some(w) = warning {
+        eprintln!("warning: {w}");
     }
+    rows.iter()
+        .map(|r| serde_json::to_string(r).expect("candidate"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(crate) fn scanned(case_dir: &Path) -> bool {
@@ -2801,7 +2842,10 @@ pub fn ensure_candidate(case_dir: &Path, path: &Path) -> Result<bool, String> {
     {
         return Ok(false);
     }
-    let candidates = checked_candidates(case_dir)?;
+    let (candidates, warning) = readable_candidates(case_dir);
+    if let Some(w) = &warning {
+        eprintln!("warning: {w}");
+    }
     let Some((target, candidate)) = candidates.iter().find_map(|candidate| {
         roots
             .iter()
@@ -2809,7 +2853,7 @@ pub fn ensure_candidate(case_dir: &Path, path: &Path) -> Result<bool, String> {
             .find(|full| path_key(full) == wanted)
             .map(|full| (full, candidate))
     }) else {
-        return Ok(false);
+        return warning.map_or(Ok(false), Err);
     };
     let lock = crate::lazy_extract::lock_target(case_dir, &wanted)?;
     if target.is_file() {
@@ -3519,6 +3563,31 @@ mod binding_tests {
         fs::create_dir_all(out.parent().unwrap()).unwrap();
         fs::write(&out, b"B").unwrap();
         assert!(ensure_candidate(&root, &out).is_err());
+    }
+    #[test]
+    fn a_torn_row_does_not_hide_its_neighbors() {
+        let (root, row) = fixture("partial");
+        let mut bytes = Vec::new();
+        for i in 0..30 {
+            let mut row = row.clone();
+            row.id = format!("ucarve:{i}");
+            if i == 10 {
+                bytes.extend_from_slice(b"{\xff\n");
+            }
+            bytes.extend(serde_json::to_vec(&row).unwrap());
+            bytes.push(b'\n');
+        }
+        fs::write(
+            root.join("db/filesystem/recovery-candidates-2.jsonl"),
+            bytes,
+        )
+        .unwrap();
+        assert!(checked_candidates(&root).is_err());
+        let seen = viewer_candidates(&root);
+        assert_eq!(seen.len(), 31);
+        assert_eq!(seen[29]["id"], "ucarve:29");
+        assert_eq!(seen[30]["kind"], "recovery-warning");
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn redo_failed_listing() {

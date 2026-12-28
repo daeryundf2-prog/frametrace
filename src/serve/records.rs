@@ -762,15 +762,7 @@ fn records_meta(
     // "recovery-candidate"), exactly as the bundle carries them.
     let mut fls_entries = match fls_entries {
         serde_json::Value::Array(mut rows) => {
-            let candidates = match crate::recovery_scan::checked_candidates(&case_dir) {
-                Ok(rows) => rows,
-                Err(err) => return api_err(&err),
-            };
-            rows.extend(
-                candidates
-                    .into_iter()
-                    .map(|row| serde_json::to_value(row).expect("candidate")),
-            );
+            rows.extend(crate::recovery_scan::viewer_candidates(&case_dir));
             serde_json::Value::Array(rows)
         }
         other => other,

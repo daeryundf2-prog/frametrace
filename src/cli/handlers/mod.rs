@@ -185,12 +185,11 @@ fn latest_fls_entries_jsonl(case_dir: &Path) -> Result<String, String> {
         .unwrap_or_default();
     // The deleted-video triage rows ride along (kind "recovery-candidate");
     // the viewer splits them out.
-    let candidates = crate::recovery_scan::candidates_jsonl(case_dir)?;
-    if !candidates.is_empty() {
+    for row in crate::recovery_scan::viewer_candidates(case_dir) {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&candidates);
+        text.push_str(&row.to_string());
     }
     Ok(text)
 }

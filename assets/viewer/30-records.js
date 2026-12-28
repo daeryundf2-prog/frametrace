@@ -3,7 +3,7 @@ const videos = Array.isArray(scan.videos) ? scan.videos : [];
 // The deleted-video triage rows (src/recovery_scan.rs) ride in flsEntries
 // with kind "recovery-candidate"; the filesystem listing is the rest.
 const RECOVERY_ROW_KIND = "recovery-candidate";
-const flsListing = (DATA.flsEntries || []).filter(entry => entry && entry.kind !== RECOVERY_ROW_KIND);
+const flsListing = (DATA.flsEntries || []).filter(entry => entry && !entry.kind);
 const recoveryRows = (DATA.flsEntries || []).filter(entry => entry && entry.kind === RECOVERY_ROW_KIND);
 const TIME_PATTERNS = [
   // Dashcam style: 20260916-13h41m15s / 2026_09_16 13h41m15s
@@ -982,6 +982,9 @@ const recoveredFilesystemLog = currentLogEntries(
 const inspectionWarnings = filesystemLog
   .filter(item => item.event === "inspect-image-filesystem" && Array.isArray(item.warnings) && item.warnings.length)
   .flatMap(item => item.warnings);
+for (const entry of DATA.flsEntries || []) {
+  if (entry?.kind === "recovery-warning") inspectionWarnings.push(entry.message);
+}
 
 // Lossless joins (artifacts/joined/join-log.jsonl, docs/PLAN_PHASE2_JOIN_AUDIO
 // §1.5/§1.8): one derived record per output file; a later entry for the same
