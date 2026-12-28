@@ -187,8 +187,12 @@ try {
   await until(async () => page.evaluate(() => { const v = [...document.querySelectorAll('#mediaStage video')]; return v.length === 2 && v.every((x) => x.readyState >= 1); }));
   const seek = async (s) => { await page.evaluate((x) => { document.querySelector('#mediaStage video').currentTime = x; }, s); await until(async () => page.evaluate((x) => [...document.querySelectorAll('#mediaStage video')].every((v) => !v.seeking && Math.abs(v.currentTime - x) < 0.05), s)); };
   const ranges = async () => (await server.getJson('/api/records-meta')).annotations.marks.filter((m) => m.range_in != null || m.range_out != null || (m.range && (m.range.in != null || m.range.out != null)));
+  // The seek can finish before the panes report their displayed pictures.
+  // Do not supersede the pending IN with another seek or read OUT too early.
   await seek(2); await page.keyboard.press('i');
+  await page.locator('#rangeLabel').filter({ hasText: /2\.0s ~ —/ }).waitFor();
   await seek(4); await page.keyboard.press('o');
+  await page.locator('#rangeLabel').filter({ hasText: /2\.0s ~ 4\.0s/ }).waitFor();
   check('f. the toast names both channels', /전방\S* 구간 2\.0s ~ 4\.0s · 후방\S* 구간 2\.0s ~ 4\.0s/.test(await toastText()), (await toastText()).replace(/\s+/g, ' ').slice(0, 200));
   const openMenu = async () => { await page.click('#btnExportMenu'); await page.locator('#btnExportRanges').waitFor({ state: 'visible' }); return page.locator('#btnExportRanges').innerText(); };
   check('f. two ranges to export', /\(2\)/.test(await openMenu()));
