@@ -323,9 +323,8 @@ pub fn inspect_image(
         &fls_args,
         options.timeout_secs,
         fls_progress,
+        (&fls_log_path, options.max_entries),
     )?;
-    write_text(&fls_log_path, &fls.output.combined_text())
-        .map_err(|err| format!("failed to write fls log: {err}"))?;
     let fls_completed = !fls.timed_out;
     if fls.timed_out {
         // A killed fls still produced complete per-line entries — the
@@ -358,15 +357,13 @@ pub fn inspect_image(
         return Err(message);
     }
 
-    let mut entries = parse_fls_entries(&fls.output.stdout);
-    let entries_truncated = entries.len() > options.max_entries;
+    let entries = parse_fls_entries(&fls.output.stdout);
+    let entries_truncated = fls.entry_count > options.max_entries;
     if entries_truncated {
         warnings.push(format!(
             "filesystem listing truncated from {} to {} entries",
-            entries.len(),
-            options.max_entries
+            fls.entry_count, options.max_entries
         ));
-        entries.truncate(options.max_entries);
     }
 
     let entries_jsonl_path = unique_path(
@@ -908,6 +905,7 @@ struct StreamedOutput {
     timed_out: bool,
     /// Newlines seen on stdout before termination (≈ fls entry count).
     lines_seen: u64,
+    entry_count: usize,
 }
 
 fn run_capture_streaming(
@@ -916,6 +914,7 @@ fn run_capture_streaming(
     args: &[String],
     timeout_secs: Option<u64>,
     on_lines: Option<&(dyn Fn(u64) + Send + Sync)>,
+    listing: (&Path, usize),
 ) -> Result<StreamedOutput, String> {
     let resolved_binary = resolve_tool_binary(binary, allowed)
         .map_err(|err| format!("{err} (install Sleuth Kit and ensure {binary} is in PATH)"))?;
@@ -928,7 +927,7 @@ fn run_capture_streaming(
     let child = crate::util::hide_console(&mut command)
         .spawn()
         .map_err(|err| format!("failed to run {binary}: {err}"))?;
-    drain_streaming(child, timeout_secs, on_lines)
+    drain_listing(child, timeout_secs, on_lines, Some(listing))
 }
 
 /// Reads a piped child's stdout/stderr on dedicated threads, counting
@@ -936,43 +935,87 @@ fn run_capture_streaming(
 /// progress. A timeout kills the child but keeps every line already
 /// captured (`timed_out: true`); the caller decides whether partial
 /// output is usable.
+#[cfg(test)]
 fn drain_streaming(
-    mut child: std::process::Child,
+    child: std::process::Child,
     timeout_secs: Option<u64>,
     on_lines: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> Result<StreamedOutput, String> {
-    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    drain_listing(child, timeout_secs, on_lines, None)
+}
+fn drain_listing(
+    mut child: std::process::Child,
+    timeout_secs: Option<u64>,
+    on_lines: Option<&(dyn Fn(u64) + Send + Sync)>,
+    listing: Option<(&Path, usize)>,
+) -> Result<StreamedOutput, String> {
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     std::thread::scope(|scope| {
         let stderr_reader = scope.spawn(move || {
+            use std::io::Read;
             let mut buffer = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buffer);
-            buffer
+            stderr_pipe
+                .by_ref()
+                .take(1024 * 1024)
+                .read_to_end(&mut buffer)?;
+            if std::io::copy(&mut stderr_pipe, &mut std::io::sink())? > 0 {
+                buffer.extend_from_slice(b"\n[stderr truncated]");
+            }
+            Ok::<_, std::io::Error>(buffer)
         });
-        let stdout_reader = scope.spawn(move || {
+        let stdout_reader = scope.spawn(move || -> std::io::Result<_> {
+            use std::io::{BufRead, Read, Write};
+            let mut pipe = std::io::BufReader::new(stdout_pipe);
+            let mut log = listing
+                .map(|(path, _)| fs::File::create_new(path).map(std::io::BufWriter::new))
+                .transpose()?;
+            let mut line = Vec::new();
             let mut buffer = Vec::new();
-            let mut lines = 0u64;
-            let mut last_report = 0u64;
-            let mut chunk = [0u8; 16 * 1024];
+            let (mut lines, mut entries) = (0u64, 0usize);
             loop {
-                match std::io::Read::read(&mut stdout_pipe, &mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        buffer.extend_from_slice(&chunk[..read]);
-                        lines += chunk[..read].iter().filter(|byte| **byte == b'\n').count() as u64;
-                        if let Some(report) = on_lines
-                            && lines - last_report >= 5000
-                        {
-                            report(lines);
-                            last_report = lines;
-                        }
+                line.clear();
+                const MAX_LINE: u64 = 1024 * 1024;
+                if pipe
+                    .by_ref()
+                    .take(MAX_LINE + 1)
+                    .read_until(b'\n', &mut line)?
+                    == 0
+                {
+                    break;
+                }
+                if let Some(log) = &mut log {
+                    log.write_all(&line)?;
+                }
+                if line.len() as u64 > MAX_LINE {
+                    return Err(std::io::Error::other("oversized fls line"));
+                }
+                if line.last() == Some(&b'\n') {
+                    lines += 1;
+                    if let Some(report) = on_lines
+                        && lines % 5000 == 0
+                    {
+                        report(lines);
                     }
                 }
+                if let Some((_, max)) = listing {
+                    if parse_fls_entry(&crate::util::tool_output_text(&line)).is_none() {
+                        continue;
+                    }
+                    entries += 1;
+                    if entries > max {
+                        continue;
+                    }
+                }
+                buffer.extend_from_slice(&line);
+            }
+            if let Some(log) = &mut log {
+                log.flush()?;
             }
             if let Some(report) = on_lines {
                 report(lines);
             }
-            (buffer, lines)
+            Ok((buffer, lines, entries, log))
         });
         let status = match timeout_secs {
             Some(secs) => child
@@ -989,17 +1032,35 @@ fn drain_streaming(
             let _ = child.kill();
             let _ = child.wait();
         }
-        let (stdout, lines_seen) = stdout_reader.join().unwrap_or_default();
-        let stderr = stderr_reader.join().unwrap_or_default();
+        let (stdout, lines_seen, entry_count, log) = stdout_reader
+            .join()
+            .map_err(|_| "fls stdout reader failed; listing PARTIAL")?
+            .map_err(|e| format!("fls listing PARTIAL: {e}"))?;
+        let stderr = stderr_reader
+            .join()
+            .map_err(|_| "fls stderr reader failed")?
+            .map_err(|e| format!("fls listing PARTIAL: {e}"))?;
+        let status_success = status.is_some_and(|s| s.success());
+        let stderr = crate::util::tool_output_text(&stderr);
+        if let Some(mut log) = log {
+            use std::io::Write;
+            writeln!(
+                log,
+                "\nstatus_success: {status_success}\n\nstderr:\n{stderr}"
+            )
+            .and_then(|()| log.flush())
+            .map_err(|err| format!("failed to finish fls log: {err}"))?;
+        }
         Ok(StreamedOutput {
             output: CommandOutput {
-                status_success: status.map(|s| s.success()).unwrap_or(false),
+                status_success,
                 // fls prints names in the ANSI code page on Windows.
                 stdout: crate::util::tool_output_text(&stdout),
-                stderr: crate::util::tool_output_text(&stderr),
+                stderr,
             },
             timed_out,
             lines_seen,
+            entry_count,
         })
     })
 }
@@ -1773,4 +1834,19 @@ Units are in 512-byte sectors
         assert_eq!(events, ["recover-inode", "extract-inode"], "{events:?}");
         let _ = std::fs::remove_dir_all(&case);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn redo_fls_limit() {
+    let path = std::env::temp_dir().join(format!("ft-fls-{}", std::process::id()));
+    let child = Command::new("printf")
+        .arg("r/r 4: a.mp4\nr/r 5: b.mp4\n")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let got = drain_listing(child, Some(10), None, Some((&path, 1))).unwrap();
+    assert_eq!(parse_fls_entries(&got.output.stdout).len(), 1);
+    assert!(fs::read_to_string(path).unwrap().contains("b.mp4"));
 }
