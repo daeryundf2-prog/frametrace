@@ -903,7 +903,7 @@ fn estimate_package_bytes(case_dir: &Path, output_dir: &Path) -> u64 {
             let Ok(metadata) = fs::symlink_metadata(&entry_path) else {
                 continue;
             };
-            if metadata.is_file() && is_report_file(rel) {
+            if metadata.is_file() && is_report_file(&entry_rel) {
                 *total = total.saturating_add(metadata.len());
             } else if metadata.is_dir() {
                 dir_bytes(&entry_path, &entry_rel, output_dir, total);
@@ -1972,10 +1972,29 @@ fn collect_package_files(
         );
         return;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                out.push(
+                    CheckStatus::Fail,
+                    rel_manifest_path(rel),
+                    format!("cannot list entry: {e}"),
+                );
+                continue;
+            }
+        };
         let child = rel.join(entry.file_name());
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+        let file_type = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(e) => {
+                out.push(
+                    CheckStatus::Fail,
+                    rel_manifest_path(&child),
+                    format!("cannot determine type: {e}"),
+                );
+                continue;
+            }
         };
         if file_type.is_dir() {
             collect_package_files(root, &child, present, out);
@@ -4327,4 +4346,12 @@ mod tests {
             let _ = fs::remove_dir_all(dir);
         }
     }
+}
+
+#[test]
+fn redo_package_estimate() {
+    let root = std::env::temp_dir().join(format!("ft-estimate-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("reports")).unwrap();
+    std::fs::write(root.join("reports/report.pdf"), vec![0; 10000]).unwrap();
+    assert!(estimate_package_bytes(&root, &root.join("out")) >= 10000);
 }
