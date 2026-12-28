@@ -180,9 +180,9 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 let mut kept: serde_json::Value =
                     serde_json::from_str(&existing_lines[position])
                         .map_err(|err| format!("invalid merged record: {err}"))?;
-                let hash = string_field(&value, "sha256");
-                let same = !hash.trim().is_empty()
-                    && hash.eq_ignore_ascii_case(&string_field(&kept, "sha256"));
+                let same = merge_digest(&kept)
+                    .zip(merge_digest(&value))
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(&b));
                 let mut provenance =
                     serde_json::json!({"source_case": source_root, "record": value});
                 if !same {
@@ -466,6 +466,26 @@ fn line_id(line: &str) -> String {
         .ok()
         .map(|value| string_field(&value, "id"))
         .unwrap_or_default()
+}
+
+// A digest obtained now can stand in for a missing scan digest only
+// while the lossless source still agrees with that case's observation.
+fn merge_digest(row: &serde_json::Value) -> Option<String> {
+    if let Some(hash) = row["sha256"].as_str().filter(|h| !h.trim().is_empty()) {
+        return Some(hash.to_owned());
+    }
+    let path = crate::model::record_os_path(row)?;
+    let before = crate::audio_level::stat_stamp(&path)?;
+    if row["size_bytes"].as_u64() != Some(before.size)
+        || row["modified_unix"].as_u64() != before.binding().1
+        || row["modified_nanos"].as_u64().is_some_and(|n| {
+            before.modified_nanos.map(|t| t % 1_000_000_000) != Some(u128::from(n))
+        })
+    {
+        return None;
+    }
+    let digest = crate::audit::digest_file(&path).ok()?;
+    (crate::audio_level::stat_stamp(&path) == Some(before)).then_some(digest)
 }
 
 fn string_field(value: &serde_json::Value, key: &str) -> String {
@@ -1658,6 +1678,24 @@ mod tests {
         let _ = fs::remove_dir_all(&no_index);
     }
 
+    #[test]
+    fn merge_measures_unhashed_observations_only_while_current() {
+        let dir = temp_case("measured", None);
+        for i in 0..30 {
+            let file = dir.join(format!("{i}.mp4"));
+            fs::write(&file, [i]).unwrap();
+            let (size, seconds) = crate::audio_level::stat_stamp(&file).unwrap().binding();
+            let mut row =
+                serde_json::json!({"source_path":file,"size_bytes":size,"modified_unix":seconds});
+            assert_eq!(
+                merge_digest(&row).unwrap(),
+                crate::audit::digest_file(&file).unwrap()
+            );
+            row["modified_unix"] = 1.into();
+            assert!(merge_digest(&row).is_none());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn redo_merge_rejects_path_conflicts_and_torn_rows() {
         for (tag, input) in [
