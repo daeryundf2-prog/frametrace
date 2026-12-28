@@ -36,7 +36,7 @@ use crate::case_db::merge_annotations::{
     apply_merge_annotations, load_source_annotations,
 };
 use crate::case_db::{IndexedVideoRow, upsert_indexed_rows};
-use crate::scan::{json_record_lines, set_json_field, tsv_escape};
+use crate::scan::{set_json_field, tsv_escape};
 use crate::util::{json_escape, now_unix, read_to_string, write_text_atomic};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -82,8 +82,7 @@ impl MergeResult {
 
 /// Merge every `source_case_dirs` index into `case_dir`'s index. Sources are
 /// processed in argument order; the operation fails loudly when a source has
-/// no index (a likely operator error) but tolerates unparseable rows by
-/// skipping them, matching the read policy of the other index consumers.
+/// no index (a likely operator error) or has a damaged row.
 pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<MergeResult, String> {
     if source_case_dirs.is_empty() {
         return Err("merge-cases requires at least one source case directory".to_string());
@@ -181,7 +180,17 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 let mut kept: serde_json::Value =
                     serde_json::from_str(&existing_lines[position])
                         .map_err(|err| format!("invalid merged record: {err}"))?;
-                let provenance = serde_json::json!({"source_case": source_root, "record": value});
+                let hash = string_field(&value, "sha256");
+                let same = !hash.trim().is_empty()
+                    && hash.eq_ignore_ascii_case(&string_field(&kept, "sha256"));
+                let mut provenance =
+                    serde_json::json!({"source_case": source_root, "record": value});
+                if !same {
+                    provenance["identity_conflict"] = true.into();
+                    eprintln!(
+                        "warning: {source_path}: different or unknown hash, annotations withheld"
+                    );
+                }
                 let entries = kept
                     .as_object_mut()
                     .expect("record object")
@@ -192,11 +201,13 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 if !entries.contains(&provenance) {
                     entries.push(provenance);
                 }
-                mapping.push(MergedIdMapping {
-                    original_id: original_id.clone(),
-                    new_id: string_field(&kept, "id"),
-                    source_path: source_path.clone(),
-                });
+                if same {
+                    mapping.push(MergedIdMapping {
+                        original_id: original_id.clone(),
+                        new_id: string_field(&kept, "id"),
+                        source_path: source_path.clone(),
+                    });
+                }
                 existing_lines[position] = kept.to_string();
                 duplicates += 1;
                 continue;
@@ -393,7 +404,19 @@ fn read_index_lines(case_dir: &Path, required: bool) -> Result<Vec<String>, Stri
         }
         Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
     };
-    Ok(json_record_lines(&text))
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(i, line)| {
+            let at = || format!("{}:{}", path.display(), i + 1);
+            let row: serde_json::Value =
+                serde_json::from_str(line).map_err(|e| format!("{}: {e}", at()))?;
+            if string_field(&row, "id").is_empty() || string_field(&row, "source_path").is_empty() {
+                return Err(format!("{}: missing id/source_path", at()));
+            }
+            Ok(line.to_owned())
+        })
+        .collect()
 }
 
 pub(crate) fn load_target_lines(case_dir: &Path) -> Result<Vec<String>, String> {
@@ -1627,5 +1650,32 @@ mod tests {
 
         let _ = fs::remove_dir_all(&target);
         let _ = fs::remove_dir_all(&no_index);
+    }
+
+    #[test]
+    fn redo_merge_rejects_path_conflicts_and_torn_rows() {
+        for (tag, input) in [
+            ("hash", row("vid_000001", "/a", 3, Some("bb"))),
+            ("torn", format!("{{\n{}", row("vid_000002", "/b", 3, None))),
+        ]
+        .into_iter()
+        .rev()
+        {
+            let t = temp_case(
+                &format!("{tag}-t"),
+                Some(&row("vid_000001", "/a", 3, Some("aa"))),
+            );
+            let source = temp_case(&format!("{tag}-s"), Some(&input));
+            let result = merge_cases(&t, &[source]);
+            if tag == "torn" {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    jsonl_ids(&t)[0]["merge_provenance"][0]["identity_conflict"],
+                    true
+                );
+            }
+        }
     }
 }
