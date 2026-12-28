@@ -2,9 +2,7 @@
 //  * pasted paths lose wrapping quotes / file:// prefixes (Explorer's
 //    "경로로 복사" yields "C:\x\disk.E01" with quotes);
 //  * under WSL a Windows path (C:\...) is rewritten to /mnt/c/...;
-//  * drag & drop onto the evidence card. Browsers never reveal a dropped
-//    file's full path, so the dropped name (+ size) is looked up in recent
-//    and common folders; if not found the picker opens filtered to it;
+//  * a drop without a full path opens the picker filtered to its name.
 //  * one-click chips for recently used evidence.
 
 function normalizeTypedPath(raw, wsl) {
@@ -77,48 +75,16 @@ async function handleEvidenceDrop(dt) {
     setPathField("sourcePath", dropped, "끌어 놓은 경로를 넣었습니다");
     return;
   }
-  const item = dt.items && dt.items[0];
-  const entry = item && typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null;
   const file = dt.files && dt.files[0];
   if (!file) return;
-  const isDir = !!(entry && entry.isDirectory);
-  $("sourceStatus").className = "pathstatus";
-  $("sourceStatus").textContent = `‘${file.name}’ 위치를 찾는 중…`;
-  const found = await findDroppedPath(file.name, isDir ? null : file.size);
-  if (found) {
-    setPathField("sourcePath", found, "끌어 놓은 항목의 경로를 찾았습니다");
-    toast(`‘${file.name}’ 경로를 찾았습니다 — 맞는지 확인하십시오: ${found}`, "ok");
-    return;
-  }
+  // Equal names and sizes across devices cannot establish a dropped path.
   $("sourceStatus").textContent = "";
   toast(`브라우저 보안상 끌어 놓은 파일의 전체 경로는 알 수 없습니다. ‘${file.name}’이(가) 있는 폴더를 열어 주십시오.`, "warn");
   openPicker("sourcePath", "source");
   $("pickerFilter").value = file.name.toLowerCase();
 }
 
-// Looks for `name` (and, for files, the exact byte size) in folders the
-// examiner is likely to use. Returns a path only for a single clear match.
-async function findDroppedPath(name, size) {
-  await loadPlaces();
-  const prefs = loadPrefs();
-  const dirs = new Set();
-  for (const p of prefs.recentSources || []) dirs.add(parentPath(p));
-  for (const p of Object.values(prefs.pickerLast || {})) dirs.add(/\.(e|ex|l|s)\d+$/i.test(p) ? parentPath(p) : p);
-  for (const pl of PICKER_PLUS.places || []) if (pl.kind !== "drive") dirs.add(pl.path);
-  const want = name.toLowerCase();
-  const hits = new Set();
-  const lists = await Promise.all([...dirs].filter(Boolean).slice(0, 16).map(d =>
-    jgetSoft("/api/browse?path=" + encodeURIComponent(d) + "&files=e01")));
-  for (const res of lists) {
-    for (const ent of (res.ok && res.entries) || []) {
-      if (String(ent.name).toLowerCase() !== want) continue;
-      if (size != null && (ent.dir || (ent.size != null && ent.size !== size))) continue;
-      if (size == null && !ent.dir) continue;
-      hits.add(ent.path);
-    }
-  }
-  return hits.size === 1 ? [...hits][0] : "";
-}
+
 
 // ---- recent evidence chips ----
 function renderEvRecent() {
