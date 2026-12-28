@@ -82,7 +82,11 @@ function trackShownFrame(video) {
     next();
     shown.time = meta.mediaTime;
     reports += 1;
-    if (resting || (!video.paused && !video.seeking && reports > 1)) settle();
+    // A paused seek can present its frame before even the seeking event.
+    // Tie that report to this position so seeking keeps it. Wait for seeked
+    // before releasing the next step, or the two seeks can overlap.
+    if (video.seeking && video.paused && shown.known) at = video.currentTime;
+    if (!video.seeking && (resting || (!video.paused && reports > 1))) settle();
     else settleWhenQuiet();
   });
   next();
@@ -105,7 +109,7 @@ function trackShownFrame(video) {
     if (video.seeking) return;
     // Known: the picture came first, and whoever asked since then waits.
     // A seek to where the player already is presents nothing.
-    if (shown.known || (resting && video.currentTime === at)) settle();
+    if (shown.known || (resting && (reports || video.currentTime === at))) settle();
     else settleWhenQuiet();
   });
   video.addEventListener("play", () => { resting = false; });
@@ -120,7 +124,9 @@ function trackShownFrame(video) {
 // A player that opened no file has no picture, only a position.
 function pictureShown(video) {
   const shown = shownFrames.get(video);
-  if (!shown || video.readyState < 2) return Promise.resolve(null);
+  // Seeking can drop readyState to HAVE_METADATA until the new frame arrives.
+  // Keep the step queued for its presentation report, never use the seek time.
+  if (!shown || (!video.seeking && video.readyState < 2)) return Promise.resolve(null);
   if (shown.known && !video.seeking && video.paused) return Promise.resolve(shown.time);
   return new Promise(done => {
     const finish = time => { clearTimeout(timeout); done(time); };

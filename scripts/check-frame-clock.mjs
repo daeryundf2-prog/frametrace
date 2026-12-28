@@ -35,6 +35,21 @@ for(let i=0;i<30;i++){
   assert.equal(el.textContent,"12:00:"+String(i).padStart(2,"0"));
 }
 if (baseline) return;
+v.readyState=1;
+assert.equal(await pictureShown(v),null);
+v.seeking=true;
+const pending=pictureShown(v);
+events.seeking(); v.currentTime=31.5;
+v.readyState=4; v.seeking=false; events.seeked();
+cb(0,{mediaTime:31});
+assert.equal(await pending,31);
+// Chromium may report the new picture before delivering either seek event.
+v.seeking=true; v.readyState=1; v.currentTime=32.5;
+const early=pictureShown(v);
+cb(0,{mediaTime:32});
+assert.equal(shownFrames.get(v).waiting.length,1);
+events.seeking(); v.readyState=4; v.seeking=false; events.seeked();
+assert.equal(await early,32);
 current.sourceStart=5;
 v.currentTime=5; renderPlayheadClock(); assert.equal(el.textContent,"12:00:00");
 seekWhenReady(v,10); assert.equal(v.currentTime,15);
