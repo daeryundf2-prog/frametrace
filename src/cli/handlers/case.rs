@@ -1266,43 +1266,17 @@ pub(crate) fn report_telemetry_json(case_dir: &Path) -> String {
 /// D9: marks accepted but not yet applied (`marks-pending/*.json`) and
 /// unresolved save conflicts (`marks-pending/conflicts.jsonl`: ids whose
 /// last journal line is a conflict, not a `resolved` line).
+#[cfg(test)]
 pub(crate) fn review_queue_state(case_dir: &Path) -> (usize, usize) {
-    let dir = case_dir.join("marks-pending");
-    let queued = std::fs::read_dir(&dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    let path = entry.path();
-                    path.extension().and_then(|ext| ext.to_str()) == Some("json")
-                        // Applied already; another program holds the file.
-                        && !path.with_extension("applied").exists()
-                })
-                .count()
-        })
-        .unwrap_or(0);
-    let mut open: Vec<String> = Vec::new();
-    for line in read_to_string(&dir.join("conflicts.jsonl"))
-        .unwrap_or_default()
-        .lines()
-    {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if let Some(id) = value.get("resolved").and_then(|v| v.as_str()) {
-            open.retain(|open_id| open_id != id);
-        } else if let Some(id) = value.get("id").and_then(|v| v.as_str())
-            && !open.iter().any(|open_id| open_id == id)
-        {
-            open.push(id.to_string());
-        }
-    }
-    (queued, open.len())
+    crate::serve::checked_review_queue(case_dir).unwrap()
 }
 
 /// D9: the review-state warnings make-report prints and shows.
 fn review_state_warnings(case_dir: &Path) -> Vec<String> {
-    let (queued, conflicts) = review_queue_state(case_dir);
+    let (queued, conflicts) = match crate::serve::checked_review_queue(case_dir) {
+        Ok(counts) => counts,
+        Err(err) => return vec![format!("저장 대기 및 충돌 상태 확인 불가: {err}")],
+    };
     let mut out = Vec::new();
     if queued > 0 {
         out.push(format!(
@@ -1481,7 +1455,7 @@ pub fn package_case_with_pending(
     package_name: Option<&str>,
 ) -> Result<(), String> {
     ensure_case(case_dir)?;
-    let (queued, conflicts) = review_queue_state(case_dir);
+    let (queued, conflicts) = crate::serve::checked_review_queue(case_dir)?;
     if queued > 0 || conflicts > 0 {
         let state = format!(
             "저장 대기 중인 판독 마크 묶음 {queued}건, 해결되지 않은 저장 충돌 {conflicts}건"

@@ -1710,3 +1710,21 @@ fn redo_stale_window() {
     );
     assert!(!root.join("artifacts/captures").exists());
 }
+
+#[test]
+fn redo_queue_errors() {
+    let root = temp_case("queue-errors");
+    let dir = root.join("marks-pending");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("conflicts.jsonl"), "{").unwrap();
+    assert!(crate::serve::marks::unresolved_queue_conflict_count(&root).is_err());
+}
+#[cfg(unix)]
+#[test]
+fn redo_queue_dangling() {
+    let root = temp_case("queue-dangling");
+    let dir = root.join("marks-pending");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(dir.join("absent"), dir.join("1.json")).unwrap();
+    assert_eq!(crate::serve::pending_marks_count(&root), None);
+}
