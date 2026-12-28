@@ -831,8 +831,6 @@ pub(crate) fn run_folder_pipeline(state: SharedState, job: PipelineJob) {
             source_text.clone(),
             "--kind".into(),
             "folder".into(),
-            "--write-protect".into(),
-            "launcher-managed read-only review".into(),
         ],
         &state,
     ) {
