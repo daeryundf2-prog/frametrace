@@ -968,7 +968,7 @@ fn drain_listing(
             use std::io::{BufRead, Read, Write};
             let mut pipe = std::io::BufReader::new(stdout_pipe);
             let mut log = listing
-                .map(|(path, _)| fs::File::create_new(path).map(std::io::BufWriter::new))
+                .map(|(path, _)| fs::File::create(path).map(std::io::BufWriter::new))
                 .transpose()?;
             let mut line = Vec::new();
             let mut buffer = Vec::new();
@@ -1848,5 +1848,39 @@ fn redo_fls_limit() {
         .unwrap();
     let got = drain_listing(child, Some(10), None, Some((&path, 1))).unwrap();
     assert_eq!(parse_fls_entries(&got.output.stdout).len(), 1);
-    assert!(fs::read_to_string(path).unwrap().contains("b.mp4"));
+    assert!(fs::read_to_string(&path).unwrap().contains("b.mp4"));
+    fs::remove_file(path).unwrap();
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+    #[test]
+    fn inspect_image_streams_into_reserved_log() {
+        if resolve_tool_binary("fls", &["fls"]).is_err() {
+            eprintln!("skipping real FAT inspection: fls unavailable");
+            return;
+        }
+        let case = crate::util::unique_dir(&std::env::temp_dir().join("ft-real-fls"));
+        fs::create_dir_all(case.join("evidence/logs")).unwrap();
+        fs::create_dir_all(case.join("db/filesystem")).unwrap();
+        let image = case.join("fixture.raw");
+        let mut disk = crate::fatfs::tests::Fat32Builder::new(1, 65536);
+        disk.add_file(2, "camera.mp4", b"synthetic");
+        fs::write(&image, disk.build()).unwrap();
+        let result = inspect_image(&case, &image, &TskInspectOptions::default(), None).unwrap();
+        assert!(partial_reason(&result).is_none());
+        assert!(
+            result
+                .entries
+                .iter()
+                .any(|r| r.path.as_deref() == Some("camera.mp4") && r.video_candidate)
+        );
+        assert!(
+            fs::read_to_string(result.fls_log_path)
+                .unwrap()
+                .contains("camera.mp4")
+        );
+        fs::remove_dir_all(case).unwrap();
+    }
 }
