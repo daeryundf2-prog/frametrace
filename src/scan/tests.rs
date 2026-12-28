@@ -35,7 +35,7 @@ fn hash_with_restat_records_error_instead_of_aborting() {
 }
 
 use super::{
-    ResumeMode, RunCheckpoint, collect_video_candidates, excluded_case_dirs, looks_like_video,
+    ResumeMode, RunCheckpoint, check_video_candidate, collect_video_candidates, excluded_case_dirs,
     merge_existing_with_scan, scan_fingerprint, set_json_field,
 };
 use crate::model::{ProbeSummary, ScanOptions, ScanResult, SourceProfile, VideoRecord};
@@ -87,11 +87,11 @@ fn set_json_field_appends_when_top_level_key_missing() {
 
 #[test]
 fn recognizes_common_video_extensions() {
-    assert!(looks_like_video(&PathBuf::from("a.MP4")));
-    assert!(looks_like_video(&PathBuf::from("camera.dav")));
-    assert!(looks_like_video(&PathBuf::from("export.g64x")));
-    assert!(looks_like_video(&PathBuf::from("phone.glv")));
-    assert!(!looks_like_video(&PathBuf::from("notes.txt")));
+    assert!(check_video_candidate(&PathBuf::from("a.MP4")).unwrap_or(false));
+    assert!(check_video_candidate(&PathBuf::from("camera.dav")).unwrap_or(false));
+    assert!(check_video_candidate(&PathBuf::from("export.g64x")).unwrap_or(false));
+    assert!(check_video_candidate(&PathBuf::from("phone.glv")).unwrap_or(false));
+    assert!(!check_video_candidate(&PathBuf::from("notes.txt")).unwrap_or(false));
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn recognizes_mp4_magic_without_extension() {
         std::process::id()
     ));
     fs::write(&path, b"\0\0\0\x18ftypmp42").unwrap();
-    assert!(looks_like_video(&path));
+    assert!(check_video_candidate(&path).unwrap_or(false));
     let _ = fs::remove_file(path);
 }
 
@@ -116,7 +116,7 @@ fn rejects_files_that_mention_ftyp_in_text() {
         r#"{"signature":"mp4-ftyp","note":"audit text mentioning ftyp boxes"}"#,
     )
     .unwrap();
-    assert!(!looks_like_video(&path));
+    assert!(!check_video_candidate(&path).unwrap_or(false));
     let _ = fs::remove_file(path);
 }
 
@@ -346,6 +346,7 @@ fn metadata_error_carries_record_forward_instead_of_stale() {
         extension: "mp4".to_string(),
         size_bytes: 1,
         modified_unix: None,
+        modified_nanos: None,
         sha256: None,
         hash_status: "skipped".to_string(),
         probe: ProbeSummary::skipped(),
@@ -400,6 +401,7 @@ fn stale_marking_dedupes_legacy_and_clean_spellings() {
         extension: "mp4".to_string(),
         size_bytes: 1,
         modified_unix: None,
+        modified_nanos: None,
         sha256: None,
         hash_status: "skipped".to_string(),
         probe: ProbeSummary::skipped(),
@@ -453,6 +455,7 @@ fn merges_scan_records_without_dropping_existing_case_index() {
         extension: "mp4".to_string(),
         size_bytes: 1,
         modified_unix: None,
+        modified_nanos: None,
         sha256: None,
         hash_status: "skipped".to_string(),
         probe: ProbeSummary::skipped(),
@@ -466,6 +469,7 @@ fn merges_scan_records_without_dropping_existing_case_index() {
         extension: "mp4".to_string(),
         size_bytes: 2,
         modified_unix: None,
+        modified_nanos: None,
         sha256: None,
         hash_status: "skipped".to_string(),
         probe: ProbeSummary::skipped(),
@@ -522,6 +526,7 @@ fn upgrades_legacy_extended_prefix_paths_without_duplicating_ids() {
         extension: "mp4".to_string(),
         size_bytes: 1,
         modified_unix: None,
+        modified_nanos: None,
         sha256: None,
         hash_status: "skipped".to_string(),
         probe: ProbeSummary::skipped(),
@@ -1376,4 +1381,120 @@ fn stale_record_donates_hash_when_file_returns_unchanged() {
     let text = fs::read_to_string(case_dir.join("db/videos.jsonl")).unwrap();
     assert!(!text.contains("\"index_status\""), "marker cleared: {text}");
     let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+#[test]
+fn redo_replacement() {
+    for incremental in [false, true] {
+        let (case, source) = incremental_fixture(if incremental {
+            "same-second"
+        } else {
+            "version"
+        });
+        let path = source.join("a.mp4");
+        let mut opts = ScanOptions {
+            hash_files: true,
+            use_ffprobe: false,
+            ..Default::default()
+        };
+        let mut seen = vec![];
+        for (n, data) in [(100, b"AB"), (900, b"AC")] {
+            fs::write(&path, data).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(10000 + n))
+                .unwrap();
+            super::scan_folder(&case, &source, &opts, ResumeMode::Auto, None).unwrap();
+            seen.push(read_jsonl_ids_with_hash(&case)[0].0.clone());
+            opts.incremental = incremental;
+        }
+        assert!(
+            fs::read_to_string(case.join("db/videos.jsonl"))
+                .unwrap()
+                .contains(&crate::sha256::digest_bytes(b"AC"))
+        );
+        assert_ne!(seen[0], seen[1]);
+        fs::remove_dir_all(case.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn redo_audio_probe() {
+    let mut probe = crate::model::ProbeSummary::skipped();
+    probe.ok = true;
+    probe.audio_codec = Some("aac".into());
+    assert_ne!(
+        super::classify_confidence("wav", &probe),
+        "ffprobe-confirmed"
+    );
+}
+
+#[test]
+fn redo_short_search() {
+    let (case, source) = incremental_fixture("short-fts");
+    fs::write(source.join("전방영상.mp4"), b"AB").unwrap();
+    super::scan_folder(
+        &case,
+        &source,
+        &ScanOptions {
+            use_ffprobe: false,
+            ..Default::default()
+        },
+        ResumeMode::Auto,
+        None,
+    )
+    .unwrap();
+    assert!(
+        crate::case_db::fts_search_video_ids(&case, "전방")
+            .unwrap()
+            .is_none()
+    );
+    std::fs::remove_dir_all(case.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn old_probe_survives_light_rescan_and_replacement_keeps_history() {
+    let (case, source) = incremental_fixture("old-probe");
+    let path = source.join("a.mp4");
+    fs::write(&path, b"AB").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100))
+        .unwrap();
+    let opts = ScanOptions {
+        hash_files: true,
+        use_ffprobe: false,
+        ..Default::default()
+    };
+    let scan = || super::scan_folder(&case, &source, &opts, ResumeMode::Auto, None).unwrap();
+    let id = scan().records[0].id.clone();
+    let index = case.join("db/videos.jsonl");
+    let read =
+        || serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&index).unwrap()).unwrap();
+    let mut old = read();
+    old.as_object_mut().unwrap().remove("modified_nanos");
+    old["duration_seconds"] = 12.5.into();
+    old["video_codec"] = "h264".into();
+    old["format_name"] = "mp4".into();
+    old["ffprobe_ok"] = true.into();
+    old["ffprobe_error"] = serde_json::Value::Null;
+    fs::write(&index, old.to_string()).unwrap();
+    for _ in 0..2 {
+        let r = &scan().records[0];
+        assert_eq!(r.id, id);
+        assert_eq!(r.probe.duration_seconds, Some(12.5));
+        assert_eq!(r.confidence, "ffprobe-confirmed");
+    }
+    fs::write(&path, b"AC").unwrap();
+    assert_ne!(scan().records[0].id, id);
+    scan();
+    let current = read();
+    assert_eq!(current["previous_versions"][0]["id"], id);
+    assert_eq!(current["previous_versions"][0]["video_codec"], "h264");
+    assert!(current["video_codec"].is_null());
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
 }

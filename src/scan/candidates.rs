@@ -114,8 +114,14 @@ pub(super) fn collect_video_candidates(
                     continue;
                 }
                 queue.push_back((path, depth + 1));
-            } else if file_type.is_file() && looks_like_video(&path) {
-                out.push(path);
+            } else if file_type.is_file() {
+                match check_video_candidate(&path) {
+                    Ok(true) => out.push(path),
+                    Ok(false) => {}
+                    Err(err) => {
+                        warnings.push(format!("header read failed: {}: {err}", path.display()))
+                    }
+                }
             }
         }
     }
@@ -158,36 +164,32 @@ pub(super) fn path_is_or_is_under_excluded_dir(path: &Path, excluded_dirs: &[Pat
         .any(|excluded| path == excluded || path.starts_with(excluded))
 }
 
-pub(super) fn looks_like_video(path: &Path) -> bool {
-    let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
-        return has_video_magic(path);
-    };
-    VIDEO_EXTENSIONS
-        .iter()
-        .any(|known| extension.eq_ignore_ascii_case(known))
-        || has_video_magic(path)
-}
-
-pub(super) fn has_video_magic(path: &Path) -> bool {
-    let file = File::open(path);
-    let Ok(file) = file else {
-        return false;
-    };
-    let mut reader = BufReader::new(file);
-    let buffer = reader.fill_buf().unwrap_or(&[]);
-    if buffer.len() < 12 {
-        return false;
+pub(super) fn check_video_candidate(path: &Path) -> std::io::Result<bool> {
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            VIDEO_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+    {
+        return Ok(true);
     }
-
+    let mut reader = BufReader::new(File::open(path)?);
+    let buffer = reader.fill_buf()?;
+    if buffer.len() < 12 {
+        return Ok(false);
+    }
     // `ftyp` must sit in an MP4 box header at the file start (4-byte size then
     // `ftyp`). Scanning the whole buffer would misclassify any file whose text
     // merely contains "ftyp", such as our own JSONL audit logs.
-    buffer.len() >= 8 && &buffer[4..8] == b"ftyp"
+    Ok(buffer.len() >= 8 && &buffer[4..8] == b"ftyp"
         || buffer.starts_with(&[0x00, 0x00, 0x00, 0x01])
         || buffer.starts_with(&[0x00, 0x00, 0x01])
         || buffer.starts_with(b"RIFF")
         || buffer.starts_with(b"IMKH")
-        || buffer.starts_with(b"DHAV")
+        || buffer.starts_with(b"DHAV"))
 }
 
 /// Hashes one file and re-stats it afterwards. Returns
@@ -253,6 +255,7 @@ pub(super) fn record_is_unchanged(
     existing: &IndexedRecordLine,
     size_bytes: u64,
     modified_unix: Option<u64>,
+    modified_nanos: Option<u32>,
     options: &ScanOptions,
 ) -> bool {
     // Substring check, not a depth-aware key lookup: a planted nested
@@ -261,7 +264,7 @@ pub(super) fn record_is_unchanged(
     if existing.json_line.contains("\"index_status\"") {
         return false;
     }
-    if existing.record.size_bytes != size_bytes || existing.record.modified_unix != modified_unix {
+    if !same_file_state(&existing.record, size_bytes, modified_unix, modified_nanos) {
         return false;
     }
     if options.hash_files && existing.record.sha256.is_none() {
@@ -293,8 +296,13 @@ pub(super) fn same_file_state(
     record: &VideoRecord,
     size_bytes: u64,
     modified_unix: Option<u64>,
+    modified_nanos: Option<u32>,
 ) -> bool {
-    record.size_bytes == size_bytes && record.modified_unix == modified_unix
+    modified_unix.is_some()
+        && modified_nanos.is_some()
+        && record.modified_nanos == modified_nanos
+        && record.size_bytes == size_bytes
+        && record.modified_unix == modified_unix
 }
 
 fn has_hash(record: &VideoRecord) -> bool {
@@ -359,7 +367,7 @@ pub(super) fn carried_facts<'a>(
 }
 
 pub(super) fn classify_confidence(extension: &str, probe: &ProbeSummary) -> String {
-    if probe.ok {
+    if crate::validation::validation_status(probe).0 == "ffprobe-video-stream-confirmed" {
         "ffprobe-confirmed".to_string()
     } else if VIDEO_EXTENSIONS.contains(&extension) {
         "extension-candidate".to_string()

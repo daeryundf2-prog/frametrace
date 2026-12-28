@@ -390,3 +390,207 @@ fn viewer_route_serves_embedded_page() {
     }
     assert!(!is_viewer_page_path("/viewer/thumbs/a.jpg"));
 }
+
+#[test]
+fn redo_page_identity() {
+    let root = temp_case("page-binding");
+    let state = shared(&root, "review-ready");
+    write_index(&root, &[video("vid_000001", None)]);
+    let reply = api_records(&get("/api/records", ""), &state);
+    let page: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert!(page["caseBinding"].is_string());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn redo_index_read_failure() {
+    let root = temp_case("index-error");
+    let state = shared(&root, "review-ready");
+    std::fs::create_dir_all(root.join("db/video_index.json")).unwrap();
+    let reply = api_records(&get("/api/records", ""), &state);
+    assert!(reply.contains("video_index.json"), "{reply}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn redo_overlay_reuse() {
+    let root = temp_case("repaging");
+    write_index(&root, &[video("vid_000001", None)]);
+    let state = shared(&root, "review-partial");
+    state_lock(&state).busy = true;
+    std::fs::write(
+        root.join("db/scan-progress.jsonl"),
+        format!("{}\n", video("vid_000002", None)),
+    )
+    .unwrap();
+    super::records::OVERLAY_CALLS.with(|c| c.set(0));
+    for n in 0..2 {
+        let _ = api_records(
+            &get("/api/records", &format!("live=1&limit=1&offset={n}")),
+            &state,
+        );
+    }
+    assert_eq!(super::records::OVERLAY_CALLS.with(|c| c.get()), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// Windows reports a path below a file as not found, so this read error exists only on Unix.
+#[cfg(unix)]
+#[test]
+fn redo_path_stat_error() {
+    let root = temp_case("bad-stat");
+    let path = root.join("case.json/subfile");
+    let res = super::system::browse_json(path.to_str().unwrap(), false);
+    let row: serde_json::Value = serde_json::from_str(&res).unwrap();
+    assert_eq!(row["ok"], false);
+    std::fs::remove_dir_all(root).unwrap();
+}
+// Exercise the *writer* from 6b956338. Building these fixtures with today's
+// serializers would silently fill in precisely the missing fields under test.
+#[test]
+#[ignore = "set FRAMETRACE_LEGACY_BIN to 6b956338; needs ffmpeg, ffprobe, fls and icat"]
+fn legacy_6b_reopens_review_media_annotations_and_deleted_video() {
+    use crate::{checkpoint::ResumeMode, model::ScanOptions, recovery_scan};
+    use std::fs;
+    let old = std::env::var_os("FRAMETRACE_LEGACY_BIN").expect("path to the 6b956338 CLI");
+    let run = |action: &str, case: &Path, args: &[&Path]| {
+        let result = Command::new(&old)
+            .arg(action)
+            .arg(case)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{action}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let root = crate::util::unique_dir(&std::env::temp_dir().join("ft-legacy"));
+    let source = root.join("card");
+    fs::create_dir(&source).unwrap();
+    let clip = source.join("clip.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x96:rate=15",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264"
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::File::options()
+        .write(true)
+        .open(&clip)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1730000000))
+        .unwrap();
+    let marks = root.join("marks.json");
+    fs::write(
+        &marks,
+        r#"{"marks":[{"id":"vid_000001","status":"important","note":"synthetic"}]}"#,
+    )
+    .unwrap();
+    let id = "vid_000001";
+    for hashed in [false, true] {
+        let case = root.join(if hashed { "hashed" } else { "unhashed" });
+        run("init-case", &case, &[]);
+        let mut args = vec![source.as_path()];
+        if hashed {
+            args.push(Path::new("--hash"));
+        }
+        run("scan-folder", &case, &args);
+        run("import-marks", &case, &[&marks]);
+        run("make-review", &case, &[]);
+        for action in ["make-proxy", "validate-artifact"] {
+            run(action, &case, &[Path::new(id)]);
+        }
+        let check = || {
+            let state = shared(&case, "done");
+            let data: serde_json::Value =
+                serde_json::from_str(&super::records::api_records_meta(&state)).unwrap();
+            assert!(data["thumbs"][id].is_string());
+            assert!(data["proxy_paths"][id].is_string());
+            let mark = &data["annotations"]["marks"][0];
+            assert_eq!(mark["record_id"], id);
+            assert_eq!(mark["note"], "synthetic");
+            assert_eq!(mark["status"], "important");
+            assert!(data["validationLog"][0]["target_sha256"].is_string());
+        };
+        check();
+        crate::scan::scan_folder(
+            &case,
+            &source,
+            &ScanOptions {
+                use_ffprobe: false,
+                ..Default::default()
+            },
+            ResumeMode::Auto,
+            None,
+        )
+        .unwrap();
+        let row: serde_json::Value =
+            serde_json::from_slice(&fs::read(case.join("db/videos.jsonl")).unwrap()).unwrap();
+        assert_eq!(row["id"], id);
+        assert_eq!(row["duration_seconds"], 1.0);
+        assert_eq!(row["video_codec"], "h264");
+        assert_eq!(row["confidence"], "ffprobe-confirmed");
+        assert_eq!(row["sha256"].is_string(), hashed);
+        check();
+        let detached = root.join("detached");
+        fs::rename(&source, &detached).unwrap();
+        check();
+        fs::rename(&detached, &source).unwrap();
+    }
+
+    let mut fat = crate::fatfs::tests::Fat32Builder::new(1, 65536);
+    let bytes = fs::read(clip).unwrap();
+    let file = fat.add_file(2, "REC001.MP4", &bytes);
+    fat.delete(&file, false);
+    let image = root.join("synthetic.img");
+    fs::write(&image, fat.build()).unwrap();
+    let case = root.join("deleted");
+    run("init-case", &case, &[]);
+    run("inspect-image", &case, &[&image]);
+    run("scan-deleted", &case, &[]);
+    let rows = recovery_scan::latest_candidates_jsonl(&case);
+    let row: serde_json::Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+    let relative = Path::new(row["preview_path"].as_str().unwrap());
+    let out = case.join(relative);
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+    run(
+        "recover-inode",
+        &case,
+        &[
+            &image,
+            Path::new(row["inode"].as_str().unwrap()),
+            Path::new("--output"),
+            &out,
+            Path::new("--recover-deleted"),
+        ],
+    );
+    assert_eq!(fs::read(&out).unwrap(), bytes);
+    let moved = root.join("moved");
+    fs::rename(&case, &moved).unwrap();
+    let out = moved.join(relative);
+    assert!(recovery_scan::ensure_candidate(&moved, &out).unwrap());
+    #[cfg(unix)]
+    {
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&moved, &alias).unwrap();
+        assert!(recovery_scan::ensure_candidate(&alias, &alias.join(relative)).unwrap());
+    }
+    fs::write(&out, b"replaced").unwrap();
+    assert!(recovery_scan::ensure_candidate(&moved, &out).is_err());
+    fs::remove_dir_all(root).unwrap();
+}

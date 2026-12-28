@@ -22,7 +22,9 @@ mod json_line;
 mod tests;
 
 use candidates::*;
+pub(crate) use index_merge::source_key;
 use index_merge::*;
+pub(crate) use index_rows::index_values;
 pub use index_rows::{IndexRow, IndexRows, read_index_rows};
 pub(crate) use json_line::tsv_escape;
 use json_line::*;
@@ -141,6 +143,11 @@ pub fn scan_folder(
         };
         total_bytes = total_bytes.saturating_add(metadata.len());
         let modified_unix = modified_unix(&metadata);
+        let modified_nanos = metadata
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.subsec_nanos());
         let source_key = source_key(&path);
         // E1: distinct non-Unicode names that render identically keep
         // distinct ids and records, but the examiner is told their
@@ -161,16 +168,15 @@ pub fn scan_folder(
         // file's size+mtime still match it, so a file changed between the
         // crash and the resume is reprocessed rather than trusted stale.
         if let Some(existing) = resumed_records.get(&source_key)
-            && existing.size_bytes == metadata.len()
-            && existing.modified_unix == modified_unix
+            && same_file_state(existing, metadata.len(), modified_unix, modified_nanos)
         {
             resumed_from_checkpoint += 1;
             records.push(existing.clone());
             continue;
         }
-        let salvaged = salvaged_records
-            .get(&source_key)
-            .filter(|record| same_file_state(record, metadata.len(), modified_unix));
+        let salvaged = salvaged_records.get(&source_key).filter(|record| {
+            same_file_state(record, metadata.len(), modified_unix, modified_nanos)
+        });
         // E2: a record marked stale (e.g. its drive was unplugged during an
         // earlier rescan) still donates its facts once the file is back
         // with the same size+mtime — the stale marker says "was absent",
@@ -181,10 +187,18 @@ pub fn scan_folder(
         let indexed = existing_index
             .get(&source_key)
             .map(|line| &line.record)
-            .filter(|record| same_file_state(record, metadata.len(), modified_unix));
+            .filter(|record| {
+                same_file_state(record, metadata.len(), modified_unix, modified_nanos)
+            });
         if options.incremental
             && let Some(existing) = existing_index.get(&source_key)
-            && record_is_unchanged(existing, metadata.len(), modified_unix, options)
+            && record_is_unchanged(
+                existing,
+                metadata.len(),
+                modified_unix,
+                modified_nanos,
+                options,
+            )
             && !salvaged.is_some_and(|donor| adds_facts(donor, &existing.record))
         {
             unchanged_files += 1;
@@ -202,9 +216,13 @@ pub fn scan_folder(
             .to_string_lossy()
             .to_string();
 
+        let prior = existing_index.get(&source_key).map(|line| &line.record);
+        let prior_hash = prior.and_then(|r| r.sha256.as_deref());
         let (sha256, hash_status) = if let Some(donor) = carried.hash {
             (donor.sha256.clone(), donor.hash_status.clone())
-        } else if options.hash_files {
+        } else if options.hash_files
+            || (prior_hash.is_some() && prior.is_some_and(|r| r.size_bytes == metadata.len()))
+        {
             let (sha256, status, warning) = hash_with_restat(&path, &metadata);
             if let Some(warning) = warning {
                 warnings.push(warning);
@@ -214,7 +232,42 @@ pub fn scan_folder(
             (None, "skipped".to_string())
         };
 
-        let probe = if let Some(donor) = carried.probe {
+        // A failed read supplies no new identity. Retain the last successful
+        // observation (including its old timestamp) so a retry compares to it.
+        if let Some(old) = prior.filter(|r| r.sha256.is_some() && r.size_bytes == metadata.len())
+            && sha256.is_none()
+        {
+            warnings.push(format!(
+                "{}: unable to verify bytes, retaining previous observation {}",
+                path.display(),
+                old.id
+            ));
+            records.push(old.clone());
+            continue;
+        }
+        let changed = prior.is_some_and(|r| r.size_bytes != metadata.len())
+            || prior_hash
+                .zip(sha256.as_deref())
+                .is_some_and(|(old, new)| !old.eq_ignore_ascii_case(new));
+        // Old indexes only stored seconds. Use the precision available to
+        // retain probe metadata, without treating it as a precise hash stamp.
+        let prior_probe = prior.filter(|r| {
+            !options.use_ffprobe
+                && modified_unix.is_some()
+                && r.modified_unix == modified_unix
+                && (r.modified_nanos.is_none() || r.modified_nanos == modified_nanos)
+        });
+        if changed {
+            let old_id = id_registry
+                .ids_by_source
+                .remove(&source_key)
+                .unwrap_or_default();
+            warnings.push(format!(
+                "{}: file content changed; keeping annotations on {old_id}, assigning a new id",
+                path.display()
+            ));
+        }
+        let probe = if let Some(donor) = carried.probe.or(prior_probe).filter(|_| !changed) {
             donor.probe.clone()
         } else if options.use_ffprobe {
             ffprobe::probe(&path)
@@ -236,6 +289,7 @@ pub fn scan_folder(
             extension,
             size_bytes: metadata.len(),
             modified_unix,
+            modified_nanos,
             sha256,
             hash_status,
             probe,
@@ -324,6 +378,7 @@ pub fn index_listed_videos(
             extension,
             size_bytes: file.size_bytes,
             modified_unix: None,
+            modified_nanos: None,
             sha256: None,
             hash_status: "skipped".to_string(),
             probe,

@@ -1614,3 +1614,123 @@ fn marks_imported_json_is_rewritten_atomically_without_temp_leftovers() {
     );
     let _ = std::fs::remove_dir_all(case_dir);
 }
+
+#[test]
+fn redo_copy_changed_bytes() {
+    let root = temp_case("copy-mismatch").canonicalize().unwrap();
+    let path = root.join("a.mp4");
+    std::fs::write(&path, b"new").unwrap();
+    let row =
+        serde_json::json!({"id":"a","path":path,"sha256":crate::sha256::digest_bytes(b"old")});
+    let result =
+        crate::serve::media::export_one(&row, std::slice::from_ref(&root), &root, &|r, k| {
+            r[k].as_str().unwrap_or("").into()
+        });
+    assert!(result.exported.is_empty() && result.skip_reason.contains("mismatch"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn redo_changed_burn_in() {
+    use crate::video_export::*;
+    let root = temp_case("burn-change").canonicalize().unwrap();
+    let path = root.join("a.mp4");
+    std::fs::write(&path, b"new").unwrap();
+    std::fs::create_dir_all(root.join("db")).unwrap();
+    let row = serde_json::json!({"id":"vid_000001","source_path":path,"sha256":crate::sha256::digest_bytes(b"old")});
+    std::fs::write(root.join("db/videos.jsonl"), row.to_string()).unwrap();
+    let err = export_video(
+        &root,
+        "vid_000001",
+        &ExportOptions {
+            format: ExportFormat::Mp4,
+            start_seconds: None,
+            duration_seconds: None,
+            from_proxy: false,
+            output_path: None,
+            timeout_secs: None,
+            burn_in: Some(BurnInSpec {
+                exhibit: "A".into(),
+            }),
+            hash_source: false,
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("mismatch"), "{err}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn redo_replaced_clip() {
+    let root = temp_case("replaced-clip");
+    let state = bound_state(&root, "review-ready");
+    let exe = fake_cli(&root, FAKE_EXPORT, &fake_export_cmd());
+    let req = request("POST", "/api/export-clip", "", &clip_body(""));
+    let first = parse(&export_clip_with_exe(&req, &state, &exe));
+    let id = first["job"]["id"].as_str().unwrap();
+    let query = format!("job={id}");
+    let status = || {
+        parse(&api_export_clip_status(
+            &request("GET", "/api/export-clip-status", &query, ""),
+            &state,
+        ))
+    };
+    wait_for("done", Duration::from_secs(20), || {
+        status()["job"]["state"] == "done"
+    });
+    let path = root.join(status()["path"].as_str().unwrap());
+    let len = path.metadata().unwrap().len();
+    std::fs::write(&path, vec![0; len as usize]).unwrap();
+    let next = parse(&export_clip_with_exe(&req, &state, &exe));
+    assert_ne!(next["job"]["id"], id);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn redo_stale_window() {
+    let root = temp_case("stale-window");
+    let state = bound_state(&root, "review-ready");
+    let capture = parse(&crate::serve::media::api_capture_frame(
+        &request(
+            "POST",
+            "/api/capture-frame",
+            "",
+            r#"{"caseBinding":"A:1","id":"vid_000001","image":"/9j/4AAA","time":"2"}"#,
+        ),
+        &state,
+    ));
+    let exe = fake_cli(&root, FAKE_EXPORT, &fake_export_cmd());
+    let req = request(
+        "POST",
+        "/api/export-clip",
+        "",
+        &clip_body(r#","caseBinding":"A:1","path":"A.mp4""#),
+    );
+    let clip = parse(&export_clip_with_exe(&req, &state, &exe));
+    assert_eq!(
+        (capture["ok"].as_bool(), clip["ok"].as_bool()),
+        (Some(false), Some(false))
+    );
+    assert!(!root.join("artifacts/captures").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn redo_queue_errors() {
+    let root = temp_case("queue-errors");
+    let dir = root.join("marks-pending");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("conflicts.jsonl"), "{").unwrap();
+    assert!(crate::serve::marks::unresolved_queue_conflict_count(&root).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[cfg(unix)]
+#[test]
+fn redo_queue_dangling() {
+    let root = temp_case("queue-dangling");
+    let dir = root.join("marks-pending");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(dir.join("absent"), dir.join("1.json")).unwrap();
+    assert_eq!(crate::serve::pending_marks_count(&root), None);
+    std::fs::remove_dir_all(root).unwrap();
+}

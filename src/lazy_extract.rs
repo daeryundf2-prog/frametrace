@@ -139,11 +139,119 @@ pub(crate) fn legacy_extracted_file(
     (fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)).then_some(path)
 }
 
-/// Newest `db/filesystem/tsk-files-*.jsonl` inspection output, or None
-/// when no inspect-image/inspect-e01 --filesystem run exists yet. The
-/// unix-timestamp suffix orders runs chronologically.
-pub(crate) fn latest_entries_jsonl(case_dir: &Path) -> Option<PathBuf> {
-    newest_in_filesystem_dir(case_dir, "tsk-files-", ".jsonl")
+/// A listing is published by its inspection summary. Never guess from
+/// the newest file: the following run may still be writing its list.
+fn inspection_entries(summary_path: &Path, summary: &serde_json::Value) -> Option<PathBuf> {
+    let name = if let Some(path) = summary["entries_jsonl_path"].as_str() {
+        path.rsplit(['/', '\\']).next()?.to_owned()
+    } else {
+        let run = summary_path
+            .file_stem()?
+            .to_str()?
+            .strip_prefix("tsk-inspection-")?;
+        format!("tsk-files-{run}.jsonl")
+    };
+    if !name.starts_with("tsk-files-") || !name.ends_with(".jsonl") {
+        return None;
+    }
+    let path = summary_path.with_file_name(name);
+    path.is_file().then_some(path)
+}
+
+/// Locate the latest standalone list for inventory, including older cases
+/// with no inspection metadata. An unbound list cannot identify an image.
+pub fn latest_entries_jsonl(case_dir: &Path) -> Option<PathBuf> {
+    published_entries_jsonl(case_dir)
+        .or_else(|| newest_in_filesystem_dir(case_dir, "tsk-files-", ".jsonl"))
+}
+
+/// Only a published listing may supply names, inodes or offsets for an image.
+pub(crate) fn published_entries_jsonl(case_dir: &Path) -> Option<PathBuf> {
+    published_listing(case_dir).map(|(path, _)| path)
+}
+
+fn published_listing(case_dir: &Path) -> Option<(PathBuf, serde_json::Value)> {
+    let path = newest_in_filesystem_dir(case_dir, "tsk-inspection-", ".json")?;
+    let summary = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+    Some((inspection_entries(&path, &summary)?, summary))
+}
+
+/// Whether the newest inspections of two image locations listed exactly the
+/// same files.
+pub(crate) fn same_listing(case_dir: &Path, a: &str, b: &str, offset: u64) -> bool {
+    let newest = |image: &str| {
+        let mut found: Vec<PathBuf> = fs::read_dir(case_dir.join("db/filesystem"))
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("tsk-inspection-") && name.ends_with(".json")
+                    })
+            })
+            .collect();
+        found.sort();
+        found.iter().rev().find_map(|path| {
+            let summary: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+            (summary["image_path"] == image && summary["partition_offset"] == offset)
+                .then(|| fs::read_to_string(inspection_entries(path, &summary)?).ok())
+                .flatten()
+        })
+    };
+    newest(a)
+        .zip(newest(b))
+        .is_some_and(|(a, b)| !a.trim().is_empty() && a == b)
+}
+
+pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
+    let Some((path, summary)) = published_listing(case_dir) else {
+        return Ok(String::new());
+    };
+    let mut text =
+        crate::util::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    text.push('\n');
+    text.push_str(&serde_json::json!({"kind":"listing-origin","image_path":summary["image_path"],"partition_offset":summary["partition_offset"]}).to_string());
+    Ok(text)
+}
+
+pub(crate) struct ListedNames {
+    case_dir: PathBuf,
+    image: PathBuf,
+    offset: u64,
+    names: HashMap<String, Option<String>>,
+}
+impl ListedNames {
+    pub(crate) fn load(case_dir: &Path) -> Option<Self> {
+        let (path, summary) = published_listing(case_dir)?;
+        let mut names = HashMap::new();
+        for line in crate::util::read_to_string(&path).ok()?.lines() {
+            let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if let (Some(id), Some(name)) = (row["inode"].as_str(), row["path"].as_str()) {
+                // Hard links: the inode alone cannot tell two names apart.
+                names
+                    .entry(id.to_owned())
+                    .and_modify(|prev| *prev = None)
+                    .or_insert_with(|| Some(name.to_owned()));
+            }
+        }
+        Some(Self {
+            case_dir: case_dir.to_owned(),
+            image: PathBuf::from(summary["image_path"].as_str()?),
+            offset: summary["partition_offset"].as_u64()?,
+            names,
+        })
+    }
+    pub(crate) fn get(&self, case: &Path, image: &Path, offset: u64, inode: &str) -> Option<&str> {
+        if self.image != image || self.offset != offset || self.case_dir != case {
+            return None;
+        }
+        self.names.get(inode)?.as_deref()
+    }
 }
 
 fn newest_in_filesystem_dir(case_dir: &Path, prefix: &str, suffix: &str) -> Option<PathBuf> {
@@ -277,9 +385,7 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
     let Some(summary_path) = newest_in_filesystem_dir(case_dir, "tsk-inspection-", ".json") else {
         return Ok(None);
     };
-    let Some(entries_path) = latest_entries_jsonl(case_dir) else {
-        return Ok(None);
-    };
+
     let summary: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(&summary_path)
             .map_err(|err| format!("failed to read {}: {err}", summary_path.display()))?,
@@ -290,6 +396,8 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
             summary_path.display()
         )
     })?;
+    let entries_path = inspection_entries(&summary_path, &summary)
+        .ok_or_else(|| format!("missing inspection listing: {}", summary_path.display()))?;
     let image_path = summary
         .get("image_path")
         .and_then(|v| v.as_str())
@@ -372,11 +480,8 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
 /// a CLI export child) are serialized by a lock file per target, so one
 /// copy runs and the rest find the published file.
 pub fn ensure_materialized(case_dir: &Path, path: &Path) -> Result<bool, String> {
-    if path.is_file() {
-        return Ok(true);
-    }
     // A deleted-video candidate (artifacts/Recovery/…) of the triage scan.
-    if crate::recovery_scan::ensure_candidate(case_dir, path)? {
+    if crate::recovery_scan::ensure_candidate(case_dir, path)? || path.is_file() {
         return Ok(true);
     }
     let wanted = path_key(&crate::util::strip_windows_extended_prefix(path));
@@ -477,6 +582,24 @@ mod tests {
     }
 
     #[test]
+    fn recovery_names_require_the_inspected_source() {
+        let case = crate::util::unique_dir(&std::env::temp_dir().join("listed-source"));
+        let lines=(0..30).map(|i|serde_json::json!({"inode":i.to_string(),"path":format!("20241001_1300{i:02}/clip.mp4")}).to_string()).collect::<Vec<_>>().join("\n");
+        write_inspection(&case, &lines);
+        let names = ListedNames::load(&case).unwrap();
+        let source = Path::new(r"C:\img\card.E01");
+        for i in 0..30 {
+            let id = i.to_string();
+            assert_eq!(
+                names.get(&case, source, 2048, &id).unwrap(),
+                format!("20241001_1300{i:02}/clip.mp4")
+            );
+            assert!(names.get(&case, source, 0, &id).is_none());
+            assert!(names.get(&case, Path::new("B"), 2048, &id).is_none());
+        }
+        fs::remove_dir_all(case).unwrap();
+    }
+    #[test]
     fn listing_plans_live_videos_only_with_sizes() {
         let case = std::env::temp_dir().join(format!("ft-lazy-listing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&case);
@@ -572,5 +695,28 @@ mod tests {
         assert!(allocated_listing(&case).unwrap().is_none());
         assert!(!ensure_materialized(&case, &extracted_root(&case).join("a.avi")).unwrap());
         let _ = fs::remove_dir_all(&case);
+    }
+    #[test]
+    fn redo_incomplete_listing() {
+        let dir = std::env::temp_dir().join(format!("ft-orphan-{}", std::process::id()));
+        write_inspection(&dir, "");
+        fs::write(dir.join("db/filesystem/tsk-files-200.jsonl"), "new").unwrap();
+        assert!(
+            super::latest_entries_jsonl(&dir)
+                .unwrap()
+                .ends_with("tsk-files-100.jsonl")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn standalone_inventory_cannot_supply_image_offsets() {
+        let root = std::env::temp_dir().join(format!("ft-standalone-{}", std::process::id()));
+        fs::create_dir_all(root.join("db/filesystem")).unwrap();
+        let list = root.join("db/filesystem/tsk-files-1.jsonl");
+        fs::write(&list, "{}").unwrap();
+        assert_eq!(super::latest_entries_jsonl(&root), Some(list));
+        assert!(super::published_entries_jsonl(&root).is_none());
+        assert!(crate::native_image::listed_files(&root).is_err());
     }
 }

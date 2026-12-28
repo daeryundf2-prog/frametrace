@@ -571,14 +571,13 @@ const currentValidations = [];
 const supersededValidations = [];
 {{
   const latest = new Map();
-  validationLog.forEach((item, order) => {{
-    const key = validationTarget(item);
-    const prior = latest.get(key);
-    const ts = Number.isFinite(item.validated_unix) ? item.validated_unix : -Infinity;
-    if (!prior || ts >= prior.ts) latest.set(key, {{item, ts, order}});
-  }});
-  const keep = new Set([...latest.values()].map(entry => entry.order));
-  validationLog.forEach((item, order) => (keep.has(order) ? currentValidations : supersededValidations).push(item));
+  for (const item of validationAll) if (item && !isLaneRepair(item)) latest.set(validationTarget(item), item);
+  const indexed = new Map((Array.isArray(scan.videos) ? scan.videos : []).map(row => [row.source_path, row]));
+  for (const item of validationLog) {{
+    const key = validationTarget(item), row = indexed.get(key), hash = row?.sha256;
+    const bound = !hash ? !row || fitsUnhashed(item, row) : String(hash).toLowerCase() === String(item.target_sha256 || "").toLowerCase();
+    (latest.get(key) === item && bound ? currentValidations : supersededValidations).push(item);
+  }}
 }}
 // R13 I2: a target's newest validation positioned BEFORE a lane-repair
 // marker is not known to be the latest (the repair cut a tail that may
@@ -853,16 +852,27 @@ function markCell(id) {{
   if (tags.length) parts.push(`<span class="muted">태그: ${{tags.map(escapeHtml).join(", ")}}</span>`);
   return parts.length ? parts.join("<br>") : "-";
 }}
+function fitsUnhashed(item, video) {{
+  // No index hash to compare: any fact that contradicts the validation unbinds it.
+  if (/^vid_/.test(item.selector || "") && item.selector !== video.id) return false;
+  if (video.modified_unix > item.validated_unix && !(video.modified_unix > scan.scanned_unix)) return false;
+  if (Number.isFinite(video.duration_seconds) && Number.isFinite(item.duration_seconds) && Math.abs(video.duration_seconds - item.duration_seconds) > 0.1) return false;
+  return !(video.video_codec && item.video_codec && video.video_codec !== item.video_codec);
+}}
 function validationForRow(row) {{
-  const byExactPath = validationLog.filter(item => item.target_path === row.where);
-  const eligible = byExactPath.filter(item => /^[a-fA-F0-9]{{64}}$/.test(row.hash) &&
-    typeof item.target_sha256 === "string" && item.target_sha256.toLowerCase() === row.hash.toLowerCase());
+  const byExactPath = validationAll.filter(item => item && item.target_path === row.where);
+  if (byExactPath.length && !usableEntry(byExactPath.at(-1))) return {{validation_status:"validation-unverified",validation_note:"최신 검증 인증 안 됨"}};
+
+  const eligible = byExactPath.filter(item => usableEntry(item) &&
+    /^[a-fA-F0-9]{{64}}$/.test(item.target_sha256 || "") &&
+    (row.unhashedIndex ? fitsUnhashed(item, row.unhashedIndex) : item.target_sha256.toLowerCase() === row.hash.toLowerCase()));
   if (eligible.length) {{
     const latest = eligible.sort((a, b) => (a.validated_unix ?? 0) - (b.validated_unix ?? 0)).at(-1);
     // R13 I2: before a lane-repair marker the latest is unknown.
     if ((validationPosition.get(latest) ?? -1) < validationRepairAt) {{
       return {{validation_status: "validation-unknown-after-repair", validation_note: `최신 여부 알 수 없음 — 검증 기록 레인이 이 검증(${{latest.validation_status || "-"}}) 뒤에서 수리됨(lane-repair): 잘린 꼬리에 더 최근 검증이 있었을 수 있음`}};
     }}
+    if (latest !== byExactPath.at(-1)) return {{validation_status:"validation-unbound", validation_note:"최신 검증이 현재 해시와 다름 · 이전 이력: " + latest.validation_status}};
     return latest;
   }}
   if (byExactPath.length) return {{validation_status: "validation-unbound", validation_note: "No validation is bound to the recorded evidence SHA-256; missing or different hashes cannot confirm these bytes."}};
@@ -885,6 +895,7 @@ function techniqueRows() {{
     where: video.source_path || video.relative_path || "-",
     when: video.modified_unix,
     meta: [video.video_codec || video.format_name || "-", video.width && video.height ? `${{video.width}}x${{video.height}}` : "", fmtDuration(video.duration_seconds), fmtBytes(video.size_bytes), `소리(측정값): ${{audioText(video)}}`].filter(Boolean).join(" · "),
+    unhashedIndex: !video.sha256 && !video.source_path_raw_hex ? video : null,
     hash: video.sha256 || video.hash_status || "-"
   }}));
   carveLog.forEach(item => rows.push({{
@@ -928,7 +939,7 @@ function techniqueRows() {{
     }}
     if (item.event !== "recover-inode") return;
     rows.push({{
-      id: `inode:${{item.partition_offset ?? 0}}:${{item.inode || item.output_path || ""}}`,
+      id: item.candidate_id || `inode:${{item.partition_offset ?? 0}}:${{item.inode || item.output_path || ""}}`,
       kind: "파일시스템 복구",
       how: `Sleuth Kit icat inode 복구 — inode ${{item.inode ?? "-"}} @ 파티션 오프셋 ${{item.partition_offset ?? "-"}}`,
       parser: "tsk/icat",
@@ -938,6 +949,15 @@ function techniqueRows() {{
       hash: item.sha256 || "-"
     }});
   }});
+  const present = new Set(rows.map(row => row.id));
+  function historical(id, old) {{
+    if (!id || present.has(id)) return;
+    present.add(id);
+    rows.push({{id, kind:old ? "이전 판독 기록" : "판독 기록만 있음", how:old ? "원본 교체" : "이 보고서의 목록에 없음 — 아직 꺼내지 않은 삭제 영상 후보이거나 현재 색인에 없는 기록", parser:"-",
+      where:old?.source_path || "-", when:old?.modified_unix, meta:old?.video_codec || "-", hash:old?.sha256 || "-", historical:true}});
+  }}
+  for (const video of videos) if (Array.isArray(video.previous_versions)) for (const old of video.previous_versions) historical(old?.id, old);
+  for (const id of [...marksById.keys(), ...tagsById.keys()]) historical(id);
   return rows;
 }}
 
@@ -947,7 +967,7 @@ document.getElementById("techniques").innerHTML = techniqueRows().length ? `<tab
   </thead>
   <tbody>
     ${{techniqueRows().map(row => {{
-      const validation = validationForRow(row);
+      const validation = row.historical ? null : validationForRow(row);
       const status = validation?.validation_status || (row.kind === "원본 (논리 파일)" ? "색인됨 (재생성 검증 전)" : "candidate-unvalidated");
       const reason = validation ? (validation.validation_note || validation.ffprobe_error || "-") : "재생성 검증 대기 — 판독자 재생 확인 필요";
       return `<tr>
@@ -1521,7 +1541,10 @@ mod tests {
             "",
             "",
         );
-        assert!(rows.contains("validation-unbound"));
+        // --hash is optional. A missing index digest supplies no conflicting
+        // identity; the validation still has its own measured digest.
+        assert!(rows.contains("ffprobe-video-stream-confirmed"));
+        assert!(!rows.contains("validation-unbound"));
         let tie = [
             event(
                 "/evidence/A.mp4",
@@ -3555,5 +3578,22 @@ mod tests {
             "{current}"
         );
         assert!(!current.contains("현재 결과 —"), "{current}");
+    }
+    #[test]
+    fn redo_newest_untrusted_validation_blocks_success() {
+        let sha = "a".repeat(64);
+        let index = serde_json::json!({"videos":[{"id":"vid_1","source_path":"a","sha256":sha}]})
+            .to_string();
+        let line = |trust: &str| {
+            serde_json::json!({"target_path":"a","target_sha256":sha,"validation_status":"confirmed","trust":trust}).to_string()
+        };
+        let log = [line("auth"), line("unauth")].join("\n");
+        let e = rendered_elements(&[("index", &index), ("validation", &log)]);
+        for id in ["techniques", "validation-results"] {
+            assert!(
+                !e[id]["innerHTML"].as_str().unwrap().contains("confirmed"),
+                "{id}"
+            );
+        }
     }
 }

@@ -89,6 +89,7 @@ pub(crate) struct JobState {
     pub(crate) step_names: Vec<&'static str>,
     pub(crate) logs: Vec<String>,
     pub(crate) case_dir: Option<PathBuf>,
+    pub(crate) case_epoch: u64,
     pub(crate) media_roots: Vec<PathBuf>,
     pub(crate) package_dir: Option<PathBuf>,
     pub(crate) error: Option<String>,
@@ -168,6 +169,7 @@ pub(crate) struct JobState {
     /// Monotonic counter bumped whenever the case index (or the live scan
     /// checkpoint overlaid on it) changes on disk; the viewer polls it to
     /// learn that a refetch would show newer data.
+    pub(crate) overlay_cache: Option<(u64, Arc<Vec<serde_json::Value>>)>,
     pub(crate) index_generation: u64,
     /// File fingerprint the current `index_generation` was taken from.
     pub(crate) index_fingerprint: Option<IndexFingerprint>,
@@ -330,6 +332,17 @@ pub(crate) struct IndexFingerprint {
 }
 
 impl JobState {
+    pub(crate) fn case_binding(&self) -> String {
+        let path = self.case_dir.as_deref().unwrap_or(Path::new(""));
+        format!(
+            "{}:{}",
+            self.case_epoch,
+            crate::sha256::digest_bytes(crate::scan::source_key(path).as_bytes())
+        )
+    }
+    pub(crate) fn matches_binding(&self, expected: Option<&str>) -> bool {
+        expected.map_or(self.case_epoch == 0, |b| b == self.case_binding())
+    }
     pub(crate) fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
     }
@@ -384,6 +397,7 @@ impl JobState {
             step_names: InputKind::Folder.step_names().to_vec(),
             logs: Vec::new(),
             case_dir: None,
+            case_epoch: 0,
             media_roots: Vec::new(),
             package_dir: None,
             error: None,
@@ -405,6 +419,7 @@ impl JobState {
             warnings: Vec::new(),
             restored: false,
             enrichment: None,
+            overlay_cache: None,
             index_generation: 0,
             index_fingerprint: None,
             marks_epoch: 0,

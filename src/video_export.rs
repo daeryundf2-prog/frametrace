@@ -74,6 +74,7 @@ pub struct ExportResult {
     /// How the clip's pictures differ from the source's in that range;
     /// `None` = they do not, or it could not be told.
     pub picture_difference: Option<PictureCheck>,
+    pub pictures_verified: bool,
     /// The range was marked on a proxy, and these proxies show other
     /// pictures at its times than the source (made before proxies kept
     /// uneven intervals).
@@ -125,6 +126,9 @@ impl ExportResult {
                 self.outdated_proxies.join(", ")
             ));
         }
+        if !self.pictures_verified {
+            out.push("프레임 목록을 읽지 못했거나 검증 한도를 넘었습니다. 출력과 원본의 프레임 일치 여부는 미확인입니다".into());
+        }
         if let Some(check) = self.picture_difference {
             let what = match check.max_time_error {
                 None => format!(
@@ -169,6 +173,7 @@ pub fn export_video(
         }
     }
     let source_path = resolve_video_source(case_dir, selector)?;
+    media_path(&source_path)?;
     crate::dav::refuse_mixed_channels(&source_path, "클립")?;
     let export_unix = now_unix()?;
     let output_path = if let Some(output_path) = &options.output_path {
@@ -206,12 +211,17 @@ pub fn export_video(
     // --hash-source asks for a live digest so a stale index cannot carry
     // the deliverable's identity; burn-in auto-digests rather than stamp
     // "unhashed" on a court submission.
-    let export_sha256 =
-        if options.hash_source || (options.burn_in.is_some() && indexed_sha256.is_none()) {
-            Some(audit::digest_file(&source_path)?)
-        } else {
-            None
-        };
+    let export_sha256 = if options.hash_source || options.burn_in.is_some() {
+        Some(audit::digest_file(&source_path)?)
+    } else {
+        None
+    };
+    if options.burn_in.is_some()
+        && let (Some(index), Some(current)) = (&indexed_sha256, &export_sha256)
+        && !index.eq_ignore_ascii_case(current)
+    {
+        return Err("source SHA-256 mismatch — 원본이 바뀌어 각인을 중단했습니다".into());
+    }
     // A fresh digest is the honest current-state identity, so it wins the
     // burn-in label when present; otherwise the acquisition-time indexed
     // hash is the evidence identity.
@@ -319,6 +329,7 @@ pub fn export_video(
         missing_seconds,
         missing_at_start_seconds: clock.before_file(options),
         // Container ticks may round a time by a millisecond at each end.
+        pictures_verified: pictures.is_some(),
         picture_difference: pictures.filter(|check| !check.same(0.002)),
         outdated_proxies: proxies.map_or_else(Vec::new, |proxies| proxies.names),
         newest_proxy_outdated,
@@ -485,7 +496,8 @@ fn stored_pictures(video: &Path, from: Option<f64>, to: Option<f64>) -> Option<V
         let time = |time: Option<f64>| time.map_or(String::new(), |time| format!("{time:.3}"));
         command.args(["-read_intervals", &format!("{}%{}", time(from), time(to))]);
     }
-    let output = crate::util::run_with_timeout(command.arg(video), Some(600)).ok()?;
+    let output =
+        crate::util::capture_limited(command.arg(video), Some(600), 16 * 1024 * 1024).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -972,6 +984,7 @@ pub fn extract_review_thumbnail(
     seek: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
+    let input_sha = crate::media_receipt::review_digest(Path::new(source))?;
     let mut part = crate::join::pid_part_path(output, std::process::id()).into_os_string();
     // Keep a `.jpg` suffix so ffmpeg's image2 muxer accepts the name.
     part.push(".jpg");
@@ -1002,8 +1015,7 @@ pub fn extract_review_thumbnail(
             } else {
                 // Replacing an older thumbnail is intended here (make-review
                 // regenerates stale ones): rename over it atomically.
-                std::fs::rename(&part, output)
-                    .map_err(|err| format!("failed to publish thumbnail: {err}"))
+                publish_thumbnail(Path::new(source), &input_sha, &part, output)
             }
         }
         Ok(out) => Err(format!(
@@ -1685,4 +1697,102 @@ mod tests {
             "a\\:b\\,c\\'d\\\\e%%f"
         );
     }
+}
+
+pub(crate) fn media_path(path: &Path) -> Result<&str, String> {
+    path.to_str().ok_or_else(|| {
+        "non-Unicode media path cannot be represented losslessly for this tool".into()
+    })
+}
+
+fn publish_thumbnail(
+    source: &Path,
+    input_sha: &str,
+    part: &Path,
+    output: &Path,
+) -> Result<(), String> {
+    let input_stamp = crate::media_receipt::stamp(source).unwrap_or_default();
+    if crate::media_receipt::review_digest(source)? != input_sha {
+        return Err("thumbnail source changed during extraction".into());
+    }
+    let output_sha = audit::digest_file(part)?;
+    std::fs::rename(part, output).map_err(|e| format!("failed to publish thumbnail: {e}"))?;
+    crate::util::write_text_atomic(
+        &output.with_extension("jpg.sha256"),
+        &format!(
+            "{input_sha} {output_sha} {input_stamp} {}",
+            crate::media_receipt::stamp(output).unwrap_or_default()
+        ),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn thumbnail_matches(source: &Path, output: &Path, indexed: Option<&str>) -> bool {
+    check_thumbnail(source, output, indexed, &mut Default::default())
+}
+
+fn check_thumbnail(
+    source: &Path,
+    output: &Path,
+    indexed: Option<&str>,
+    sources: &mut crate::media_receipt::ReviewSources,
+) -> bool {
+    let Ok(text) = std::fs::read_to_string(output.with_extension("jpg.sha256")) else {
+        return false;
+    };
+    let mut parts = text.split(' ');
+    let (Some(input), Some(sha)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    sources.source_matches(source, indexed, input, parts.next())
+        && crate::media_receipt::matches(output, sha, parts.next())
+}
+
+pub(crate) fn indexed_thumbnail(
+    row: &serde_json::Value,
+    output: &Path,
+    sources: &mut crate::media_receipt::ReviewSources,
+) -> bool {
+    let Some(source) = crate::model::record_os_path(row) else {
+        return false;
+    };
+    if matches!(output.with_extension("jpg.sha256").try_exists(), Ok(false))
+        && output.is_file()
+        && sources.legacy_source(
+            &source,
+            row["size_bytes"].as_u64(),
+            row["modified_unix"].as_u64(),
+            row["modified_nanos"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok()),
+            output
+                .metadata()
+                .ok()
+                .and_then(|meta| crate::audit::modified_nanos(&meta))
+                .map(|ns| (ns / 1_000_000_000) as u64),
+        )
+    {
+        return true;
+    }
+    check_thumbnail(&source, output, row["sha256"].as_str(), sources)
+}
+
+#[test]
+fn redo_thumbnail_receipt() {
+    let root = std::env::temp_dir().join(format!("ft-receipt-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let src = root.join("source");
+    let dst = root.join("image.jpg");
+    let part = root.join("part");
+    std::fs::write(&src, "a").unwrap();
+    std::fs::write(&part, "frame").unwrap();
+    let hash = audit::digest_file(&src).unwrap();
+    publish_thumbnail(&src, &hash, &part, &dst).unwrap();
+    assert!(thumbnail_matches(&src, &dst, Some(&hash)));
+    std::fs::remove_file(&src).unwrap();
+    assert!(thumbnail_matches(&src, &dst, None));
+    assert!(!thumbnail_matches(&src, &dst, Some("different")));
+    std::fs::write(&src, "b").unwrap();
+    assert!(!thumbnail_matches(&src, &dst, None));
+    std::fs::remove_dir_all(root).unwrap();
 }

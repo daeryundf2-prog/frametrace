@@ -12,14 +12,14 @@ function parseIncidentInput(text) {
   const value = String(text || "").trim();
   const m = /^(?:(20\d{2})[-./]?(0[1-9]|1[0-2])[-./]?(0[1-9]|[12]\d|3[01])[ T]+)?([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(value)
     || /^(20\d{2})[-./]?(0[1-9]|1[0-2])[-./]?(0[1-9]|[12]\d|3[01])[ T]+([01]\d|2[0-3])([0-5]\d)([0-5]\d)$/.exec(value);
-  if (!m) return null;
+  if (!m || (m[1] && !validDeviceDay(`${m[1]}-${m[2]}-${m[3]}`))) return null;
   return { day: m[1] ? `${m[1]}-${m[2]}-${m[3]}` : null, sec: Number(m[4]) * 3600 + Number(m[5]) * 60 + Number(m[6] || 0) };
 }
 // The device clock of a record's first frame as seconds on a zone-free scale
 // (never through the browser's time zone: a DST gap must not shift it).
 function wallStart(record) {
   if (!record || record.fragment || record.kind === "joined" || record.kind === "repaired") return null;
-  const parsed = parseTimeFromName(String(record.originalPath || record.name || "").split(/[\\/]/).pop());
+  const parsed = recordingNameTime(String(record.originalPath || record.name || "").split(/[\\/]/).pop());
   const start = parsed && parsed.source === "name" ? Date.parse(parsed.wall + "Z") / 1000 : NaN;
   return Number.isFinite(start) ? start : null;
 }
@@ -64,9 +64,16 @@ function findIncident(at) {
   return { hits: best ? [best] : [], exact: false };
 }
 
-function seekWhenReady(video, seconds) {
+function playerOrigin(record) {
+  return record && Number.isFinite(record.sourceStart) && !playsProxy(record)
+    ? Math.max(0, record.sourceStart) : 0;
+}
+function seekWhenReady(video, seconds, record = selectedRecord()) {
   if (!video || !(seconds >= 0)) return;
-  const go = () => { video.currentTime = Math.min(seconds, Math.max(0, (video.duration || seconds) - 0.1)); };
+  const go = () => {
+    const target = playerOrigin(record) + seconds;
+    video.currentTime = target >= video.duration ? Math.max(0, video.duration - 0.000001) : target;
+  };
   if (video.readyState >= 1) go(); else video.addEventListener("loadedmetadata", go, { once: true, signal: ftSignal });
 }
 
@@ -74,7 +81,7 @@ function seekWhenReady(video, seconds) {
 function jumpToIncident(text) {
   const typed = parseIncidentInput(text);
   if (!typed) return false;
-  const days = new Set(incidentCandidates().flatMap(item => [wallText(item.start).day, wallText(item.end - 1).day]));
+  const days = new Set(incidentCandidates().flatMap(item => [wallText(item.start).day, wallText(item.end - 0.000001).day]));
   if (!days.size) { toast(t("incident.noTimes")); return true; }
   const day = typed.day || (state.dateFrom && state.dateFrom === state.dateTo ? state.dateFrom : days.size === 1 ? [...days][0] : null);
   if (!day) { toast(tf("incident.needDay", { day: [...days].sort()[0], time: text.trim() })); return true; }
@@ -89,7 +96,7 @@ function jumpToIncident(text) {
     const card = els.recordGrid.querySelector(`.card[data-id="${CSS.escape(hit.record.id)}"]`);
     card?.focus({ preventScroll: true });
     card?.scrollIntoView({ block: "nearest" });
-    if (exact) seekWhenReady(currentVideo(), at - hit.start);
+    if (exact && selectedRecord()?.id === hit.record.id) seekWhenReady(currentVideo(), at - hit.start, hit.record);
     const time = wallText(at).time;
     toast(exact
       ? tf(hit.guessed ? "incident.maybe" : "incident.found", { time, name: nameOf(hit) }) + (hits.length > 1 ? tf("incident.also", { names: hits.slice(1, 4).map(nameOf).join(", ") }) : "")
@@ -116,6 +123,6 @@ function renderPlayheadClock() {
   const start = video ? wallStart(selectedRecord()) : null;
   el.hidden = start === null;
   if (start === null) return;
-  const text = tf("incident.clock", { time: wallText(start + (Number(video.currentTime) || 0)).time });
+  const text = tf("incident.clock", { time: wallText(start + Math.max(0, (Number(video.currentTime) || 0) - playerOrigin(selectedRecord()))).time });
   if (el.textContent !== text) el.textContent = text;
 }

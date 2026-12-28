@@ -221,6 +221,9 @@ pub fn scan_folder(
         result.video_count as u64,
         "scan-folder completed",
     )?;
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
     println!("scan complete");
     println!("source registered: {} ({})", source.source_id, source.kind);
     println!("job: {} ({})", job.job_id, job.job_type);
@@ -417,7 +420,7 @@ pub fn make_review(case_dir: &Path, redact_paths: bool, build_proxies: bool) -> 
     // R19 I2: rows and `withheld` verdict from one read of the lane.
     let (anomaly_log_raw, anomaly_withheld, anomaly_head) = review_anomaly_lane(case_dir);
     let anomaly_log = redact(&anomaly_log_raw);
-    let fls_entries = redact(&latest_fls_entries_jsonl(case_dir));
+    let fls_entries = redact(&latest_fls_entries_jsonl(case_dir)?);
     // Optional proxy pre-build: browser-unplayable containers (AVI, DAV,
     // proprietary recorder exports) can't decode in the review page at all,
     // so an examiner who needs the standalone bundle to just play asks for
@@ -1263,46 +1266,12 @@ pub(crate) fn report_telemetry_json(case_dir: &Path) -> String {
     serde_json::Value::Object(out).to_string()
 }
 
-/// D9: marks accepted but not yet applied (`marks-pending/*.json`) and
-/// unresolved save conflicts (`marks-pending/conflicts.jsonl`: ids whose
-/// last journal line is a conflict, not a `resolved` line).
-pub(crate) fn review_queue_state(case_dir: &Path) -> (usize, usize) {
-    let dir = case_dir.join("marks-pending");
-    let queued = std::fs::read_dir(&dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    let path = entry.path();
-                    path.extension().and_then(|ext| ext.to_str()) == Some("json")
-                        // Applied already; another program holds the file.
-                        && !path.with_extension("applied").exists()
-                })
-                .count()
-        })
-        .unwrap_or(0);
-    let mut open: Vec<String> = Vec::new();
-    for line in read_to_string(&dir.join("conflicts.jsonl"))
-        .unwrap_or_default()
-        .lines()
-    {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if let Some(id) = value.get("resolved").and_then(|v| v.as_str()) {
-            open.retain(|open_id| open_id != id);
-        } else if let Some(id) = value.get("id").and_then(|v| v.as_str())
-            && !open.iter().any(|open_id| open_id == id)
-        {
-            open.push(id.to_string());
-        }
-    }
-    (queued, open.len())
-}
-
 /// D9: the review-state warnings make-report prints and shows.
 fn review_state_warnings(case_dir: &Path) -> Vec<String> {
-    let (queued, conflicts) = review_queue_state(case_dir);
+    let (queued, conflicts) = match crate::serve::checked_review_queue(case_dir) {
+        Ok(counts) => counts,
+        Err(err) => return vec![format!("저장 대기 및 충돌 상태 확인 불가: {err}")],
+    };
     let mut out = Vec::new();
     if queued > 0 {
         out.push(format!(
@@ -1481,18 +1450,31 @@ pub fn package_case_with_pending(
     package_name: Option<&str>,
 ) -> Result<(), String> {
     ensure_case(case_dir)?;
-    let (queued, conflicts) = review_queue_state(case_dir);
-    if queued > 0 || conflicts > 0 {
-        let state = format!(
+    let pending = match crate::serve::checked_review_queue(case_dir) {
+        Ok((0, 0)) => None,
+        Ok((queued, conflicts)) => Some(format!(
             "저장 대기 중인 판독 마크 묶음 {queued}건, 해결되지 않은 저장 충돌 {conflicts}건"
-        );
+        )),
+        Err(err) if !allow_pending => {
+            return Err(format!("package-case refused: {err} (--allow-pending)"));
+        }
+        Err(err) => {
+            eprintln!("warning: {err}");
+            Some("판독 저장 대기 또는 충돌 상태 확인 불가".to_string())
+        }
+    };
+    let warning = if let Some(state) = pending {
         if !allow_pending {
             return Err(format!(
                 "package-case refused: {state} — 반영·해결한 뒤 다시 패키징하거나, 그대로 봉인하려면 --allow-pending을 주십시오."
             ));
         }
-        eprintln!("warning: packaging with {state} (--allow-pending)");
-    }
+        let message = format!("packaging with {state} (--allow-pending)");
+        eprintln!("warning: {message}");
+        Some(message)
+    } else {
+        None
+    };
     // A package should never ship without its custody statement; refresh it
     // best-effort so a stale statement can't be sealed into a checksum
     // manifest. Generation failure must not block packaging — the missing
@@ -1500,8 +1482,12 @@ pub fn package_case_with_pending(
     if let Err(err) = write_custody_statement(case_dir) {
         eprintln!("warning: custody statement not refreshed: {err}");
     }
-    let result =
-        package::package_case_named(case_dir, options.output_dir.as_deref(), package_name)?;
+    let result = package::package_with_review_warning(
+        case_dir,
+        options.output_dir.as_deref(),
+        package_name,
+        warning,
+    )?;
     println!("case package written");
     println!("output: {}", result.output_dir.display());
     println!("files: {}", result.file_count);
@@ -1656,19 +1642,23 @@ pub fn inspect(case_dir: &Path) -> Result<(), String> {
 }
 
 /// (id, source path) pairs for every video in the case index.
-fn collect_index_videos(index_json: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let Some(items) = crate::selection::json_array_field(index_json, "videos") {
-        for object in crate::selection::json_objects_in_array(&items) {
-            if let (Some(id), Some(source)) = (
-                crate::selection::json_string_field(&object, "id"),
-                crate::selection::json_string_field(&object, "source_path"),
-            ) {
-                out.push((id, source));
+fn collect_index_videos(index_json: &str) -> Vec<serde_json::Value> {
+    let Ok(mut index) = serde_json::from_str::<serde_json::Value>(index_json) else {
+        return Vec::new();
+    };
+    let Some(rows) = index["videos"].as_array_mut() else {
+        return Vec::new();
+    };
+    std::mem::take(rows)
+        .into_iter()
+        .filter(|row| {
+            if row["source_path_raw_hex"].is_string() {
+                eprintln!("warning: non-Unicode thumbnail input cannot be passed as display text");
+                return false;
             }
-        }
-    }
-    out
+            row["id"].is_string() && row["source_path"].is_string()
+        })
+        .collect()
 }
 
 /// Every generated review proxy, as a JSON array literal for the data bundle.
@@ -1796,10 +1786,10 @@ struct ThumbnailStats {
 
 /// Generates a representative frame per video into review/thumbs/<id>.jpg for
 /// the viewer's thumbnail grid. ffmpeg is optional: without it the viewer
-/// shows placeholders. Existing thumbs newer than their source are reused.
+/// shows placeholders. Existing thumbs are reused after input and output hash checks.
 fn generate_review_thumbnails(
     case_dir: &Path,
-    videos: &[(String, String)],
+    videos: &[serde_json::Value],
 ) -> Result<(String, ThumbnailStats), String> {
     let mut stats = ThumbnailStats::default();
     let thumbs_dir = case_dir.join("review/thumbs");
@@ -1821,12 +1811,16 @@ fn generate_review_thumbnails(
     // runtime on multi-thousand-record cases, and each invocation is an
     // independent subprocess so parallelism is safe here — audit log appends
     // are not part of this loop).
+    let mut sources = crate::media_receipt::ReviewSources::default();
     let mut cached_ids = Vec::new();
-    let mut pending: Vec<(&String, &String)> = Vec::new();
-    for (id, source) in videos {
+    let mut pending: Vec<(&str, &str)> = Vec::new();
+    for row in videos {
+        let (Some(id), Some(source)) = (row["id"].as_str(), row["source_path"].as_str()) else {
+            continue;
+        };
         let output = thumbs_dir.join(format!("{id}.jpg"));
-        if thumbnail_is_fresh(Path::new(source), &output) {
-            cached_ids.push(id.clone());
+        if crate::video_export::indexed_thumbnail(row, &output, &mut sources) {
+            cached_ids.push(id.to_owned());
         } else if !Path::new(source).is_file() {
             // A live video indexed from an image listing and not read out
             // yet (crate::lazy_extract): reading every clip just for a
@@ -1835,6 +1829,9 @@ fn generate_review_thumbnails(
         } else {
             pending.push((id, source));
         }
+    }
+    if let Some(message) = sources.warning() {
+        eprintln!("warning: {message}");
     }
     stats.cached = cached_ids.len();
 
@@ -1883,7 +1880,7 @@ fn generate_review_thumbnails(
                         eprintln!("warning: thumbnail for {id} not created: {last_error}");
                     }
                     if created {
-                        lock_or_recover(created_ids).push((*id).clone());
+                        lock_or_recover(created_ids).push((*id).to_owned());
                     } else {
                         skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -1916,17 +1913,6 @@ fn generate_review_thumbnails(
         .collect::<Vec<_>>()
         .join(",");
     Ok((format!("{{{entries}}}"), stats))
-}
-
-fn thumbnail_is_fresh(source: &Path, thumb: &Path) -> bool {
-    let (Ok(source_meta), Ok(thumb_meta)) = (std::fs::metadata(source), std::fs::metadata(thumb))
-    else {
-        return false;
-    };
-    let (Ok(source_time), Ok(thumb_time)) = (source_meta.modified(), thumb_meta.modified()) else {
-        return false;
-    };
-    thumb_time >= source_time
 }
 
 #[cfg(test)]
@@ -2415,7 +2401,10 @@ mod report_output_tests {
             "{\"id\":\"vid_000001\",\"server_revision\":2}\n{\"id\":\"vid_000002\"}\n{\"resolved\":\"vid_000002\"}\n",
         )
         .unwrap();
-        assert_eq!(super::review_queue_state(&case_dir), (1, 1));
+        assert_eq!(
+            crate::serve::checked_review_queue(&case_dir).unwrap(),
+            (1, 1)
+        );
         make_report(&case_dir, false, false, None).unwrap();
         let html = report_html(&case_dir);
         let errors = embedded_json(&html, "readErrors");
@@ -2783,6 +2772,36 @@ mod report_output_tests {
     /// rewritten through `custody::generate` without a record, so the
     /// workstation served the case's custody page sandboxed afterwards.
     #[test]
+    fn pending_override_is_disclosed_for_unknown_conflict_state() {
+        let (root, case, _) = scanned_case("torn-override");
+        let journal = case.join("marks-pending/conflicts.jsonl");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(&journal, "\u{feff}{\"id\":\"review\"}\n{\"future\":1}\n").unwrap();
+        assert_eq!(crate::serve::checked_review_queue(&case).unwrap(), (0, 1));
+        fs::write(&journal, "{").unwrap();
+        let package = |allow| {
+            super::package_case_with_pending(
+                &case,
+                super::PackageOptions {
+                    output_dir: Some(root.join("package")),
+                },
+                allow,
+                None,
+            )
+        };
+        assert!(package(false).is_err());
+        package(true).unwrap();
+        for file in ["README.txt", "package-manifest.json"] {
+            assert!(
+                fs::read_to_string(root.join("package").join(file))
+                    .unwrap()
+                    .contains("--allow-pending")
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn package_case_records_the_refreshed_custody_statement() {
         use crate::util::generated_pages::page_is_trusted;
         let (root, case_dir, _source) = scanned_case("s8-custody");
@@ -2955,4 +2974,23 @@ mod report_output_tests {
             super::VERIFY_PACKAGE_INCOMPLETE_EXIT_CODE
         );
     }
+}
+
+#[test]
+fn redo_raw_thumbnail_source() {
+    let path = crate::audit::test_non_unicode_twin("clip", 0);
+    let row = serde_json::json!({"videos":[{"id":"vid_1","source_path":path.to_string_lossy(),"source_path_raw_hex":crate::model::path_raw_hex(Path::new(&path))}]});
+    assert!(collect_index_videos(&row.to_string()).is_empty());
+}
+
+#[test]
+fn redo_old_thumbnail() {
+    let dir = std::env::temp_dir().join(format!("ft-th-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("video");
+    let dst = dir.join("image");
+    std::fs::write(&src, "new").unwrap();
+    std::fs::write(&dst, "old").unwrap();
+    assert!(!crate::video_export::thumbnail_matches(&src, &dst, None));
+    std::fs::remove_dir_all(dir).unwrap();
 }

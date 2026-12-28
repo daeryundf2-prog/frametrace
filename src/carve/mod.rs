@@ -595,7 +595,7 @@ pub fn carve_file(
     // Output paths of artifacts replayed from the checkpoint; a prior run
     // may already have logged them (see `write_carve_outputs`).
     let mut replayed_outputs: Vec<PathBuf> = Vec::new();
-    let mut first_by_hash = frames::indexed_hashes(case_dir);
+    let mut first_by_hash = frames::indexed_hashes(case_dir, &mut warnings);
     // Fragment-prone signatures (elementary streams, embeddable JPEGs)
     // inside a span already claimed by an earlier candidate are the same
     // file's payload — suppress them instead of shredding one file into
@@ -714,7 +714,7 @@ pub fn carve_file(
                 " Signature lies inside the RIFF AVI span declared at offset {owner}; it may be that container's own payload rather than an independent file."
             ));
             }
-            if available > options.max_bytes {
+            if available > options.max_bytes && size_bytes == options.max_bytes {
                 let note = format!(
                     "truncated by max_bytes={} from a heuristic span of {} bytes at offset {}",
                     options.max_bytes, available, hit.offset

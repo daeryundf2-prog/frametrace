@@ -14,6 +14,9 @@ pub(crate) fn api_capture_frame(request: &Request, state: &SharedState) -> Strin
         Ok(op) => op,
         Err(err) => return api_err(&err),
     };
+    if !state_lock(state).matches_binding(body_value(&request.body, "caseBinding").as_deref()) {
+        return api_err("케이스가 바뀌었습니다. 다시 불러오십시오.");
+    }
     let id = body_value(&request.body, "id").unwrap_or_default();
     if id.trim().is_empty() || id.len() > 512 || id.chars().any(char::is_control) {
         return api_err("증거 id가 올바르지 않습니다.");
@@ -78,7 +81,7 @@ pub(crate) fn api_capture_frame(request: &Request, state: &SharedState) -> Strin
     let logged = audit::append_chained_jsonl(
         &case_dir.join("evidence/logs/capture-log.jsonl"),
         &format!(
-            "{{\"event\":\"frame-capture\",\"record_id\":{},\"output\":{},\"sha256\":{},\"video_time_seconds\":{},\"video_time_clock\":{},\"unix\":{stamp}}}",
+            "{{\"event\":\"frame-capture\",\"record_id\":{},\"output\":{},\"sha256\":{},\"video_time_seconds\":{},\"video_time_clock\":{},\"captured_unix\":{stamp}}}",
             json_string(&id),
             json_string(&rel),
             json_string(&digest),
@@ -127,11 +130,18 @@ const KEPT_FINISHED_CLIP_JOBS: usize = 32;
 
 /// [`api_export_clip`] parameterised on the CLI executable (tests).
 pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: &Path) -> String {
-    // `busy` here is only a fast-path snapshot; the authoritative check is
-    // repeated under the registration lock below (finding 4).
-    let (case_dir, busy) = match open_case_and_busy(state) {
-        Ok(open) => open,
+    let binding = body_value(&request.body, "caseBinding");
+    let (_lease, case_dir) = match try_begin_write_op(state) {
+        Ok(pair) => pair,
         Err(err) => return api_err(&err),
+    };
+    // Registration below repeats the busy check under its own lock.
+    let busy = {
+        let guard = state_lock(state);
+        if !guard.matches_binding(binding.as_deref()) {
+            return api_err("케이스가 바뀌었습니다. 다시 불러오십시오.");
+        }
+        guard.busy.then(|| guard.busy_refusal(CLIP_BUSY_ERROR))
     };
     let id = body_value(&request.body, "id").unwrap_or_default();
     let start = body_value(&request.body, "start")
@@ -192,8 +202,35 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     let hash_source = body_value(&request.body, "hash_source").as_deref() == Some("true");
     // The range was marked on the review proxy (it begins at 0).
     let from_proxy = body_value(&request.body, "from_proxy").as_deref() == Some("true");
+    let source_version = match crate::video_export::resolve_video_source(&case_dir, &selector) {
+        Ok(source) => match crate::media_receipt::review_digest(&source) {
+            Ok(hash) => {
+                if binding.is_some() && id.starts_with("vid_") {
+                    let expected = body_value(&request.body, "path").unwrap_or_default();
+                    let indexed = audit::indexed_source_hash(&case_dir, &id, &source);
+                    let supplied = body_value(&request.body, "sha256");
+                    if source.to_str() != Some(expected.as_str())
+                        || [indexed, supplied]
+                            .iter()
+                            .flatten()
+                            .any(|h| h.len() == 64 && !hash.eq_ignore_ascii_case(h))
+                    {
+                        return api_err(
+                            "색인된 원본 경로 또는 해시가 바뀌었습니다. 다시 불러오십시오.",
+                        );
+                    }
+                }
+                hash
+            }
+            Err(err) => return api_err(&err),
+        },
+        Err(_) if binding.is_some() || case_dir.join("db/videos.jsonl").is_file() => {
+            return api_err("색인에서 원본을 확인할 수 없습니다.");
+        }
+        Err(_) => String::new(),
+    };
     let key = format!(
-        "{}\u{1f}{selector}\u{1f}{start:.3}\u{1f}{duration:.3}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}\u{1f}{from_proxy}",
+        "{source_version}:{}\u{1f}{selector}\u{1f}{start:.3}\u{1f}{duration:.3}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}\u{1f}{from_proxy}",
         case_dir.display(),
         exhibit.as_deref().unwrap_or_default()
     );
@@ -220,6 +257,9 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     // two different jobs never get the same not-yet-created output path.
     let job = {
         let mut guard = state_lock(state);
+        if !guard.matches_binding(binding.as_deref()) {
+            return api_err("케이스가 바뀌었습니다.");
+        }
         match admit_clip_job(&guard, &key, &case_dir) {
             ClipAdmission::New => {}
             ClipAdmission::Running(existing) => {
@@ -420,7 +460,10 @@ fn find_reusable_clip_job(state: &SharedState, key: &str) -> Option<ClipJob> {
         .collect();
     candidates.into_iter().find(|job| {
         job.state == "running"
-            || std::fs::metadata(&job.output).is_ok_and(|meta| Some(meta.len()) == job.size_bytes)
+            || (std::fs::metadata(&job.output).is_ok_and(|meta| Some(meta.len()) == job.size_bytes)
+                && job.sha256.as_deref().is_some_and(|expected| {
+                    audit::digest_file(&job.output).is_ok_and(|actual| actual == expected)
+                }))
     })
 }
 
@@ -2043,6 +2086,10 @@ pub(crate) fn export_one(
     let mut outcome = ExportOutcome::default();
     let id = field(item, "id");
     let path_text = field(item, "path");
+    if item["non_unicode_source"] == true {
+        outcome.skip_reason = "non-Unicode source path cannot be passed as display text".into();
+        return outcome;
+    }
     if path_text.is_empty() {
         outcome.skip_reason = "no-file(pre-recovery candidate)".to_string();
         return outcome;
@@ -2069,7 +2116,8 @@ pub(crate) fn export_one(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| field(item, "name"));
     let base_name = format!("{}__{}", export_safe_name(&id), export_safe_name(&filename));
-    match copy_hashed_unique(&canonical, export_dir, &base_name) {
+    let expected = field(item, "sha256");
+    match copy_checked(&canonical, export_dir, &base_name, Some(&expected)) {
         Ok(copy) => {
             outcome.exported = copy
                 .path
@@ -2101,10 +2149,11 @@ static EXPORT_PART_SEQ: AtomicUsize = AtomicUsize::new(0);
 /// `base_name[-N]` (no clobbering: the batch runs on parallel workers).
 /// Any failure removes the `.part`; the `Err` text is the item's skip
 /// reason (`copy-failed: …` / `hash-failed: …`).
-pub(crate) fn copy_hashed_unique(
+pub(crate) fn copy_checked(
     source: &Path,
     dir: &Path,
     base_name: &str,
+    expected: Option<&str>,
 ) -> Result<ExportCopy, String> {
     let mut reader =
         std::fs::File::open(source).map_err(|err| format!("copy-failed: open source: {err}"))?;
@@ -2141,6 +2190,15 @@ pub(crate) fn copy_hashed_unique(
             return Err(format!("hash-failed: {err}"));
         }
     };
+    if let Some(expected) =
+        expected.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        && !expected.eq_ignore_ascii_case(&sha256)
+    {
+        remove_part();
+        return Err(format!(
+            "source SHA-256 mismatch: copy={sha256} — 사본 제외"
+        ));
+    }
     let size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     let base = Path::new(base_name);
     let stem = base
@@ -2178,10 +2236,10 @@ pub(crate) fn copy_hashed_unique(
     Err("copy-failed: could not allocate a unique export filename".to_string())
 }
 
-/// [`copy_hashed_unique`] returning only the published path (tests).
+/// [`copy_checked`] returning only the published path (tests).
 #[cfg(test)]
 pub(crate) fn copy_unique(source: &Path, dir: &Path, base_name: &str) -> Result<PathBuf, String> {
-    copy_hashed_unique(source, dir, base_name).map(|copy| copy.path)
+    copy_checked(source, dir, base_name, None).map(|copy| copy.path)
 }
 
 /// C4: note file present while a selection export is being written.

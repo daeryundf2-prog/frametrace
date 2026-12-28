@@ -127,6 +127,15 @@ pub fn package_case_named(
     output_dir: Option<&Path>,
     package_name: Option<&str>,
 ) -> Result<PackageResult, String> {
+    package_with_review_warning(case_dir, output_dir, package_name, None)
+}
+
+pub(crate) fn package_with_review_warning(
+    case_dir: &Path,
+    output_dir: Option<&Path>,
+    package_name: Option<&str>,
+    review_warning: Option<String>,
+) -> Result<PackageResult, String> {
     if let Some(name) = package_name {
         if output_dir.is_some() {
             return Err("--package-name and --output cannot be combined".to_string());
@@ -181,7 +190,13 @@ pub fn package_case_named(
     // The default name was reserved by creating it; an explicit output
     // may exist only as an empty directory (checked below).
     let reserved_default = output_dir.is_none();
-    let result = package_case_into(case_dir, output_dir, &work_dir, created_unix);
+    let result = package_case_into(
+        case_dir,
+        output_dir,
+        &work_dir,
+        created_unix,
+        review_warning,
+    );
     let release_reservation = || {
         if reserved_default {
             crate::join::release_reservation(&final_dir, pid);
@@ -563,6 +578,7 @@ fn package_case_into(
     requested_output: Option<&Path>,
     work_dir: &Path,
     created_unix: u64,
+    review_warning: Option<String>,
 ) -> Result<PackageResult, String> {
     let mut context = PackageContext {
         redaction: package_redaction_mode(case_dir)?.then(|| PackageRedaction {
@@ -647,6 +663,7 @@ fn package_case_into(
         )?;
     }
     let (signoff_source, mut warnings) = copy_signoff(case_dir, &output_dir, &mut files)?;
+    warnings.extend(review_warning);
     context.excluded_evidence.sort();
     if !context.excluded_evidence.is_empty() {
         warnings.push(format!(
@@ -903,7 +920,7 @@ fn estimate_package_bytes(case_dir: &Path, output_dir: &Path) -> u64 {
             let Ok(metadata) = fs::symlink_metadata(&entry_path) else {
                 continue;
             };
-            if metadata.is_file() && is_report_file(rel) {
+            if metadata.is_file() && is_report_file(&entry_rel) {
                 *total = total.saturating_add(metadata.len());
             } else if metadata.is_dir() {
                 dir_bytes(&entry_path, &entry_rel, output_dir, total);
@@ -1064,7 +1081,13 @@ enum PackageSkip {
 /// card files like any other — so only FrameTrace's own nested package and
 /// unfinished writes are left out there, and never silently.
 fn package_skip(path: &Path, rel: &Path, output_dir: &Path) -> PackageSkip {
-    if path == output_dir {
+    if path == output_dir
+        || (rel.starts_with("review/thumbs")
+            && rel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".jpg.sha256")))
+    {
         return PackageSkip::Silent;
     }
     if evidence_copy_dirs().iter().any(|dir| rel.starts_with(dir)) {
@@ -1972,10 +1995,29 @@ fn collect_package_files(
         );
         return;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                out.push(
+                    CheckStatus::Fail,
+                    rel_manifest_path(rel),
+                    format!("cannot list entry: {e}"),
+                );
+                continue;
+            }
+        };
         let child = rel.join(entry.file_name());
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+        let file_type = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(e) => {
+                out.push(
+                    CheckStatus::Fail,
+                    rel_manifest_path(&child),
+                    format!("cannot determine type: {e}"),
+                );
+                continue;
+            }
         };
         if file_type.is_dir() {
             collect_package_files(root, &child, present, out);
@@ -4327,4 +4369,25 @@ mod tests {
             let _ = fs::remove_dir_all(dir);
         }
     }
+}
+
+#[test]
+fn thumbnail_receipts_are_local_only() {
+    for i in 0..30 {
+        let rel = PathBuf::from(format!("review/thumbs/vid_{i:06}.jpg.sha256"));
+        let out = Path::new("package");
+        assert!(matches!(package_skip(&rel, &rel, out), PackageSkip::Silent));
+        let thumb = rel.with_extension("");
+        assert!(matches!(package_skip(&thumb, &thumb, out), PackageSkip::No));
+        let real = Path::new("artifacts/Recovery").join(rel.file_name().unwrap());
+        assert!(matches!(package_skip(&real, &real, out), PackageSkip::No));
+    }
+}
+#[test]
+fn redo_package_estimate() {
+    let root = std::env::temp_dir().join(format!("ft-estimate-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("reports")).unwrap();
+    std::fs::write(root.join("reports/report.pdf"), vec![0; 10000]).unwrap();
+    assert!(estimate_package_bytes(&root, &root.join("out")) >= 10000);
+    std::fs::remove_dir_all(root).unwrap();
 }

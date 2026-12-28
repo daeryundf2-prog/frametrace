@@ -279,3 +279,33 @@ fn s7_a_same_size_swap_with_restored_mtime_is_not_served() {
     state_lock(&state).request_shutdown();
     let _ = std::fs::remove_dir_all(case);
 }
+
+#[test]
+fn verified_legacy_bundle_tracks_the_open_case() {
+    let case = temp_case("bundle-binding");
+    std::fs::create_dir_all(case.join("review")).unwrap();
+    let original = b"window.__FRAMETRACE_DATA__ = {manifest:{}};";
+    std::fs::write(case.join("review/data-bundle.js"), original).unwrap();
+    crate::util::generated_pages::record_generated_contents(
+        &case,
+        &[("review/data-bundle.js", original)],
+    )
+    .unwrap();
+    let state = bound(&case);
+    let port = start_server(&state);
+    for epoch in 1..=30 {
+        let binding = {
+            let mut guard = state_lock(&state);
+            guard.case_epoch = epoch;
+            guard.case_binding()
+        };
+        let (head, body) = split_response(&get(port, "/review/data-bundle.js"));
+        assert!(head.starts_with("HTTP/1.1 200"));
+        assert!(body.starts_with(original));
+        assert!(String::from_utf8_lossy(&body).contains(&binding));
+        assert!(head.contains("no-store"));
+        assert!(head.contains(&format!("Content-Length: {}", body.len())));
+    }
+    state_lock(&state).request_shutdown();
+    std::fs::remove_dir_all(case).unwrap();
+}

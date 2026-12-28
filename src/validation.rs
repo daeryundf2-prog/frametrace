@@ -207,7 +207,7 @@ fn match_line(line: &str, selector: &str) -> Option<PathBuf> {
     matches.then(|| output_path.map(PathBuf::from)).flatten()
 }
 
-fn validation_status(probe: &ProbeSummary) -> (&'static str, &'static str) {
+pub(crate) fn validation_status(probe: &ProbeSummary) -> (&'static str, &'static str) {
     if !probe.ok {
         return (
             "validation-failed",

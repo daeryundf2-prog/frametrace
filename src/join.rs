@@ -1406,6 +1406,22 @@ pub struct RecordedStart {
     pub source: &'static str,
 }
 
+impl RecordedStart {
+    fn instant(&self) -> (i64, u32) {
+        let mut nanos = 0;
+        if self.source == "creation_time"
+            && let Some(fraction) = self.text.trim().get(19..).and_then(|s| s.strip_prefix('.'))
+        {
+            let mut place = 100_000_000;
+            for digit in fraction.bytes().take_while(u8::is_ascii_digit).take(9) {
+                nanos += u32::from(digit - b'0') * place;
+                place /= 10;
+            }
+        }
+        (self.secs, nanos)
+    }
+}
+
 /// One selected source as the planner sees it.
 #[derive(Debug, Clone)]
 pub struct Segment {
@@ -2188,14 +2204,14 @@ pub fn build_plan(inputs: Vec<SegmentInput>, tolerance: f64) -> JoinPlan {
             .then_with(|| a.id.cmp(&b.id))
     };
     segments.sort_by(|a, b| match (&a.start, &b.start) {
-        (Some(x), Some(y)) => x.secs.cmp(&y.secs).then_with(|| by_name(a, b)),
+        (Some(x), Some(y)) => x.instant().cmp(&y.instant()).then_with(|| by_name(a, b)),
         _ => by_name(a, b),
     });
 
     if order_basis != OrderBasis::FilenameOrder {
-        let starts: Vec<(i64, String)> = segments
+        let starts: Vec<_> = segments
             .iter()
-            .filter_map(|s| s.start.as_ref().map(|t| (t.secs, s.id.clone())))
+            .filter_map(|s| s.start.as_ref().map(|t| (t.instant(), s.id.clone())))
             .collect();
         let same: Vec<String> = tally(&starts)
             .into_iter()
@@ -2554,9 +2570,11 @@ pub fn build_plan(inputs: Vec<SegmentInput>, tolerance: f64) -> JoinPlan {
     let mut junctions = Vec::new();
     for (index, pair) in segments.windows(2).enumerate() {
         let delta = match (&pair[0].start, &pair[1].start) {
-            (Some(a), Some(b)) if pair[0].probe.duration_seconds.is_some() => {
-                Some(b.secs as f64 - (a.secs as f64 + pair[0].duration()))
-            }
+            (Some(a), Some(b)) if pair[0].probe.duration_seconds.is_some() => Some(
+                (b.secs - a.secs) as f64
+                    + (f64::from(b.instant().1) - f64::from(a.instant().1)) / 1e9
+                    - pair[0].duration(),
+            ),
             _ => None,
         };
         let kind = delta
@@ -2633,7 +2651,7 @@ fn compute_plan_id(plan: &JoinPlan, not_indexed: &[(String, String)]) -> String 
                 "audio": s.probe.audio.iter().map(|a| json!([a.codec, a.sample_rate, a.channels, a.profile, a.extradata_hash])).collect::<Vec<_>>(),
                 "other_streams": s.probe.other_streams,
                 "video_streams": s.probe.video_streams,
-                "start": s.start.as_ref().map(|t| json!([t.secs, t.source])),
+                "start": s.start.as_ref().map(|t| json!([t.instant(), t.source])),
             })
         })
         .collect::<Vec<_>>();
@@ -4309,6 +4327,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn redo_fractional_join() {
+        let mut a = seg("vid_1", "a.mp4", 0.4);
+        let mut b = seg("vid_2", "b.mp4", 0.4);
+        for (seg, digit) in [(&mut a, 7), (&mut b, 2)] {
+            let text = format!("2025-01-01T00:00:00.{digit}Z");
+            seg.creation = Some(RecordedStart {
+                secs: crate::timeline::parse_creation_time_unix(&text).unwrap() as i64,
+                text,
+                source: "creation_time",
+            });
+        }
+        let plan = plan_of(vec![a, b]);
+        assert_eq!(plan.ids(), vec!["vid_2", "vid_1"]);
+        assert!(!plan.blocking.iter().any(|issue| issue.code == "same-start"));
+        assert!((plan.junctions[0].delta_seconds.unwrap() - 0.1).abs() < 1e-8);
+    }
     #[test]
     fn creation_time_basis_and_mixed_fallback() {
         let mut a = seg("vid_1", "a.mp4", 10.0);

@@ -2,7 +2,6 @@ use crate::carve::CarveOptions;
 use crate::e01::E01Options;
 use crate::model::ScanOptions;
 use crate::tsk::{TskInspectOptions, TskRecoverOptions};
-use crate::util::read_to_string;
 use crate::validation::ValidationOptions;
 use std::env;
 use std::path::Path;
@@ -178,34 +177,17 @@ fn outcomes_json(outcomes: &[BatchOutcome]) -> String {
 /// keeps each inode's original path (with recorder timestamps and channels).
 /// Pass the newest listing to the viewer so recovered rows can show original
 /// names and recording times.
-fn latest_fls_entries_jsonl(case_dir: &Path) -> String {
-    let entries_dir = case_dir.join("db/filesystem");
-    let Ok(entries) = std::fs::read_dir(&entries_dir) else {
-        return String::new();
-    };
-    let best = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("tsk-files-") && name.ends_with(".jsonl"))
-        })
-        .max();
-    let Some(path) = best else {
-        return String::new();
-    };
-    let mut text = read_to_string(&path).unwrap_or_default();
+fn latest_fls_entries_jsonl(case_dir: &Path) -> Result<String, String> {
+    let mut text = crate::lazy_extract::viewer_listing(case_dir)?;
     // The deleted-video triage rows ride along (kind "recovery-candidate");
     // the viewer splits them out.
-    let candidates = crate::recovery_scan::latest_candidates_jsonl(case_dir);
-    if !candidates.is_empty() {
+    for row in crate::recovery_scan::viewer_candidates(case_dir) {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&candidates);
+        text.push_str(&row.to_string());
     }
-    text
+    Ok(text)
 }
 
 #[cfg(test)]

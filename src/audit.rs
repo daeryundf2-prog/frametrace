@@ -1054,17 +1054,74 @@ fn read_lane_rows_inner(
     let Some(text) = read_log_locked(path)? else {
         return Ok(LaneRows::absent(requirement, key_error));
     };
+    read_lane_rows_text(path, &text, keys, key_error, lane_location(path))
+}
+
+// Proxy lookups repeat on every viewer load. Share the verified rows only
+// for byte-identical logs, with the same case binding and verification
+// policy. Never cache a failed verification or a repair referencing files.
+pub(crate) fn read_lane_rows_cached(path: &Path) -> Result<std::sync::Arc<LaneRows>, String> {
+    use std::sync::{Arc, Mutex};
+    struct Last {
+        text: String,
+        path: PathBuf,
+        location: LaneLocation,
+        policy: String,
+        rows: Arc<LaneRows>,
+    }
+    static LAST: Mutex<Option<Last>> = Mutex::new(None);
+    let keys = crate::audit_key::verification_keys()?;
+    let Some(text) = read_log_locked(path)? else {
+        return Ok(Arc::new(LaneRows::absent(trust_policy(&keys), None)));
+    };
+    let location = lane_location(path);
+    let policy = crate::audit_key::key_set_fingerprint(&keys);
+    if let Some(hit) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && hit.path == path
+        && hit.location == location
+        && hit.policy == policy
+        && hit.text == text
+    {
+        return Ok(hit.rows.clone());
+    }
+    let rows = Arc::new(read_lane_rows_text(
+        path,
+        &text,
+        &keys,
+        None,
+        location.clone(),
+    )?);
+    if rows.failure.is_none() && rows.repairs.is_empty() && text.len() <= 16 * 1024 * 1024 {
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Last {
+            text,
+            path: path.to_owned(),
+            location,
+            policy,
+            rows: rows.clone(),
+        });
+    }
+    Ok(rows)
+}
+
+fn read_lane_rows_text(
+    path: &Path,
+    text: &str,
+    keys: &[AuditKey],
+    key_error: Option<String>,
+    location: LaneLocation,
+) -> Result<LaneRows, String> {
+    let forced = key_error.is_some();
     let source = path.display().to_string();
-    let body = text.strip_suffix('\n').unwrap_or(&text);
+    let body = text.strip_suffix('\n').unwrap_or(text);
     let lines: Vec<&str> = if text.is_empty() {
         Vec::new()
     } else {
         body.split('\n').collect()
     };
-    let (mut verification, mut failure) = match verify_chained_jsonl_text(&text, &source, keys) {
+    let (mut verification, mut failure) = match verify_chained_jsonl_text(text, &source, keys) {
         Ok(verification) => (verification, None),
         Err(err) => {
-            let (count, bytes) = verified_prefix(&text, keys);
+            let (count, bytes) = verified_prefix(text, keys);
             let prefix = verify_chained_jsonl_text(&text[..bytes], &source, keys)
                 .map_err(|err| format!("audit lane {source}: verified prefix: {err}"))?;
             debug_assert_eq!(prefix.entries, count);
@@ -1076,7 +1133,6 @@ fn read_lane_rows_inner(
     }
     // R9-I11 / R10 P6: where the lane sits, and each authenticated entry's
     // binding checked against it.
-    let location = lane_location(path);
     let binding = location.binding.as_ref();
     let (outcome, verified) = check_lane_bindings(&lines, &verification, binding);
     if let Some(err) = outcome.elsewhere {
@@ -1201,7 +1257,7 @@ pub struct LaneBinding {
 }
 
 /// R10 P6: a lane's binding plus why its location could not be confirmed.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaneLocation {
     pub binding: Option<LaneBinding>,
     /// A reparse point (junction / symbolic link) on the lane path under

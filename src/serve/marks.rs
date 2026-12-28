@@ -24,8 +24,17 @@ const APPLIED_MARKER_EXTENSION: &str = "applied";
 /// queued; a folder that cannot be listed is an error, never an empty queue.
 fn pending_marks_files(case_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = queued_files(case_dir)?;
-    files.retain(|path| !applied_marker(path).exists());
-    Ok(files)
+    let mut pending = Vec::new();
+    for path in files.drain(..) {
+        let marker = applied_marker(&path);
+        if !marker
+            .try_exists()
+            .map_err(|err| format!("{}: {err}", marker.display()))?
+        {
+            pending.push(path);
+        }
+    }
+    Ok(pending)
 }
 
 /// Every queued body on disk, applied ones another program still holds
@@ -42,14 +51,22 @@ fn queued_files(case_dir: &Path) -> Result<Vec<PathBuf>, String> {
             ));
         }
     };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        // R4-B10: a zero-length file is a name claim whose write never
-        // finished (crash between claim and rename) — it holds no marks.
-        .filter(|entry| entry.metadata().is_ok_and(|meta| meta.len() > 0))
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
-        .collect();
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let meta = path
+            .symlink_metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("invalid pending file {}", path.display()));
+        }
+        if meta.len() > 0 {
+            files.push(path);
+        }
+    }
     files.sort();
     Ok(files)
 }
@@ -99,6 +116,14 @@ pub(crate) fn claim_queue_file(dir: &Path) -> std::io::Result<PathBuf> {
 
 /// Number of queued (accepted but not yet applied) marks imports; `None`
 /// when the queue cannot be listed.
+pub(crate) fn checked_review_queue(case_dir: &Path) -> Result<(usize, usize), String> {
+    validate_conflicts(case_dir)?;
+    Ok((
+        pending_marks_files(case_dir)?.len(),
+        unresolved_queue_conflict_count(case_dir)?,
+    ))
+}
+
 pub(crate) fn pending_marks_count(case_dir: &Path) -> Option<usize> {
     pending_marks_files(case_dir).ok().map(|files| files.len())
 }
@@ -277,7 +302,9 @@ fn replay_conflict_journal_seq(text: &str) -> (Vec<OpenQueueConflict>, u64) {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line.trim_start_matches('\u{feff}')).ok()
+        })
         .collect();
     let (seqs, high) = journal_line_seqs(&values);
     // One slot per open run; a resolved id's slot is emptied and a later
@@ -351,6 +378,49 @@ fn read_conflict_journal(case_dir: &Path) -> Result<Vec<u8>, String> {
     }
 }
 
+// A torn append must not hide earlier conflicts from the resolution UI.
+// Reports and sealing need complete coverage, even after known ids are resolved.
+fn validate_conflicts(case_dir: &Path) -> Result<(), String> {
+    let path = pending_mark_conflicts_path(case_dir);
+    validate_journal_rows(&path, &read_conflict_journal(case_dir)?)?;
+    let archive = case_dir.join(MARK_CONFLICTS_ARCHIVE_FILE);
+    match std::fs::read(&archive) {
+        Ok(bytes) => validate_journal_rows(&archive, &bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", archive.display())),
+    }
+}
+
+fn validate_journal_rows(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    for (i, line) in bytes.split(|&b| b == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+        let row: serde_json::Value = serde_json::from_slice(line)
+            .map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
+        if !row["id"].is_string() && !row["resolved"].is_string() && !row["seq_high"].is_u64() {
+            if !row.is_object()
+                || ["id", "resolved", "seq_high"]
+                    .iter()
+                    .any(|key| row.get(key).is_some())
+            {
+                return Err(format!(
+                    "{}:{}: invalid conflict entry",
+                    path.display(),
+                    i + 1
+                ));
+            }
+            eprintln!(
+                "warning: {}:{}: unknown conflict journal entry preserved",
+                path.display(),
+                i + 1
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Unresolved queue conflicts: distinct ids whose last journal entry is a
 /// conflict (not a `resolved` line), in first-seen order. Cached per
 /// journal file size + mtime (R4-B3).
@@ -376,7 +446,7 @@ fn open_queue_conflicts(case_dir: &Path) -> Result<Arc<Vec<OpenQueueConflict>>, 
         return Ok(Arc::clone(hit));
     }
     let bytes = read_conflict_journal(case_dir)?;
-    // Lossy per line: a cut multi-byte character spoils its own line only.
+
     let text = String::from_utf8_lossy(&bytes);
     CONFLICT_JOURNAL_PARSES.with(|count| count.set(count.get() + 1));
     let open = Arc::new(replay_conflict_journal(&text));
@@ -415,11 +485,11 @@ pub(crate) fn compact_conflict_journal(case_dir: &Path) -> Result<(usize, usize)
     use std::collections::HashMap;
     let path = pending_mark_conflicts_path(case_dir);
     let bytes = read_conflict_journal(case_dir)?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = std::str::from_utf8(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let parsed: Vec<Option<serde_json::Value>> = lines
         .iter()
-        .map(|l| serde_json::from_str(l.trim()).ok())
+        .map(|l| serde_json::from_str(l.trim().trim_start_matches('\u{feff}')).ok())
         .collect();
     // R5-S11: kept lines keep their sequence numbers (stamped in when they
     // had none), and the high-water mark survives as a `seq_high` line.
@@ -519,7 +589,11 @@ pub(crate) fn page_after(query: &str) -> Option<u64> {
 /// Number of unresolved queue conflicts (distinct ids). `/api/finalize`
 /// refuses while it is above zero or unknown.
 pub(crate) fn unresolved_queue_conflict_count(case_dir: &Path) -> Result<usize, String> {
-    Ok(open_queue_conflicts(case_dir)?.len())
+    let count = open_queue_conflicts(case_dir)?.len();
+    if count == 0 {
+        validate_conflicts(case_dir)?;
+    }
+    Ok(count)
 }
 
 /// `/api/status.mark_conflicts`: `{count, ids}` with at most 50 ids, plus

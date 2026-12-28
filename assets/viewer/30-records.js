@@ -3,13 +3,16 @@ const videos = Array.isArray(scan.videos) ? scan.videos : [];
 // The deleted-video triage rows (src/recovery_scan.rs) ride in flsEntries
 // with kind "recovery-candidate"; the filesystem listing is the rest.
 const RECOVERY_ROW_KIND = "recovery-candidate";
-const flsListing = (DATA.flsEntries || []).filter(entry => entry && entry.kind !== RECOVERY_ROW_KIND);
+const flsListing = (DATA.flsEntries || []).filter(entry => entry &&
+  entry.kind !== RECOVERY_ROW_KIND && entry.kind !== "listing-origin" && entry.kind !== "recovery-warning");
 const recoveryRows = (DATA.flsEntries || []).filter(entry => entry && entry.kind === RECOVERY_ROW_KIND);
-const flsEntryByInode = new Map();
-flsListing.forEach(entry => {
-  if (entry.inode != null) flsEntryByInode.set(String(entry.inode), entry);
-});
-
+const listingOrigin = (DATA.flsEntries || []).find(row => row?.kind === "listing-origin");
+const listedNames = new Map();
+for (const row of flsListing) {
+  if (row.inode == null || !row.path) continue;
+  const id = String(row.inode);
+  listedNames.set(id, listedNames.has(id) ? "" : row.path);
+}
 const TIME_PATTERNS = [
   // Dashcam style: 20260916-13h41m15s / 2026_09_16 13h41m15s
   { re: /(20\d{2})[_.\-]?(0[1-9]|1[0-2])[_.\-]?(0[1-9]|[12]\d|3[01])[ T_\-]+([01]\d|2[0-3])h([0-5]\d)m([0-5]\d)s/i, hasTime: true },
@@ -41,12 +44,21 @@ function parseTimeFromName(name) {
   return null;
 }
 
+function validDeviceDay(day) {
+  const ms = Date.parse(day + "T00:00:00Z");
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
+}
+function recordingNameTime(name) {
+  const parsed = parseTimeFromName(name);
+  return parsed && validDeviceDay(parsed.date) ? parsed : null;
+}
+
 // Footage found without a directory entry of its own (record.fragment) has no
 // recorded name, time or camera: a name it carries is another file's.
 function recordingTimeFor(record) {
   if (record.fragment) return null;
   for (const candidate of [record.originalPath, record.name, record.path]) {
-    const parsed = parseTimeFromName(candidate);
+    const parsed = recordingNameTime(candidate);
     if (parsed) return parsed;
   }
   if (record.kind === "video" && record.modifiedUnix) {
@@ -104,9 +116,9 @@ function channelFor(record) {
 // named after the channels (Front/ and Rear/). The tokens are stripped to form
 // a shared key — `20240101_1200_F.mp4` and `20240101_1200_R.mp4` pair.
 function pairKeyOf(record) {
-  const p = String(record.originalPath || record.name || "").replace(/\\/g, "/");
-  const dir = p.split("/").slice(0, -1).map(part => part.normalize("NFC").toLowerCase())
-    .map(part => /^(front|rear|interior|inside|전방|후방|후면|실내|f|r|i)$/.test(part) ? "*" : part).join("/");
+  const p = String(record.originalPath || record.path || record.name || "").replace(/\\/g, "/");
+  const dir = p.split("/").slice(0, -1).map(part => part.normalize("NFC"))
+    .map(part => /^(front|rear|interior|inside|전방|후방|후면|실내|f|r|i)$/i.test(part) ? "*" : part).join("/");
   let base = (p.split("/").pop() || "").replace(/\.[^.]*$/, "").toLowerCase();
   base = base
     .normalize("NFC")
@@ -114,7 +126,7 @@ function pairKeyOf(record) {
     .replace(/front|rear|interior|inside|전방|후방|후면|실내|내부/g, "")
     .replace(/[_\-. ][frib](?=$|[_\-. ])/g, "")
     .replace(/^[ _\-.]+|[ _\-.]+$/g, "");
-  return base ? `${dir}|${base}` : "";
+  return base ? JSON.stringify([record.imagePath || "", record.offset ?? "", dir, base]) : "";
 }
 
 // PERF-06: pair key and channel code are derived from immutable record
@@ -140,16 +152,18 @@ function matesOf(record) {
 // others. A suppress flag stops echo loops, and a drift poll re-locks
 // panes that wander (>0.3s) without a user event (decoder jitter,
 // background tab throttling).
-function wireDualSync(videos) {
+function wireDualSync(videos, items) {
   const list = Array.from(videos);
   if (list.length < 2) return;
+  const origins = new Map(list.map((v,i) => [v, playerOrigin(items[i])]));
+  const aligned = (src, dest) => Math.max(0, src.currentTime - origins.get(src)) + origins.get(dest);
   let suppress = false;
   const release = () => setTimeout(() => { suppress = false; }, 250);
   list.forEach(src => {
     src.addEventListener("play", () => {
       if (suppress) return;
       suppress = true;
-      list.forEach(v => { if (v !== src) { v.currentTime = src.currentTime; v.play().catch(() => {}); } });
+      list.forEach(v => { if (v !== src) { v.currentTime = aligned(src, v); v.play().catch(() => {}); } });
       release();
     });
     src.addEventListener("pause", () => {
@@ -161,7 +175,7 @@ function wireDualSync(videos) {
     src.addEventListener("seeked", () => {
       if (suppress) return;
       suppress = true;
-      list.forEach(v => { if (v !== src) v.currentTime = src.currentTime; });
+      list.forEach(v => { if (v !== src) v.currentTime = aligned(src, v); });
       release();
     });
     src.addEventListener("ratechange", () => {
@@ -175,8 +189,8 @@ function wireDualSync(videos) {
     if (!list[0].isConnected) { clearInterval(drift); return; }
     const driver = list.find(v => !v.paused) || list[0];
     list.forEach(v => {
-      if (v !== driver && Math.abs(v.currentTime - driver.currentTime) > 0.3) {
-        v.currentTime = driver.currentTime;
+      if (v !== driver && Math.abs(v.currentTime - aligned(driver, v)) > 0.3) {
+        v.currentTime = aligned(driver, v);
       }
     });
   }, 500);
@@ -198,16 +212,10 @@ function originalNameFor(record) {
 }
 
 function originalPathFor(record) {
-  if (record.inode && flsEntryByInode.has(String(record.inode))) {
-    return flsEntryByInode.get(String(record.inode)).path || "";
-  }
-  // Recovered outputs are named inode_<num>.bin; map that back to the
-  // original path recorded by inspect-image.
-  const match = String(record.name || "").match(/inode_(\d+)/);
-  if (match && flsEntryByInode.has(match[1])) {
-    return flsEntryByInode.get(match[1]).path || "";
-  }
-  return "";
+  if (record.originalPath) return record.originalPath;
+  if (record.kind !== "filesystem" || !listingOrigin?.image_path ||
+      record.imagePath !== listingOrigin.image_path || record.offset !== listingOrigin.partition_offset) return "";
+  return listedNames.get(String(record.inode)) || "";
 }
 
 function fmtUnix(value) {
@@ -261,7 +269,7 @@ function recTimeText(record, opts) {
 function normalizePath(value) {
   let text = String(value || "");
   if (text.slice(0, 4).toLowerCase() === EXT_PREFIX) text = text.slice(4);
-  return text.split(BS).join("/").toLowerCase();
+  return text.split(BS).join("/");
 }
 
 // Carve/recovery logs can carry paths relative to the case dir or its
@@ -327,7 +335,11 @@ function extOfPath(path) {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
+function isJpeg(record) {
+  return /^(jpg|jpeg)$/i.test(record.ext || extOfPath(record.path)) || record.parser === "jpeg";
+}
 function needsProxy(record) {
+  if (isJpeg(record)) return "";
   const ext = record.ext || "";
   if (PROPRIETARY_EXTS.includes(ext)) return "proprietary extension ." + ext;
   if (record.probeOk === false) return "ffprobe parse failed — proprietary or corrupt container";
@@ -353,9 +365,10 @@ function sanitizeSelector(value) {
 }
 
 function proxyPathFor(record) {
+  if (isJpeg(record)) return "";
   // The case's listing names the newest proxy; one this browser remembers
   // may have been made again since.
-  return record.proxyPath || state.proxies?.[record.id] || "";
+  return record.proxyPath || "";
 }
 
 // When the viewer is served by the local examiner workstation (http://127.0.0.1),
@@ -367,6 +380,7 @@ function playsProxy(record) {
   return !!proxyPathFor(record) && (!!state.proxies?.[record.id] || !!needsProxy(record));
 }
 function mediaSrcFor(record) {
+  if (record.rawName) return "";
   const proxy = proxyPathFor(record);
   const unplayable = needsProxy(record);
   const preferProxy = playsProxy(record);
@@ -870,9 +884,13 @@ function parseRate(value) {
 function videoFps(video) {
   return parseRate(video.fps) || streamRate(video, "avg_frame_rate") || streamRate(video, "r_frame_rate");
 }
-function streamRate(video, key) {
+function rawProbe(video) {
   let probe = video.ffprobe;
   if (typeof probe === "string") { try { probe = JSON.parse(probe); } catch { probe = null; } }
+  return probe;
+}
+function streamRate(video, key) {
+  const probe = rawProbe(video);
   const stream = (probe && Array.isArray(probe.streams) ? probe.streams : []).find(st => st && st.codec_type === "video");
   return stream ? parseRate(stream[key]) : undefined;
 }
@@ -934,6 +952,19 @@ function validationFlagRows(list, keyOf, usable) {
   }
   return out;
 }
+function fitsUnhashed(item, video) {
+  // No index hash to compare: any fact that contradicts the validation unbinds it.
+  if (/^vid_/.test(item.selector || "") && item.selector !== video.id) return false;
+  if (video.modified_unix > item.validated_unix && !(video.modified_unix > scan.scanned_unix)) return false;
+  if (Number.isFinite(video.duration_seconds) && Number.isFinite(item.duration_seconds) && Math.abs(video.duration_seconds - item.duration_seconds) > 0.1) return false;
+  return !(video.video_codec && item.video_codec && video.video_codec !== item.video_codec);
+}
+function boundValidation(path, hash, video = null) {
+  const item = validationsByPath.get(normalizePath(path));
+  if (!item || !/^[0-9a-f]{64}$/i.test(item.target_sha256 || "")) return null;
+  if (!hash) return video && fitsUnhashed(item, video) ? item : null;
+  return String(item.target_sha256).toLowerCase() === String(hash).toLowerCase() ? item : null;
+}
 const validationFlagsByPath = validationFlagRows(validationLog, item => normalizePath(item.target_path), validationsByPath);
 // Allocated (not deleted) videos copied out of the image log an
 // extract-inode event (a recover-inode one in cases made before that split),
@@ -944,7 +975,10 @@ const EXTRACTED_OUTPUT_RE = /(^|[\\/])artifacts[\\/]extracted[\\/]/i;
 // A triage candidate read out for playback/export logs its own recovery
 // event; it stays one record (the candidate, so marks keep their id) that
 // takes the read's hash and size, not a second "filesystem" record.
-const recoveryPreviewKeys = new Set(recoveryRows.map(row => normalizePath(absolutizeArtifactPath(row.preview_path))));
+function recoveryKey(path) {
+  return normalizePath(path).replace(/^.*[\\/]artifacts[\\/]recovery[\\/]/i, "artifacts/recovery/");
+}
+const recoveryPreviewKeys = new Set(recoveryRows.map(row => recoveryKey(absolutizeArtifactPath(row.preview_path))));
 const recoveryReadByKey = new Map();
 const extractedShaByKey = new Map();
 filesystemLog.forEach(item => {
@@ -952,12 +986,12 @@ filesystemLog.forEach(item => {
   // path: the rebuild (repair-video) is that candidate's read.
   if (!item || !item.output_path || (item.event !== "recover-inode" && item.event !== "extract-inode" && item.event !== "recover-unallocated" && item.event !== "recover-fat-entry" && item.event !== "repair-video")) return;
   const key = normalizePath(item.output_path);
-  if (recoveryPreviewKeys.has(key)) recoveryReadByKey.set(key, item);
+  if (recoveryPreviewKeys.has(recoveryKey(key))) recoveryReadByKey.set(recoveryKey(key), item);
   else if (EXTRACTED_OUTPUT_RE.test(String(item.output_path)) && item.sha256) extractedShaByKey.set(key, item.sha256);
 });
 const recoveredFilesystemLog = currentLogEntries(
-  filesystemLog.filter(item => item && item.event === "recover-inode" && item.output_path && !EXTRACTED_OUTPUT_RE.test(String(item.output_path)) && !recoveryPreviewKeys.has(normalizePath(item.output_path))),
-  item => `${item.partition_offset ?? 0}:${item.inode || normalizePath(item.output_path)}`,
+  filesystemLog.filter(item => item && item.event === "recover-inode" && item.output_path && !EXTRACTED_OUTPUT_RE.test(String(item.output_path)) && !recoveryPreviewKeys.has(recoveryKey(item.output_path))),
+  item => JSON.stringify([item.image_path || item.output_path, item.partition_offset ?? 0, item.inode || item.output_path]),
   logChains && logChains.filesystemLog, filesystemLog);
 // Case-level warnings recorded on inspection events (e.g. a truncated
 // fls listing means the deleted-file list is incomplete) — the reviewer
@@ -965,6 +999,9 @@ const recoveredFilesystemLog = currentLogEntries(
 const inspectionWarnings = filesystemLog
   .filter(item => item.event === "inspect-image-filesystem" && Array.isArray(item.warnings) && item.warnings.length)
   .flatMap(item => item.warnings);
+for (const entry of DATA.flsEntries || []) {
+  if (entry?.kind === "recovery-warning") inspectionWarnings.push(entry.message);
+}
 
 // Lossless joins (artifacts/joined/join-log.jsonl, docs/PLAN_PHASE2_JOIN_AUDIO
 // §1.5/§1.8): one derived record per output file; a later entry for the same
@@ -1149,8 +1186,8 @@ function recoveryName(row) {
 function recoveryRecord(row) {
   const path = absolutizeArtifactPath(row.preview_path);
   const key = normalizePath(path);
-  const read = recoveryReadByKey.get(key) || null;
-  const validation = validationsByPath.get(key);
+  const read = recoveryReadByKey.get(recoveryKey(key)) || null;
+  const validation = boundValidation(path, read?.sha256);
   const st = recordStatusOf(read, validation, untrustedValidationsByPath.get(key), "candidate-unvalidated");
   const entry = isDeletedEntry(row);
   return {
@@ -1194,7 +1231,7 @@ function recoveryRecord(row) {
 function repairedRecord(item) {
   const path = absolutizeArtifactPath(item.output_path);
   const key = normalizePath(path);
-  const validation = validationsByPath.get(key);
+  const validation = boundValidation(path, item.sha256);
   const st = recordStatusOf(item, validation, untrustedValidationsByPath.get(key), "derived");
   const name = path.split(/[\\\/]/).pop() || String(item.output_path);
   const sourceName = String(item.source_path || "").split(/[\\\/]/).pop();
@@ -1225,38 +1262,44 @@ function repairedRecord(item) {
     validationFlags: validationFlagsByPath.get(key) || []
   };
 }
-const repairLog = filesystemLog.filter(item => item && item.event === "repair-video" && item.output_path && !recoveryPreviewKeys.has(normalizePath(item.output_path)));
+const repairLog = filesystemLog.filter(item => item && item.event === "repair-video" && item.output_path && !recoveryPreviewKeys.has(recoveryKey(item.output_path)));
 const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null).map(row => String(row.inode)));
 
 const records = [
   ...videos.map(video => {
-    const validation = validationsByPath.get(normalizePath(video.source_path));
-    const st = recordStatusOf(null, validation, untrustedValidationsByPath.get(normalizePath(video.source_path)), video.ffprobe_ok ? "ffprobe-confirmed" : "candidate-unvalidated");
+    // A display spelling of a non-Unicode name may name a different file.
+    const rawName = !!video.source_path_raw_hex;
+    const knownHash = video.sha256 || (!rawName && extractedShaByKey.get(normalizePath(video.source_path)));
+    const validation = rawName ? null : boundValidation(video.source_path, knownHash, video);
+    const needsCheck = !validation && validationsByPath.has(normalizePath(video.source_path));
+    const st = recordStatusOf(null, validation, untrustedValidationsByPath.get(normalizePath(video.source_path)), !needsCheck && video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
     return {
       id: video.id,
       kind: "video",
       name: video.relative_path || video.id,
-      path: video.source_path,
-      fileUrl: video.file_url,
+      path: rawName ? "" : video.source_path,
+      fileUrl: rawName ? "" : video.file_url,
+      rawName,
       parser: video.source_profile?.parser || "-",
       vendor: video.source_profile?.vendor || "-",
       status: st.status,
       statusTrust: st.trust,
       statusNewer: !!st.newer,
       statusNote: st.note || "",
-      sha256: validation?.target_sha256 || video.sha256 || extractedShaByKey.get(normalizePath(video.source_path)) || video.hash_status || "-",
+      sha256: knownHash || video.hash_status || "-",
       duration: validation?.duration_seconds ?? video.duration_seconds,
       codec: validation?.video_codec || video.video_codec || "-",
-      audioCodec: video.audio_codec || "",
+      audioCodec: validation?.ffprobe_ok ? validation.audio_codec || "" : video.audio_codec || "",
       ext: video.extension || extOfPath(video.relative_path || video.source_path),
       container: video.format_name || "",
-      probeOk: video.ffprobe_ok ?? validation?.ffprobe_ok,
+      probeOk: validation?.ffprobe_ok ?? video.ffprobe_ok,
       size: video.size_bytes,
-      note: validation?.validation_note || video.source_profile?.recommended_action || "-",
+      note: needsCheck ? "현재 파일과 검증 해시가 일치하지 않습니다. 재검증 필요" : validation?.validation_note || video.source_profile?.recommended_action || "-",
       indexStatus: video.index_status || "active",
       modifiedUnix: video.modified_unix,
       inode: video.inode,
       fps: videoFps(video),
+      sourceStart: Number(rawProbe(video)?.format?.start_time),
       tickRate: streamRate(video, "r_frame_rate"),
       serverProxy: serverProxyOf(video),
       validation,
@@ -1264,7 +1307,7 @@ const records = [
     };
   }),
   ...carveLog.map(item => {
-    const validation = validationsByPath.get(normalizePath(item.output_path));
+    const validation = boundValidation(item.output_path, item.sha256);
     const st = recordStatusOf(item, validation, untrustedValidationsByPath.get(normalizePath(item.output_path)), item.validation_status || "candidate-unvalidated");
     return {
       id: item.id || item.output_path,
@@ -1330,11 +1373,11 @@ const records = [
       };
     }),
   ...recoveredFilesystemLog.map(item => {
-    const original = item.inode && flsEntryByInode.get(String(item.inode));
-    const validation = validationsByPath.get(normalizePath(item.output_path));
+
+    const validation = boundValidation(item.output_path, item.sha256);
     const st = recordStatusOf(item, validation, untrustedValidationsByPath.get(normalizePath(item.output_path)), item.validation_status || "candidate-unvalidated");
     return {
-      id: `inode:${item.partition_offset ?? 0}:${item.inode || item.output_path}`,
+      id: item.candidate_id || `inode:${item.partition_offset ?? 0}:${item.inode || item.output_path}`,
       kind: "filesystem",
       name: item.output_path ? item.output_path.split(/[\\\/]/).pop() : item.inode,
       path: absolutizeArtifactPath(item.output_path),
@@ -1355,7 +1398,8 @@ const records = [
       note: validation?.validation_note || "Recovered inode output; validate before final reporting.",
       offset: item.partition_offset,
       inode: item.inode,
-      originalPath: original?.path || "",
+      originalPath: item.original_path || item.card_path || "",
+      imagePath: item.image_path,
       warnings: Array.isArray(item.warnings) ? item.warnings : [],
       indexStatus: "active",
       serverProxy: serverProxyOf(item),
@@ -1412,6 +1456,27 @@ const records = [
     };
   })
 ];
+
+// Preserve the examiner's original id even when a source was replaced,
+// another image was inspected or a recovery snapshot is incomplete.
+{
+  const present = new Set(records.map(r => r.id));
+  function historical(id, old) {
+    if (!id || present.has(id)) return;
+    present.add(id);
+    const reason = old ? "교체된 원본의 이전 기록" : "현재 목록에서 찾을 수 없는 판독 기록";
+    records.push({ id, kind: "history", name: old?.relative_path || id, path: "", fileUrl: "",
+      originalPath: old?.source_path || "", status: "candidate-unvalidated", indexStatus: "stale",
+      sha256: old?.sha256 || "-", size: old?.size_bytes, duration: old?.duration_seconds,
+      codec: old?.video_codec || "-", note: reason, warnings: [reason], validation: null });
+    inspectionWarnings.push(reason + " · " + id);
+  }
+  for (const video of videos) {
+    if (Array.isArray(video.previous_versions)) for (const old of video.previous_versions) historical(old?.id, old);
+  }
+  for (const mark of DATA.annotations?.marks || []) historical(annotationMarkId(mark));
+  for (const entry of DATA.annotations?.tags || []) historical(entry.id);
+}
 
 // A recovered/carved record whose bytes hash like an earlier record (a live
 // video, or another candidate) is the same video: flagged, never hidden.
@@ -1481,7 +1546,13 @@ records.forEach(record => {
   record.thumb = DATA.thumbs?.[record.id] || null;
   // Artifact filenames sanitize record ids (inode:<off>:<ino> →
   // inode_<off>_<ino>) — mirror the same mapping for the lookup.
-  record.dfl = DATA.deepfake?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
+  const report = DATA.deepfake?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
+  const historical = report?.frametrace_legacy === true && report.frametrace_target_sha256 == null;
+  record.dfl = report && report.frametrace_target_path === record.path &&
+    (historical || (/^[0-9a-f]{64}$/i.test(report.frametrace_target_sha256 || "") &&
+    (!record.sha256 || record.sha256 === "-" || record.sha256.toLowerCase() === report.frametrace_target_sha256.toLowerCase())))
+    ? report : null;
+  if (historical && record.dfl) record.warnings = [...(record.warnings || []), "입력 해시가 없는 과거 합성 영상 검사입니다. 현재 파일은 다시 검사하십시오."];
   record.telemetry = DATA.telemetry?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
   recordAnomalies(record);
 });
@@ -1498,12 +1569,6 @@ records.forEach(record => {
     record.recSource = first.recSource;
   });
 }
-// Carve-log and inode records duplicate indexed files under different ids;
-// reuse the indexed video's thumbnail through the shared file name.
-const thumbByName = new Map(records.filter(record => record.thumb).map(record => [record.name, record.thumb]));
-records.forEach(record => {
-  if (!record.thumb && record.name) record.thumb = thumbByName.get(record.name) || null;
-});
 // Pre-built proxies embedded in the bundle (artifacts/proxies listing):
 // match a record by the sanitized filename prefix its proxy was written
 // under — sanitize(id) for indexed videos, sanitize(path) for the rest.
@@ -1573,7 +1638,7 @@ function resolveProxyPaths(list, data) {
   }
   return "names";
 }
-resolveProxyPaths(records, DATA);
+resolveProxyPaths(records.filter(r => r.kind !== "history"), DATA);
 
 // O(1) lookups for the hot paths (selectedRecord, selectedRecords,
 // dual-channel pairing) — records never change after load.

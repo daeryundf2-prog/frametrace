@@ -268,7 +268,14 @@ pub const CARVE_TIME_UNAUDITED_NOTE: &str = "시각 감사 안 됨 (time not aud
 fn carve_events(case_dir: &Path, events: &mut Vec<TimelineEvent>) -> Result<usize, String> {
     let path = case_dir.join("db/carve_results.json");
     let snapshot = match read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<serde_json::Value>(&text).ok(),
+        Ok(text) => {
+            let value: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            if !value["artifacts"].is_array() {
+                return Err(format!("{}: invalid artifacts", path.display()));
+            }
+            Some(value)
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => {
             return Err(format!(
@@ -511,7 +518,10 @@ fn audit_log_events(
                 continue;
             };
             let Some((ts_key, ts)) = object.iter().find_map(|(key, value)| {
-                if key.ends_with("_unix") {
+                if key.ends_with("_unix")
+                    || (key == "unix"
+                        && object.get("event").and_then(|v| v.as_str()) == Some("frame-capture"))
+                {
                     value.as_u64().map(|ts| (key.clone(), ts))
                 } else {
                     None
@@ -1097,5 +1107,28 @@ mod tests {
         assert_eq!(parse_creation_time_unix("2021-13-40T99:99:99Z"), None);
         // Pre-epoch timestamps are excluded rather than clamped to zero.
         assert_eq!(parse_creation_time_unix("1969-12-31T23:59:59Z"), None);
+    }
+
+    #[test]
+    fn redo_capture_legacy_unix() {
+        let root = temp_case("capture-unix");
+        let dir = root.join("evidence/logs");
+        fs::create_dir_all(&dir).unwrap();
+        crate::audit::append_chained_jsonl(
+            &dir.join("capture-log.jsonl"),
+            r#"{"event":"frame-capture","unix":100}"#,
+        )
+        .unwrap();
+        let mut events = vec![];
+        audit_log_events(&root, &root.join("out"), &mut events).unwrap();
+        assert_eq!(events.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn redo_carve_snapshot_error() {
+        let root = temp_case("bad-snapshot");
+        fs::write(root.join("db/carve_results.json"), "{").unwrap();
+        assert!(carve_events(&root, &mut vec![]).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

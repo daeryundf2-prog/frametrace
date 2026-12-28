@@ -290,8 +290,15 @@ pub(crate) fn cached_thumb_stems(case_dir: &Path) -> Arc<Vec<String>> {
 pub(crate) fn cached_index(
     state: &SharedState,
     case_dir: &Path,
-) -> Result<Arc<serde_json::Value>, &'static str> {
+) -> Result<Arc<serde_json::Value>, String> {
     let index_path = case_dir.join("db/video_index.json");
+    let index_error = |err: std::io::Error| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            "no case index yet".to_string()
+        } else {
+            format!("{}: {err}", index_path.display())
+        }
+    };
     let meta = index_path
         .metadata()
         .or_else(|_| {
@@ -299,7 +306,7 @@ pub(crate) fn cached_index(
             std::thread::sleep(std::time::Duration::from_millis(50));
             index_path.metadata()
         })
-        .map_err(|_| "no case index yet")?;
+        .map_err(index_error)?;
     let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
     let len = meta.len();
     if let Some(cache) = &state_lock(state).index_cache
@@ -320,7 +327,7 @@ pub(crate) fn cached_index(
         std::thread::sleep(std::time::Duration::from_millis(50));
         read = crate::util::read_to_string(&index_path);
     }
-    let text = read.map_err(|_| "no case index yet")?;
+    let text = read.map_err(index_error)?;
     let value = Arc::new(
         serde_json::from_str::<serde_json::Value>(&text)
             .map_err(|_| "case index is not valid JSON")?,
@@ -360,6 +367,7 @@ pub(crate) fn index_generation(state: &SharedState, case_dir: &Path) -> u64 {
     };
     let mut guard = state_lock(state);
     if guard.index_fingerprint.as_ref() != Some(&fingerprint) {
+        guard.overlay_cache = None;
         guard.index_generation = guard.index_generation.wrapping_add(1);
         guard.index_fingerprint = Some(fingerprint);
     }
@@ -427,11 +435,18 @@ pub(crate) fn overlay_live_records(
     live: Vec<serde_json::Value>,
 ) -> Vec<serde_json::Value> {
     let key_of = |video: &serde_json::Value, field: &str| {
+        if field == "source_path"
+            && let Some(raw) = video["source_path_raw_hex"].as_str()
+        {
+            return Some(format!("\0{raw}"));
+        }
         video
             .get(field)
             .and_then(|v| v.as_str())
             .map(str::to_string)
     };
+    #[cfg(test)]
+    OVERLAY_CALLS.with(|n| n.set(n.get() + 1));
     let mut merged: Vec<serde_json::Value> = base.to_vec();
     let mut by_id: HashMap<String, usize> = HashMap::new();
     let mut by_path: HashMap<String, usize> = HashMap::new();
@@ -468,7 +483,7 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
     // A recover/carve job keeps the review phase (it may be
     // `review-partial`) but is not the scan pipeline: its busy never makes
     // a leftover checkpoint live.
-    let (case_dir, phase, busy) = {
+    let (case_dir, phase, busy, binding) = {
         let guard = state_lock(state);
         let case_job_running = guard
             .case_job
@@ -478,6 +493,7 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
             guard.case_dir.clone(),
             guard.phase,
             guard.busy && !case_job_running,
+            guard.case_binding(),
         )
     };
     let Some(case_dir) = case_dir else {
@@ -513,8 +529,15 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
         Ok(index) => Some(index),
         // A first scan still running has no index yet — the checkpoint
         // alone is the live list.
-        Err(_) if live && scan_progress_path(&case_dir).is_file() => None,
-        Err(err) => return api_err(err),
+        Err(err)
+            if err == "no case index yet" && live && scan_progress_path(&case_dir).is_file() =>
+        {
+            None
+        }
+        Err(err) if err == "no case index yet" && !live_phase => {
+            return api_err("db/video_index.json 파일이 없습니다");
+        }
+        Err(err) => return api_err(&err),
     };
     let empty = Vec::new();
     let base = index
@@ -530,12 +553,26 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
     let live_count = live_records.len();
     let overlaid;
     let videos: &Vec<serde_json::Value> = if live && live_count > 0 {
-        overlaid = overlay_live_records(base, live_records.iter().cloned().collect());
+        let cached = state_lock(state)
+            .overlay_cache
+            .as_ref()
+            .filter(|(g, _)| *g == generation)
+            .map(|(_, rows)| Arc::clone(rows));
+        overlaid = cached.unwrap_or_else(|| {
+            let merged = Arc::new(overlay_live_records(base, (*live_records).clone()));
+            let mut guard = state_lock(state);
+            if guard.index_generation == generation {
+                guard.overlay_cache = Some((generation, Arc::clone(&merged)));
+            }
+            merged
+        });
         &overlaid
     } else {
         base
     };
-    let query = query_value(&request.query, "q").map(|q| q.to_lowercase());
+    let query = query_value(&request.query, "q")
+        .filter(|q| !q.is_empty())
+        .map(|q| q.to_lowercase());
     // FTS5 trigram index accelerates the same substring contract for
     // DB-indexed records; `None` (no db, short query, or any error)
     // falls back to the full substring scan rather than returning an
@@ -573,21 +610,24 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(500)
         .clamp(1, 5000);
-    let filtered: Vec<&serde_json::Value> = videos
-        .iter()
-        .enumerate()
-        .filter(|(position, _)| matched_index(*position))
-        .map(|(_, video)| video)
-        .collect();
-    let total = filtered.len();
-    let page: Vec<serde_json::Value> = filtered
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .cloned()
-        .collect();
+    let mut page = Vec::new();
+    let mut total = 0;
+    if query.is_none() {
+        total = videos.len();
+        page.extend(videos.iter().skip(offset).take(limit).cloned());
+    } else {
+        for (position, video) in videos.iter().enumerate() {
+            if matched_index(position) {
+                if total >= offset && page.len() < limit {
+                    page.push(video.clone());
+                }
+                total += 1;
+            }
+        }
+    }
     serde_json::json!({
         "ok": true,
+        "caseBinding":binding,
         "total": total,
         "offset": offset,
         "videos": page,
@@ -606,33 +646,106 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
 /// the paged API can fully replace the inline `__FRAMETRACE_DATA__`
 /// payload when the viewer is served over the workstation.
 pub(crate) fn api_records_meta(state: &SharedState) -> String {
-    let Some(case_dir) = state_lock(state).case_dir.clone() else {
+    let (dir, binding) = {
+        let guard = state_lock(state);
+        (guard.case_dir.clone(), guard.case_binding())
+    };
+    let Some(case_dir) = dir else {
         return "{\"ok\":false,\"error\":\"no case open\"}".to_string();
     };
+    let index = cached_index(state, &case_dir);
+    let media = || review_media(&case_dir, index.as_deref().ok());
+    // The proxy audit lane and output receipts can be checked independently
+    // of the other lanes. Keep one index snapshot for both halves.
+    thread::scope(|scope| {
+        let worker = if case_dir.join("artifacts/proxies/proxy-log.jsonl").is_file() {
+            thread::Builder::new().spawn_scoped(scope, media).ok()
+        } else {
+            None
+        };
+        records_meta(state, &case_dir, binding, index.as_deref().ok(), || {
+            worker.map_or_else(media, |job| job.join().expect("review media worker"))
+        })
+    })
+}
+
+struct ReviewMedia {
+    fls_entries: Vec<serde_json::Value>,
+    thumbs: serde_json::Map<String, serde_json::Value>,
+    proxies: Vec<String>,
+    proxy_paths: serde_json::Map<String, serde_json::Value>,
+}
+
+fn review_media(case_dir: &Path, index: Option<&serde_json::Value>) -> ReviewMedia {
+    // R5-S15: per-record proxy paths (the viewer uses only these).
+    let mut sources = crate::media_receipt::ReviewSources::default();
+    let names = crate::artifacts::viewer_proxy_names(case_dir, index, &mut sources);
+    let proxy_paths = record_proxy_paths(case_dir, index, &names);
+    let mut fls_entries: Vec<serde_json::Value> =
+        match crate::lazy_extract::viewer_listing(case_dir) {
+            Ok(text) => text
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect(),
+            Err(error) => vec![serde_json::json!({"kind":"recovery-warning","message":error})],
+        };
+    fls_entries.extend(crate::recovery_scan::viewer_candidates(case_dir));
+    // Same thumb mapping the bundle generator emits: review/thumbs/<id>.jpg
+    // relative to the served viewer page.
+    let mut thumbs = serde_json::Map::new();
+    let by_id: HashMap<_, _> = index
+        .and_then(|v| v["videos"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect();
+    for stem in cached_thumb_stems(case_dir).iter() {
+        if let Some(row) = by_id.get(stem.as_str())
+            && !crate::video_export::indexed_thumbnail(
+                row,
+                &case_dir.join("review/thumbs").join(format!("{stem}.jpg")),
+                &mut sources,
+            )
+        {
+            continue;
+        }
+        thumbs.insert(
+            stem.clone(),
+            serde_json::Value::String(format!("thumbs/{stem}.jpg")),
+        );
+    }
+    if let Some(message) = sources.warning() {
+        fls_entries.push(serde_json::json!({"kind":"recovery-warning","message":message}));
+    }
+    // Proxies already on disk so the viewer can prefer them for
+    // browser-unplayable containers without a redundant generate pass.
+    let proxies = crate::artifacts::proxy_paths(&case_dir.join("artifacts/proxies"), &names);
+    ReviewMedia {
+        fls_entries,
+        thumbs,
+        proxies,
+        proxy_paths,
+    }
+}
+
+fn records_meta(
+    state: &SharedState,
+    case_dir: &Path,
+    binding: String,
+    index: Option<&serde_json::Value>,
+    load_media: impl FnOnce() -> ReviewMedia,
+) -> String {
     let read_json = |path: PathBuf| -> serde_json::Value {
         crate::util::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or(serde_json::Value::Null)
     };
-    let read_jsonl = |path: PathBuf| -> serde_json::Value {
-        let items: Vec<serde_json::Value> = crate::util::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .collect();
-        serde_json::Value::Array(items)
-    };
     // The scan object minus the (paged) videos array — built from the
     // shared index cache so the (large) videos array is neither re-parsed
     // nor cloned here.
-    let index = cached_index(state, &case_dir);
-    // R5-S15: per-record proxy paths (the viewer uses only these).
-    let proxy_paths = record_proxy_paths(&case_dir, index.as_deref().ok());
-    let scan = match index.as_deref() {
-        Ok(serde_json::Value::Object(map)) => {
+    let scan = match index {
+        Some(serde_json::Value::Object(map)) => {
             let mut scan: serde_json::Map<String, serde_json::Value> = map
                 .iter()
                 .filter(|(key, _)| key.as_str() != "videos")
@@ -641,56 +754,14 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
             scan.insert("videos".to_string(), serde_json::Value::Array(Vec::new()));
             serde_json::Value::Object(scan)
         }
-        Ok(other) => other.clone(),
-        Err(_) => serde_json::Value::Null,
+        Some(other) => other.clone(),
+        None => serde_json::Value::Null,
     };
-    let fls_entries = std::fs::read_dir(case_dir.join("db/filesystem"))
-        .ok()
-        .and_then(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            name.starts_with("tsk-files-") && name.ends_with(".jsonl")
-                        })
-                })
-                .max()
-        })
-        .map(read_jsonl)
-        .unwrap_or(serde_json::Value::Array(Vec::new()));
-    // The deleted-video triage rows ride in the same array (kind
-    // "recovery-candidate"), exactly as the bundle carries them.
-    let fls_entries = match fls_entries {
-        serde_json::Value::Array(mut rows) => {
-            rows.extend(
-                crate::recovery_scan::latest_candidates_jsonl(&case_dir)
-                    .lines()
-                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()),
-            );
-            serde_json::Value::Array(rows)
-        }
-        other => other,
-    };
-    // Same thumb mapping the bundle generator emits: review/thumbs/<id>.jpg
-    // relative to the served viewer page.
-    let mut thumbs = serde_json::Map::new();
-    for stem in cached_thumb_stems(&case_dir).iter() {
-        thumbs.insert(
-            stem.clone(),
-            serde_json::Value::String(format!("thumbs/{stem}.jpg")),
-        );
-    }
-    // Proxies already on disk so the viewer can prefer them for
-    // browser-unplayable containers without a redundant generate pass.
-    let proxies = crate::artifacts::proxy_listing(&case_dir);
     // `{marks, tags, revisions, writers}` — the object make-review embeds
     // plus `writers` (which window wrote each current revision, §10.2). A
     // read failure is reported inside the object (empty lists plus
     // `error`) rather than silently presented as "no annotations".
-    let annotations = crate::case_db::review_annotations_value_with_writers(&case_dir)
+    let annotations = crate::case_db::review_annotations_value_with_writers(case_dir)
         .unwrap_or_else(|err| {
             serde_json::json!({
                 "marks": [],
@@ -703,7 +774,7 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
     // Plan §2.4: the measured-sound map, already bound to the current index
     // bytes (a measurement of other bytes is `stale`). A read failure is
     // reported beside an empty map, never presented as "nothing measured".
-    let (audio_levels, audio_levels_error) = match cached_audio_levels_json(state, &case_dir) {
+    let (audio_levels, audio_levels_error) = match cached_audio_levels_json(state, case_dir) {
         Ok(json) => (json, None),
         Err(err) => (Arc::new("{}".to_string()), Some(err)),
     };
@@ -726,13 +797,13 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
     let mut anomaly_head = serde_json::Value::Null;
     let mut lane_values = |name: &str, path: PathBuf| -> Vec<serde_json::Value> {
         let rel = path
-            .strip_prefix(&case_dir)
+            .strip_prefix(case_dir)
             .map(|rel| rel.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
         let lane = crate::audit::read_lane_rows(&path);
         if name == "anomalyLog" {
             anomaly_withheld = crate::report::anomaly_lane_read_withheld_json(&lane);
-            anomaly_head = crate::report::anomaly_head_check(&case_dir, &lane)
+            anomaly_head = crate::report::anomaly_head_check(case_dir, &lane)
                 .to_json_in(crate::report::HeadLane::Anomaly);
         }
         match lane {
@@ -793,12 +864,19 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
             "withheld": withheld,
         }),
     );
+    let ReviewMedia {
+        fls_entries,
+        thumbs,
+        proxies,
+        proxy_paths,
+    } = load_media();
     let body = serde_json::json!({
         "ok": true,
+        "caseBinding":binding,
         "manifest": read_json(case_dir.join("case.json")),
         // The viewer absolutizes relative carve/recovery artifact paths
         // against this — same field name as the standalone data bundle.
-        "caseDir": crate::audit::path_string(&case_dir),
+        "caseDir": crate::audit::path_string(case_dir),
         "scan": scan,
         "carveLog": carve_log,
         "filesystemLog": filesystem_log,
@@ -808,8 +886,8 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
         "flsEntries": fls_entries,
         "thumbs": thumbs,
         "annotations": annotations,
-        "deepfake": crate::deepfake::collect_reports(&case_dir),
-        "telemetry": crate::telemetry::collect_reports(&case_dir),
+        "deepfake": crate::deepfake::collect_reports(case_dir),
+        "telemetry": crate::telemetry::collect_reports(case_dir),
         "proxies": proxies,
         // R5-S15 (contract with the viewer, U16): `{record id: proxy path}`.
         "proxy_paths": proxy_paths,
@@ -842,13 +920,14 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
 /// the proxy generator hashed, or the spelling as logged); a pre-D5
 /// `<sanitized id or path>_proxy_*.mp4` has no hash and matches by name
 /// as before. The newest match wins. Runs outside the state lock.
-pub(crate) fn record_proxy_paths(
+fn record_proxy_paths(
     case_dir: &Path,
     index: Option<&serde_json::Value>,
+    names: &[String],
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut out = serde_json::Map::new();
     let dir = case_dir.join("artifacts/proxies");
-    let names = crate::artifacts::proxy_names(case_dir);
+
     if names.is_empty() {
         return out;
     }
@@ -856,7 +935,7 @@ pub(crate) fn record_proxy_paths(
     // first name.
     let mut fresh: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut legacy: HashMap<String, String> = HashMap::new();
-    for name in &names {
+    for name in names {
         if let Some(body) = name
             .strip_prefix("proxy_")
             .and_then(|rest| rest.strip_suffix(".mp4"))
@@ -900,11 +979,16 @@ pub(crate) fn record_proxy_paths(
         if let Some(candidates) = fresh.get(&key)
             && let Some(source) = &source
         {
-            let mut hashes = vec![crate::artifacts::source_hash8(source)];
-            if let Ok(canonical) = crate::util::canonicalize_display(source) {
-                hashes.push(crate::artifacts::source_hash8(&canonical));
-            }
-            if let Some((_, name)) = candidates.iter().find(|(hash, _)| hashes.contains(hash)) {
+            let matching = |path: &Path| {
+                let key = crate::artifacts::source_hash8(path);
+                candidates.iter().find(|(hash, _)| *hash == key)
+            };
+            if let Some((_, name)) = matching(source).or_else(|| {
+                crate::util::canonicalize_display(source)
+                    .ok()
+                    .as_deref()
+                    .and_then(matching)
+            }) {
                 out.insert(id.to_string(), path_of(name));
                 return;
             }
@@ -935,7 +1019,7 @@ pub(crate) fn record_proxy_paths(
     {
         for video in videos {
             if let Some(id) = text(video, "id") {
-                let source = text(video, "source_path").map(PathBuf::from);
+                let source = crate::model::record_os_path(video);
                 consider(&id, source, None);
             }
         }
@@ -1007,3 +1091,6 @@ mod tests_r18_records;
 #[cfg(test)]
 #[path = "tests_r19_records.rs"]
 mod tests_r19_records;
+
+#[cfg(test)]
+thread_local! { pub(super) static OVERLAY_CALLS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)}; }

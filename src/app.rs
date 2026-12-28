@@ -26,7 +26,7 @@ fn app_main() -> i32 {
             eprintln!("error: {error}");
             return 1;
         }
-        return 0;
+        return frametrace::cli::requested_exit_code();
     }
     if let Err(error) = run_workstation() {
         // No console is attached in windowed mode; surface fatal startup

@@ -250,18 +250,7 @@ pub(crate) fn probe_env_outcome() -> (String, bool) {
     let media = has("ffmpeg") && has("ffprobe");
     let ewf = has("ewfinfo") && has("ewfverify") && has("ewfexport");
     let tsk = has("mmls") && has("fls") && has("icat");
-    // deepfake-lens resolves via FRAMETRACE_DEEPFAKE_LENS first, then tools/bin /
-    // PATH — mirror that order so the badge matches what the pipeline
-    // would actually run.
-    let deepfake = std::env::var("FRAMETRACE_DEEPFAKE_LENS")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map(|v| PathBuf::from(&v).is_file() || tool_available(&v, ""))
-        .unwrap_or(false)
-        || has("deepfake-lens")
-        // Track S: the private venv of an on-demand install.
-        || crate::tool_install::private_venv_executable("deepfake-lens").is_some();
+    let deepfake = crate::deepfake::lens_available();
     let tools_map: serde_json::Map<String, serde_json::Value> = tools
         .iter()
         .map(|(name, ok)| (name.to_string(), serde_json::Value::Bool(*ok)))
@@ -362,9 +351,13 @@ pub(crate) fn browse_json(raw: &str, want_files: bool) -> String {
     }
     let path = PathBuf::from(raw);
     let display = path.display().to_string();
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return serde_json::json!({"ok": true, "exists": false, "kind": "missing", "path": display})
-            .to_string();
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return serde_json::json!({"ok":true,"exists":false,"kind":"missing","path":display})
+                .to_string();
+        }
+        Err(e) => return api_err(&format!("경로 상태를 확인할 수 없습니다 ({display}): {e}")),
     };
     if meta.is_file() {
         let magic = has_ewf_signature_file(&path);
@@ -1191,6 +1184,7 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
     if let Some(recovery) = recovery {
         super::finalize::apply_recovery_locked(&mut guard, recovery);
     }
+    guard.case_epoch = guard.case_epoch.wrapping_add(1);
     guard.case_dir = Some(case_dir.clone());
     let extra_root = prior_roots.iter().find(|root| **root != case_dir).cloned();
     guard.media_roots = prior_roots;

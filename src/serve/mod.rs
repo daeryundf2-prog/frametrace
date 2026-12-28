@@ -106,7 +106,9 @@ pub(crate) use jobs::{
 };
 #[cfg(test)]
 pub(crate) use marks::api_mark_conflicts;
-pub(crate) use marks::{api_import_marks, api_marks_pending, pending_marks_count};
+pub(crate) use marks::{
+    api_import_marks, api_marks_pending, checked_review_queue, pending_marks_count,
+};
 #[cfg(test)]
 pub(crate) use media::newest_package_dir;
 pub(crate) use media::{

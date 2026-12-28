@@ -38,7 +38,7 @@ pub(super) fn normalize_source_key(source_path: &str) -> String {
 /// (`crate::model::path_raw_hex`) after a NUL, which no real path string
 /// contains: they never collide with each other or with a UTF-8 path that
 /// literally contains U+FFFD.
-pub(super) fn source_key(path: &Path) -> String {
+pub(crate) fn source_key(path: &Path) -> String {
     let display = normalize_source_key(&path.to_string_lossy());
     match crate::model::path_raw_hex(path) {
         None => display,
@@ -187,7 +187,7 @@ pub(super) fn merge_existing_with_scan(
             // Legacy and clean spellings of one file may both exist in old
             // indexes; converge to a single refreshed record.
             if updated_keys.insert(key.clone()) {
-                merged.push(updated.clone());
+                merged.push(updated.with_history(&existing)?);
             }
         } else if stale_keys.contains(&key) {
             // Duplicate spelling of an already-decided record; skip.
@@ -287,6 +287,29 @@ pub(super) fn load_existing_record_lines(
 }
 
 impl IndexedRecordLine {
+    // SQLite and file selectors have one live row per source. Preserve old
+    // versions inside it, never making a previous id resolve to new bytes.
+    fn with_history(&self, old: &Self) -> Result<Self, String> {
+        let mut next = self.clone();
+        if old.id == self.id && !old.json_line.contains("\"previous_versions\"") {
+            return Ok(next);
+        }
+        let mut previous: serde_json::Value =
+            serde_json::from_str(&old.json_line).map_err(|e| e.to_string())?;
+        let mut history = previous
+            .as_object_mut()
+            .and_then(|v| v.remove("previous_versions"))
+            .unwrap_or_else(|| serde_json::json!([]));
+        if old.id != self.id {
+            history
+                .as_array_mut()
+                .ok_or("invalid previous_versions")?
+                .push(previous);
+        }
+        next.json_line = set_json_field(&next.json_line, "previous_versions", &history.to_string());
+        Ok(next)
+    }
+
     pub(super) fn mark_stale(mut self, stale_since_unix: u64) -> Self {
         // Stale markers are appended to the stored JSONL verbatim line so the
         // published record contract (field order, spelling) stays byte-stable

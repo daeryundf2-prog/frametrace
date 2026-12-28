@@ -111,9 +111,12 @@ pub fn resolved_lens_binary() -> Option<String> {
 /// plus an interpreter for `python -m deepfake_lens.cli`.
 pub fn lens_available() -> bool {
     resolved_lens_binary().is_some()
-        || (std::env::var("FRAMETRACE_DEEPFAKE_LENS_HOME")
-            .is_ok_and(|home| !home.trim().is_empty())
-            && resolve_tool_binary("python", &["python", "python3", "py"]).is_ok())
+        || (std::env::var("FRAMETRACE_DEEPFAKE_LENS_HOME").is_ok_and(|home| {
+            !home.trim().is_empty()
+                && Path::new(home.trim())
+                    .join("deepfake_lens/cli.py")
+                    .is_file()
+        }) && resolve_tool_binary("python", &["python", "python3", "py"]).is_ok())
 }
 
 pub fn screen_with_binary(binary: &str, path: &Path) -> DeepfakeSummary {
@@ -227,6 +230,11 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
         Ok(entries) => entries,
         Err(_) => return serde_json::Value::Object(map),
     };
+    let Ok((targets, _)) = checked_targets(case_dir) else {
+        return serde_json::Value::Object(map);
+    };
+    let by_id: std::collections::HashMap<_, _> =
+        targets.iter().map(|t| (artifact_name(&t.id), t)).collect();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -238,7 +246,33 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        if let Ok(report) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Ok(mut report) = serde_json::from_str::<serde_json::Value>(&text) {
+            // A path-bound report made before source hashes is useful as
+            // history. It must not suppress a fresh screening.
+            if let Some(target) = by_id.get(id)
+                && report.get(TARGET_SHA_KEY).is_none()
+                && target
+                    .path
+                    .to_str()
+                    .is_some_and(|path| report[TARGET_PATH_KEY] == path)
+                && valid_report(&report)
+            {
+                report["frametrace_legacy"] = true.into();
+                eprintln!(
+                    "warning: historical screening without source digest: {}",
+                    path.display()
+                );
+                map.insert(id.to_owned(), report);
+                continue;
+            }
+            if !by_id.is_empty()
+                && !by_id
+                    .get(id)
+                    .is_some_and(|target| target.path.is_file() && matches_report(&report, target))
+            {
+                eprintln!("warning: {}: unverified screening target", path.display());
+                continue;
+            }
             map.insert(id.to_string(), report);
         }
     }
@@ -270,18 +304,50 @@ fn report_matches_target(artifact: &Path, target: &ScreenTarget) -> bool {
     let Ok(text) = fs::read_to_string(artifact) else {
         return false;
     };
-    let recorded = serde_json::from_str::<serde_json::Value>(text.trim())
-        .ok()
-        .and_then(|value| {
-            value
-                .get(TARGET_PATH_KEY)
-                .and_then(|path| path.as_str())
-                .map(str::to_string)
-        });
-    match recorded {
-        Some(path) => path == target.path.to_string_lossy(),
-        None => !target.id_reused,
+    serde_json::from_str(&text).is_ok_and(|value| matches_report(&value, target))
+}
+
+const TARGET_SHA_KEY: &str = "frametrace_target_sha256";
+fn valid_report(value: &serde_json::Value) -> bool {
+    value.is_object()
+        && (value["ok"].is_boolean()
+            || value["score"].is_number()
+            || value["band"].is_string()
+            || value["verdict"].is_string())
+}
+fn matches_report(value: &serde_json::Value, target: &ScreenTarget) -> bool {
+    if !valid_report(value) {
+        return false;
     }
+    let Some(path) = target.path.to_str() else {
+        return false;
+    };
+    let recorded = value[TARGET_PATH_KEY].as_str();
+    if recorded.is_some_and(|p| p != path) || (recorded.is_none() && target.id_reused) {
+        return false;
+    }
+    match target.path.try_exists() {
+        Ok(true) => {
+            recorded == Some(path)
+                && value[TARGET_SHA_KEY].as_str().is_some_and(|hash| {
+                    crate::media_receipt::review_digest(&target.path)
+                        .is_ok_and(|digest| digest == hash)
+                })
+        }
+        Ok(false) => value.get(TARGET_SHA_KEY).is_none(),
+        Err(_) => false,
+    }
+}
+
+fn screened_report(target: &ScreenTarget) -> Result<(String, bool), String> {
+    let before = crate::audit::digest_file(&target.path)?;
+    let summary = screen(&target.path);
+    let body = report_body(&summary, target);
+    let report: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    if report[TARGET_SHA_KEY] != before {
+        return Err("screening input changed or unavailable".into());
+    }
+    Ok((body, summary.error.is_some()))
 }
 
 /// Screening decision for one target (shared by both screen passes).
@@ -311,7 +377,16 @@ fn report_body(screening: &DeepfakeSummary, target: &ScreenTarget) -> String {
         "\"{}\"",
         crate::util::json_escape(&target.path.to_string_lossy())
     );
-    crate::scan::try_set_json_field(&body, TARGET_PATH_KEY, &path_json).unwrap_or(body)
+    let body = crate::scan::try_set_json_field(&body, TARGET_PATH_KEY, &path_json).unwrap_or(body);
+    if let Ok(digest) = crate::audit::digest_file(&target.path) {
+        return crate::scan::try_set_json_field(
+            &body,
+            TARGET_SHA_KEY,
+            &serde_json::json!(digest).to_string(),
+        )
+        .unwrap_or(body);
+    }
+    body
 }
 
 /// Artifact filenames derive from record ids, which can contain
@@ -335,14 +410,25 @@ pub fn artifact_name(id: &str) -> String {
 /// covers E01/carve/recover pipelines that never pass through
 /// `scan-folder`.
 pub fn collect_targets(case_dir: &Path) -> Vec<ScreenTarget> {
+    checked_targets(case_dir)
+        .map(|(rows, _)| rows)
+        .unwrap_or_else(|e| {
+            eprintln!("warning: {e}");
+            vec![]
+        })
+}
+fn checked_targets(case_dir: &Path) -> Result<(Vec<ScreenTarget>, usize), String> {
     let mut out = Vec::new();
-    // A torn tail line (documented crash-survivability mode) is not
-    // valid JSON — skipped rather than aborting the pass.
-    let index_rows: Vec<serde_json::Value> = fs::read_to_string(case_dir.join("db/videos.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line.trim()).ok())
-        .collect();
+    let (mut index_rows, mut skipped) = crate::scan::index_values(case_dir)?;
+    index_rows.retain(|row| {
+        if row["source_path_raw_hex"].is_string() {
+            skipped += 1;
+            eprintln!("warning: non-Unicode screening path unsupported");
+            false
+        } else {
+            true
+        }
+    });
     collect_jsonl_targets(&index_rows, "id", "source_path", "index", &mut out);
     // R9 P3: lane rows through the one reader — only entries usable here
     // name a target to screen.
@@ -376,7 +462,7 @@ pub fn collect_targets(case_dir: &Path) -> Vec<ScreenTarget> {
             });
         }
     }
-    out
+    Ok((out, skipped))
 }
 
 fn collect_jsonl_targets(
@@ -426,6 +512,7 @@ fn collect_jsonl_targets(
 
 #[derive(Default)]
 pub struct ScreenCaseStats {
+    pub skipped_index_rows: usize,
     pub screened: usize,
     pub skipped_existing: usize,
     pub skipped_missing: usize,
@@ -461,12 +548,15 @@ pub fn screen_case(
     retry_failed: bool,
     progress: &dyn Fn(usize, usize, &str),
 ) -> Result<ScreenCaseStats, String> {
-    let targets = collect_targets(case_dir);
+    let (targets, skipped_index_rows) = checked_targets(case_dir)?;
     let artifact_dir = case_dir.join("artifacts/deepfake");
     fs::create_dir_all(&artifact_dir)
         .map_err(|err| format!("deepfake artifact dir failed: {err}"))?;
     let total = targets.len();
-    let mut stats = ScreenCaseStats::default();
+    let mut stats = ScreenCaseStats {
+        skipped_index_rows,
+        ..Default::default()
+    };
     for (idx, target) in targets.into_iter().enumerate() {
         progress(idx, total, &target.id);
         let artifact = artifact_dir.join(format!("{}.json", artifact_name(&target.id)));
@@ -478,12 +568,17 @@ pub fn screen_case(
             stats.skipped_missing += 1;
             continue;
         }
-        let screening = screen(&target.path);
-        let screen_error = screening.error.clone();
-        let body = report_body(&screening, &target);
+        let (body, failed) = match screened_report(&target) {
+            Ok(report) => report,
+            Err(e) => {
+                stats.failed += 1;
+                eprintln!("warning: {e}");
+                continue;
+            }
+        };
         match crate::util::write_text_atomic(&artifact, &body) {
             Ok(()) => {
-                if screen_error.is_some() {
+                if failed {
                     stats.failed += 1;
                 } else {
                     stats.screened += 1;
@@ -509,11 +604,14 @@ pub fn screen_case_parallel(
     progress: &dyn Fn(usize, usize, &str),
     workers: usize,
 ) -> Result<ScreenCaseStats, String> {
-    let targets = collect_targets(case_dir);
+    let (targets, skipped_index_rows) = checked_targets(case_dir)?;
     let artifact_dir = case_dir.join("artifacts/deepfake");
     fs::create_dir_all(&artifact_dir)
         .map_err(|err| format!("deepfake artifact dir failed: {err}"))?;
-    let mut stats = ScreenCaseStats::default();
+    let mut stats = ScreenCaseStats {
+        skipped_index_rows,
+        ..Default::default()
+    };
 
     // Policy skips are resolved up front so the worker pool only carries
     // records that will actually invoke deepfake-lens.
@@ -533,7 +631,7 @@ pub fn screen_case_parallel(
 
     let queued = queue.len();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, DeepfakeSummary)>();
+    let (tx, rx) = std::sync::mpsc::channel();
     let worker_count = workers.clamp(1, 8).min(queued.max(1));
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -546,7 +644,7 @@ pub fn screen_case_parallel(
                     let Some(target) = queue.get(idx) else {
                         break;
                     };
-                    if tx.send((idx, screen(&target.path))).is_err() {
+                    if tx.send((idx, screened_report(target))).is_err() {
                         break;
                     }
                 }
@@ -556,12 +654,18 @@ pub fn screen_case_parallel(
         for (done, (idx, screening)) in rx.into_iter().enumerate() {
             let target = &queue[idx];
             progress(done, queued, &target.id);
-            let screen_error = screening.error.clone();
-            let body = report_body(&screening, target);
+            let (body, failed) = match screening {
+                Ok(report) => report,
+                Err(e) => {
+                    stats.failed += 1;
+                    eprintln!("warning: {e}");
+                    continue;
+                }
+            };
             let artifact = artifact_dir.join(format!("{}.json", artifact_name(&target.id)));
             match crate::util::write_text_atomic(&artifact, &body) {
                 Ok(()) => {
-                    if screen_error.is_some() {
+                    if failed {
                         stats.failed += 1;
                     } else {
                         stats.screened += 1;
@@ -679,6 +783,7 @@ mod tests {
         .unwrap();
         let stats = screen_case(&dir, false, false, &|_, _, _| {}).unwrap();
         assert_eq!(stats.skipped_missing, 1);
+        assert_eq!(stats.skipped_index_rows, 1);
         assert_eq!(stats.screened, 0);
         assert!(!dir.join("artifacts/deepfake/vid_1.json").is_file());
         let _ = fs::remove_dir_all(dir);
@@ -857,5 +962,68 @@ mod tests {
         let ids: Vec<&str> = targets.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["vid_1", "carve_1", "inode:2048:1304"]);
         let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn redo_corrupt_report_never_reused() {
+        let path = std::env::temp_dir().join(format!("ft-corrupt-{}", std::process::id()));
+        std::fs::write(&path, "{").unwrap();
+        let target = super::ScreenTarget {
+            path: path.clone(),
+            origin: "index",
+            id: "A".into(),
+            id_reused: false,
+        };
+        assert!(super::needs_screening(&path, &target, false, false));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn redo_replaced_report_source() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let target = ScreenTarget {
+            id: "vid_1".into(),
+            path: dir.join("clip"),
+            origin: "index",
+            id_reused: false,
+        };
+        let artifact = dir.join("report.json");
+        fs::write(&target.path, "first").unwrap();
+        fs::write(
+            &artifact,
+            report_body(&DeepfakeSummary::failed("synthetic"), &target),
+        )
+        .unwrap();
+        assert!(report_matches_target(&artifact, &target));
+        fs::write(&target.path, "other").unwrap();
+        assert!(!report_matches_target(&artifact, &target));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn historical_path_reports_remain_visible_but_never_skip_screening() {
+        let case = temp_dir();
+        let dir = case.join("artifacts/deepfake");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(case.join("db")).unwrap();
+        let mut text = String::new();
+        for i in 0..30 {
+            let id = format!("vid_{i:06}");
+            let path = case.join(format!("{id}.mp4"));
+            fs::write(&path, [i as u8]).unwrap();
+            text.push_str(&format!(
+                "{}\n",
+                serde_json::json!({"id":id,"source_path":path})
+            ));
+            let report = serde_json::json!({"frametrace_target_path":path,"score":i});
+            fs::write(dir.join(format!("{id}.json")), report.to_string()).unwrap();
+        }
+        fs::write(case.join("db/videos.jsonl"), text).unwrap();
+        let map = collect_reports(&case);
+        assert_eq!(map.as_object().unwrap().len(), 30);
+        for target in collect_targets(&case) {
+            let file = dir.join(format!("{}.json", target.id));
+            assert!(needs_screening(&file, &target, false, false));
+        }
+        fs::remove_dir_all(case).unwrap();
     }
 }

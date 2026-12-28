@@ -2179,3 +2179,41 @@ fn uncovered_parts_subtracts_artifact_extents() {
     );
     assert!(super::uncovered_parts(&[(10, 90)], &artifacts).is_empty());
 }
+
+#[test]
+fn redo_jpeg_boundaries() {
+    let path = std::env::temp_dir().join(format!("ft-bound-{}", std::process::id()));
+    let jpeg = super::test_fixtures::jpeg(&mut super::test_fixtures::Rng::new(8), 300);
+    let truncated = &jpeg[..jpeg.len() - 2];
+    let bytes = [truncated, &jpeg].concat();
+    fs::write(&path, &bytes).unwrap();
+    let first = super::jpeg_extent(&path, 0, bytes.len() as u64);
+    let second = super::jpeg_extent(&path, truncated.len() as u64, jpeg.len() as u64);
+    fs::write(&path, b"\xff\xd8\xff\xe0\x00\x0c0123456789\xff\xd9").unwrap();
+    let empty = super::jpeg_extent(&path, 0, 18);
+    assert_eq!(
+        (first.0, second.0, empty.0),
+        (truncated.len() as u64, jpeg.len() as u64, 0)
+    );
+    assert!(first.1.contains("truncated"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn redo_carve_warnings() {
+    let root = std::env::temp_dir().join(format!("ft-carve-torn-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("db")).unwrap();
+    std::fs::write(root.join("db/videos.jsonl"), "{").unwrap();
+    let image = root.join("card");
+    std::fs::write(&image, vec![0; 1024]).unwrap();
+    let result = super::carve_file(
+        &root,
+        &image,
+        &Default::default(),
+        crate::checkpoint::ResumeMode::Auto,
+        None,
+    )
+    .unwrap();
+    assert!(result.warnings.iter().any(|s| s.contains("videos.jsonl")));
+    std::fs::remove_dir_all(root).unwrap();
+}

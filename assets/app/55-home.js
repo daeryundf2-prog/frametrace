@@ -29,6 +29,7 @@ async function detectSourceKind(src) {
   let det;
   try {
     const res = await jget("/api/browse?path=" + encodeURIComponent(path));
+    if (res.ok === false) return { kind: "other", message: res.error || "경로를 확인할 수 없습니다." };
     let kind = res.kind;
     if (!kind) {
       // Older server without "kind": derive it from the listing shape.

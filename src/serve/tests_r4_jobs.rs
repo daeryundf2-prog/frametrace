@@ -678,7 +678,7 @@ fn c5_failed_copy_leaves_nothing_under_any_name() {
     std::fs::create_dir_all(&out).unwrap();
     let source_dir = case_dir.join("not-a-file");
     std::fs::create_dir_all(&source_dir).unwrap();
-    let err = super::media::copy_hashed_unique(&source_dir, &out, "vid_000001__x.mp4")
+    let err = super::media::copy_checked(&source_dir, &out, "vid_000001__x.mp4", None)
         .err()
         .expect("copying a directory must fail");
     assert!(err.starts_with("copy-failed"), "{err}");

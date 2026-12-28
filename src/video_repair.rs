@@ -66,18 +66,7 @@ pub struct RepairReport {
 /// Returns the `repair-video` entry (plus `reused`: an earlier repair of the
 /// same bytes was handed back instead of a new copy).
 pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value, String> {
-    let size = fs::metadata(source)
-        .map_err(|err| format!("failed to read {}: {err}", source.display()))?
-        .len();
-    if size > MAX_SOURCE_BYTES {
-        return Err(format!(
-            "{} is larger than the {} GiB repair limit",
-            source.display(),
-            MAX_SOURCE_BYTES >> 30
-        ));
-    }
-    let data =
-        fs::read(source).map_err(|err| format!("failed to read {}: {err}", source.display()))?;
+    let data = repair_bytes(source, MAX_SOURCE_BYTES)?;
     let source_sha256 = crate::sha256::digest_bytes(&data);
     // The same bytes repaired before: hand back that copy, not another one.
     if let Some(mut previous) = previous_repair(case_dir, &source_sha256) {
@@ -164,7 +153,7 @@ pub(crate) fn rebuild_frames(
     kind: crate::frame_carve::RunKind,
     target: &Path,
 ) -> Result<serde_json::Value, String> {
-    let data = fs::read(raw).map_err(|err| format!("failed to read {}: {err}", raw.display()))?;
+    let data = repair_bytes(raw, MAX_SOURCE_BYTES)?;
     let source_sha256 = crate::sha256::digest_bytes(&data);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
@@ -195,9 +184,7 @@ pub(crate) fn rebuild_frames(
                         .unwrap_or_default()
                 ),
             );
-            let reference_sha256 = fs::read(&reference)
-                .ok()
-                .map(|b| crate::sha256::digest_bytes(&b));
+            let reference_sha256 = Some(crate::audit::digest_file(&reference)?);
             RepairReport {
                 method: "avi-frames-rebuild",
                 output_path: target.to_string_lossy().to_string(),
@@ -243,11 +230,11 @@ fn reference_avi_header(case_dir: &Path) -> Option<(PathBuf, Vec<u8>)> {
     text.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|row| row.get("extension").and_then(|v| v.as_str()) == Some("avi"))
-        .filter_map(|row| Some(PathBuf::from(row.get("source_path")?.as_str()?)))
+        .filter_map(|row| crate::model::record_os_path(&row))
         .take(12)
         .find_map(|path| {
             crate::lazy_extract::ensure_materialized(case_dir, &path).ok()?;
-            let data = fs::read(&path).ok()?;
+            let data = read_header(&path, true)?;
             if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"AVI " {
                 return None;
             }
@@ -279,7 +266,15 @@ fn previous_repair(case_dir: &Path, source_sha256: &str) -> Option<serde_json::V
                 && entry
                     .get("output_path")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|path| Path::new(path).is_file())
+                    .is_some_and(|path| {
+                        let path = Path::new(path);
+                        path.metadata().is_ok_and(|m| {
+                            m.is_file()
+                                && m.len() > 0
+                                && Some(m.len()) == entry["size_bytes"].as_u64()
+                        }) && crate::audit::digest_file(path)
+                            .is_ok_and(|h| Some(h.as_str()) == entry["sha256"].as_str())
+                    })
         })
 }
 
@@ -785,6 +780,7 @@ pub(crate) struct VideoConfig {
     /// Parameter-set NAL units (SPS/PPS, VPS) in decoding order.
     parameter_sets: Vec<Vec<u8>>,
     fps: f64,
+    fps_assumed: bool,
 }
 
 /// The codec configuration of the first healthy MP4 of the case (read out
@@ -795,7 +791,7 @@ pub(crate) fn reference_config(case_dir: &Path) -> Option<(VideoConfig, PathBuf)
         .into_iter()
         .find_map(|path| {
             crate::lazy_extract::ensure_materialized(case_dir, &path).ok()?;
-            let config = video_config(&fs::read(&path).ok()?)?;
+            let config = video_config(&read_header(&path, false)?)?;
             Some((config, path))
         })
 }
@@ -846,6 +842,7 @@ pub(crate) fn inband_config(data: &[u8]) -> Option<VideoConfig> {
         length_size: 4,
         parameter_sets,
         fps: 30.0,
+        fps_assumed: true,
     })
 }
 
@@ -857,6 +854,7 @@ pub(crate) fn test_config() -> VideoConfig {
         length_size: 4,
         parameter_sets: vec![vec![0x67, 0x64, 0, 0x28], vec![0x68, 0x80]],
         fps: 30.0,
+        fps_assumed: true,
     }
 }
 
@@ -990,11 +988,8 @@ fn video_config(data: &[u8]) -> Option<VideoConfig> {
             }
         });
         let stbl = child(data, mdia, b"minf").and_then(|minf| child(data, minf, b"stbl"))?;
-        let delta = child(data, stbl, b"stts").and_then(|stts| be32(data, stts.0 + 12));
-        let fps = match (timescale, delta) {
-            (Some(scale), Some(delta)) if scale > 0 && delta > 0 => scale as f64 / delta as f64,
-            _ => 30.0,
-        };
+        let rate = sample_rate(data, stbl, timescale);
+        let fps = rate.unwrap_or(30.0);
         let stsd = child(data, stbl, b"stsd")?;
         // stsd: version/flags + entry count, then the first sample entry;
         // its child boxes follow the 8 + 78 byte visual sample entry header.
@@ -1019,6 +1014,7 @@ fn video_config(data: &[u8]) -> Option<VideoConfig> {
             length_size,
             parameter_sets,
             fps,
+            fps_assumed: rate.is_none(),
         });
     }
     None
@@ -1518,7 +1514,7 @@ fn reference_candidates(case_dir: &Path, source: &Path) -> Vec<PathBuf> {
             )
         })
         .filter_map(|row| {
-            let path = PathBuf::from(row.get("source_path")?.as_str()?);
+            let path = crate::model::record_os_path(&row)?;
             if crate::lazy_extract::path_key(&path) == source_key {
                 return None;
             }
@@ -1573,7 +1569,7 @@ fn repair_mp4(
     // Configurations to try: the file's own moov (tables broken, config
     // intact), then healthy videos of the case.
     let mut configs: Vec<(VideoConfig, Option<(PathBuf, String)>)> = Vec::new();
-    let own = own_moov.then(|| video_config(data)).flatten();
+    let mut own = own_moov.then(|| video_config(data)).flatten();
     if let Some(own) = &own {
         configs.push((own.clone(), None));
     }
@@ -1582,13 +1578,24 @@ fn repair_mp4(
             break;
         }
         if crate::lazy_extract::ensure_materialized(case_dir, &reference).unwrap_or(false)
-            && let Ok(bytes) = fs::read(&reference)
+            && let Some(bytes) = read_header(&reference, false)
             && let Some(config) = video_config(&bytes)
             && !configs.iter().any(|(known, _)| known == &config)
         {
-            let sha = crate::sha256::digest_bytes(&bytes);
+            let sha = crate::audit::digest_file(&reference)?;
             configs.push((config, Some((reference, sha))));
         }
+    }
+    // A fragmented file's moov has no sample times: a reference of the same
+    // camera settings knows the rate.
+    if own.as_ref().is_some_and(|own| {
+        own.fps_assumed
+            && configs[1..]
+                .iter()
+                .any(|(known, _)| !known.fps_assumed && known.parameter_sets == own.parameter_sets)
+    }) {
+        configs.remove(0);
+        own = None;
     }
     // The parameter sets inside the stream are its own; another camera's may
     // decode it wrongly. A reference that has the same ones also knows the
@@ -1663,8 +1670,9 @@ fn repair_mp4(
         notes.push(leading_note(walk.leading_dropped));
     }
     match &reference {
+        _ if config.fps_assumed=>notes.push(format!("코덱 설정 출처: {}. 유효한 시간표가 없어 {:.0}fps로 가정했습니다. 재생 속도와 길이는 실제와 다를 수 있습니다", if reference.is_some(){"참조 영상"}else if own.as_ref()==Some(&config){"자체 moov"}else{"영상 데이터"}, config.fps)),
         Some((path, _)) => notes.push(format!(
-            "코덱 설정(SPS/PPS)과 프레임레이트({:.2}fps)는 참조 영상 {}에서 가져왔습니다",
+            "코덱 설정(SPS/PPS)과 평균 프레임레이트({:.2}fps)는 참조 영상 {}에서 가져왔습니다",
             config.fps,
             path.file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -1675,7 +1683,7 @@ fn repair_mp4(
             config.fps
         )),
         None => notes.push(format!(
-            "코덱 설정과 프레임레이트({:.2}fps)는 파일 자체의 moov에서 가져왔습니다",
+            "코덱 설정과 평균 프레임레이트({:.2}fps)는 파일 자체의 moov에서 가져왔습니다",
             config.fps
         )),
     }
@@ -1872,6 +1880,7 @@ mod tests {
             length_size: 4,
             parameter_sets: vec![vec![0x67, 0x64, 0, 0x28], vec![0x68, 0x80]],
             fps: 30.0,
+            fps_assumed: true,
         }
     }
 
@@ -2011,4 +2020,169 @@ mod tests {
         file.extend_from_slice(&[7; 100]);
         assert_eq!(mdat_range(&file), (32, file.len()));
     }
+}
+
+#[test]
+fn redo_previous_repair() {
+    let root = std::env::temp_dir().join(format!("ft-repair-copy-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("evidence/logs")).unwrap();
+    let file = root.join("out");
+    std::fs::write(&file, "bad").unwrap();
+    let row = serde_json::json!({"event":"repair-video","source_sha256":"A","output_path":file,"sha256":crate::sha256::digest_bytes(b"old"),"size_bytes":3});
+    crate::audit::append_chained_jsonl(
+        &root.join("evidence/logs/tsk-audit.jsonl"),
+        &row.to_string(),
+    )
+    .unwrap();
+    assert!(previous_repair(&root, "A").is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn repair_bytes(raw: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = fs::File::open(raw).map_err(|e| format!("{}: {e}", raw.display()))?;
+    let too_large = || {
+        format!(
+            "{} is larger than the {} byte repair limit",
+            raw.display(),
+            limit
+        )
+    };
+    if file.metadata().map_err(|e| e.to_string())?.len() > limit {
+        return Err(too_large());
+    }
+    let mut data = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(data)
+}
+
+// Skip media payloads even when moov follows a multi-gigabyte mdat.
+fn read_header(path: &Path, avi: bool) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_HEADER: u64 = 32 * 1024 * 1024;
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut at = 0u64;
+    if avi {
+        let mut riff = [0; 12];
+        file.read_exact(&mut riff).ok()?;
+        if &riff[..4] != b"RIFF" || &riff[8..] != b"AVI " {
+            return None;
+        }
+        at = 12;
+    }
+    for _ in 0..65536 {
+        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut h = [0; 8];
+        file.read_exact(&mut h).ok()?;
+        let mut size = if avi {
+            u64::from(u32::from_le_bytes(h[4..].try_into().ok()?)) + 8
+        } else {
+            u64::from(u32::from_be_bytes(h[..4].try_into().ok()?))
+        };
+        let mut min = 8;
+        if !avi && size == 1 {
+            let mut large = [0; 8];
+            file.read_exact(&mut large).ok()?;
+            size = u64::from_be_bytes(large);
+            min = 16;
+        } else if !avi && size == 0 {
+            size = len.checked_sub(at)?
+        }
+        if size < min || at.checked_add(size)? > len {
+            return None;
+        }
+        let wanted = if avi {
+            let mut kind = [0; 4];
+            &h[..4] == b"LIST"
+                && size >= 12
+                && file.read_exact(&mut kind).is_ok()
+                && &kind == b"hdrl"
+        } else {
+            &h[4..] == b"moov"
+        };
+        if wanted {
+            if size > MAX_HEADER {
+                eprintln!("warning: {} header exceeds repair limit", path.display());
+                return None;
+            }
+            file.seek(SeekFrom::Start(at)).ok()?;
+            let mut data = if avi {
+                b"RIFF    AVI ".to_vec()
+            } else {
+                Vec::new()
+            };
+            file.take(size).read_to_end(&mut data).ok()?;
+            return Some(data);
+        }
+        at = at
+            .checked_add(size)?
+            .checked_add(if avi { size % 2 } else { 0 })?;
+    }
+    None
+}
+
+#[test]
+fn redo_repair_limit() {
+    let path = std::env::temp_dir().join(format!("ft-raw-{}", std::process::id()));
+    fs::write(&path, b"1234").unwrap();
+    assert!(repair_bytes(&path, 3).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+fn sample_rate(data: &[u8], stbl: (usize, usize), timescale: Option<u32>) -> Option<f64> {
+    let scale = timescale.filter(|s| *s != 0)?;
+    let (start, end) = child(data, stbl, b"stts")?;
+    let table = data.get(start..end)?;
+    let count = be32(table, 4)? as usize;
+    if count == 0 || count.checked_mul(8)? != table.len().checked_sub(8)? {
+        return None;
+    }
+    // Each stts run describes n samples, not one observation. Millisecond
+    // clocks regularly alternate deltas even for constant-rate recordings.
+    let (mut samples, mut ticks) = (0u64, 0u64);
+    for run in table[8..].chunks_exact(8) {
+        let n = u64::from(be32(run, 0)?);
+        let delta = u64::from(be32(run, 4)?);
+        if n == 0 || delta == 0 {
+            return None;
+        }
+        samples = samples.checked_add(n)?;
+        ticks = ticks.checked_add(n * delta)?;
+    }
+    Some(f64::from(scale) * samples as f64 / ticks as f64)
+}
+#[test]
+fn redo_unknown_rate() {
+    assert!(sample_rate(&[], (0, 0), Some(90000)).is_none());
+    let mut table = vec![
+        0, 0, 0, 32, 115, 116, 116, 115, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+        1, 0, 0, 0, 2,
+    ];
+    assert_eq!(sample_rate(&table, (0, 32), Some(30)), Some(15.0));
+    table[31] = 1;
+    assert_eq!(sample_rate(&table, (0, 32), Some(30)), Some(20.0));
+    for fps in 11..=40 {
+        let long = 1000 % fps;
+        let mut bytes = table.clone();
+        for (slot, value) in [fps - long, 1000 / fps, long, 1000 / fps + 1]
+            .into_iter()
+            .enumerate()
+        {
+            bytes[16 + slot * 4..20 + slot * 4].copy_from_slice(&u32::to_be_bytes(value));
+        }
+        if long > 0 {
+            assert_eq!(
+                sample_rate(&bytes, (0, 32), Some(1000)),
+                Some(f64::from(fps))
+            );
+        }
+    }
+    table[31] = 0;
+    assert_eq!(sample_rate(&table, (0, 32), Some(30)), None);
 }

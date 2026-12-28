@@ -41,6 +41,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { startIsolatedServer } from './lib/isolated-server.mjs';
+import { openStartScreen } from './lib/open-start-screen.mjs';
 import { routeTools } from './lib/tools-mock.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -388,6 +389,8 @@ try {
       await page.click('#hProjectBtn');
       await page.click('#hProjectNew');
       await page.waitForSelector('#inputCard:not([hidden])');
+      check(`${label}: new evidence opens with the source field focused`,
+        await page.evaluate(() => document.activeElement === document.getElementById('sourcePath')));
       await until(() => page.locator('#recentCaseRow li').count(), 8000);
       const e = await page.evaluate(() => {
         const vis = (el) => !!el && el.getClientRects().length > 0;
@@ -774,9 +777,7 @@ try {
     page.on('pageerror', (e) => pageErrors.push(`tools ${theme}: ${e.message}`));
     const mock = await routeTools(page, { steps: 2 });
     await page.goto(`${base}/?token=${token}`);
-    await page.waitForSelector('#hViewerHost:not([hidden]), #inputCard:not([hidden])', { timeout: 20000 });
-    if (await page.locator('#hViewerHost').isVisible()) { await page.click('#hProjectBtn'); await page.click('#hProjectNew'); }
-    await page.waitForSelector('#inputCard:not([hidden])');
+    await openStartScreen(page);
     await page.waitForSelector('#hToolsPanel:not([hidden])', { timeout: 8000 }).catch(() => {});
     await until(() => page.locator('#recentCaseRow li').count(), 8000);
     const t1 = await page.evaluate(() => {
@@ -859,8 +860,7 @@ try {
     page2.on('pageerror', (e) => pageErrors.push(`tools ${theme} reload: ${e.message}`));
     const mock2 = await routeTools(page2, { steps: 6, install: { id: 731905, tool: 'ffmpeg', state: 'downloading', stage: 'download', bytes: 1048576, total: 4194304, error: null, started_unix: 1, finished_unix: null, installed_files: [], audit_warning: null } });
     await page2.goto(`${base}/?token=${token}`);
-    await page2.waitForSelector('#hViewerHost:not([hidden]), #inputCard:not([hidden])', { timeout: 20000 });
-    if (await page2.locator('#hViewerHost').isVisible()) { await page2.click('#hProjectBtn'); await page2.click('#hProjectNew'); }
+    await openStartScreen(page2);
     await page2.waitForSelector('#hToolsList button[data-tool-cancel="ffmpeg"]', { timeout: 8000 }).catch(() => {});
     await page2.waitForFunction(() => /\(\d+%\)/.test(document.getElementById('hToolsList').textContent), null, { timeout: 6000 }).catch(() => {});
     const r1 = await page2.evaluate(() => ({ text: document.getElementById('hToolsList').textContent.replace(/\s+/g, ' ') }));

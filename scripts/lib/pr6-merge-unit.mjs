@@ -72,19 +72,21 @@ export async function pr6MergeTrackU() {
     const viewer = read('assets/viewer/30-records.js');
     const decl = viewer.match(/^const recoveredFilesystemLog = currentLogEntries\([^]*?\);$/m)?.[0];
     assert.ok(decl, 'recoveredFilesystemLog declaration found');
-    const extractedRe = viewer.match(/^const EXTRACTED_OUTPUT_RE = .*;$/m)?.[0];
-    assert.ok(extractedRe, 'EXTRACTED_OUTPUT_RE declaration found');
+    const recovery = viewer.slice(viewer.indexOf('const EXTRACTED_OUTPUT_RE'), viewer.indexOf('const recoveryReadByKey'));
+    assert.ok(recovery.includes('function recoveryKey'), 'recovery key and preview set found');
     const details = read('assets/viewer/60-details.js');
     const metric = details.match(/^\s*els\.metricCarved\.textContent = .*$/m)?.[0];
     assert.ok(metric, 'metricCarved line found');
     const entry = (event, inode) => ({ event, inode, partition_offset: 2048, output_path: `/case/x/${inode}.mp4` });
     const ctx = {
-      filesystemLog: [entry('extract-inode', '10'), entry('recover-inode', '11'), entry('extract-inode', '12'), { event: 'inspect-image-filesystem' }],
+      filesystemLog: [entry('extract-inode', '10'), entry('recover-inode', '11'), entry('extract-inode', '12'),
+        { ...entry('recover-inode', '13'), output_path: '/old/artifacts/recovery/preview.mp4' },
+        { event: 'inspect-image-filesystem' }],
       logChains: null, normalizePath: (p) => p, currentLogEntries: (rows) => rows,
       carveLog: [], els: { metricCarved: { textContent: '' } },
-      recoveryPreviewKeys: new Set(),
+      recoveryRows: [{ preview_path: '/new/artifacts/recovery/preview.mp4' }], absolutizeArtifactPath: String,
     };
-    runInNewContext(extractedRe + '\n' + decl + '\n' + metric + '\nthis.__out = recoveredFilesystemLog;', ctx);
+    runInNewContext(recovery + '\n' + decl + '\n' + metric + '\nthis.__out = recoveredFilesystemLog;', ctx);
     assert.deepEqual(ctx.__out.map((r) => r.inode), ['11']);
     assert.equal(ctx.els.metricCarved.textContent, 1);
   });

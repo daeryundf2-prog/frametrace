@@ -190,6 +190,7 @@ mod tests {
             extension: "mp4".to_string(),
             size_bytes: 42,
             modified_unix: Some(10),
+            modified_nanos: None,
             sha256,
             hash_status: "skipped".to_string(),
             probe: ProbeSummary::skipped(),

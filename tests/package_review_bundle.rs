@@ -155,3 +155,26 @@ fn missing_carve_report_with_carve_log_is_not_verified() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn both_cli_entry_points_return_incomplete_status() {
+    let root = case_fixture("strict-app");
+    let output = root.join("package_INCOMPLETE");
+    package_case(&root.join("case"), Some(&output)).unwrap();
+    for exe in [
+        env!("CARGO_BIN_EXE_frametrace"),
+        env!("CARGO_BIN_EXE_frametrace-app"),
+    ] {
+        let result = std::process::Command::new(exe)
+            .arg("verify-package")
+            .arg(&output)
+            .arg("--strict")
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root)
+            .env("APPDATA", &root)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(3), "{exe}: {:?}", result);
+    }
+    fs::remove_dir_all(root).unwrap();
+}

@@ -1,9 +1,9 @@
 use super::*;
 use crate::audit;
 use crate::case_db;
-use crate::util::{json_escape, write_text_atomic};
-use std::env;
+use crate::util::json_escape;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -466,6 +466,13 @@ pub(crate) fn rotation_marker_lanes(
 /// The report keeps deepfake-lens's own framing: scores are review
 /// priorities, not authenticity verdicts.
 pub fn deepfake_screen(file: &Path, json_out: Option<&Path>) -> Result<(), String> {
+    if let Some(out) = json_out
+        && out
+            .try_exists()
+            .map_err(|e| format!("{}: {e}", out.display()))?
+    {
+        return Err(format!("refusing to replace {}", out.display()));
+    }
     let summary = crate::deepfake::screen(file);
     if !summary.ok {
         return Err(format!(
@@ -476,7 +483,11 @@ pub fn deepfake_screen(file: &Path, json_out: Option<&Path>) -> Result<(), Strin
     let raw = summary.raw_json.clone().unwrap_or_else(|| "{}".to_string());
     match json_out {
         Some(out) => {
-            write_text_atomic(out, &raw)
+            fs::File::create_new(out)
+                .and_then(|mut file| {
+                    file.write_all(raw.as_bytes())?;
+                    file.sync_all()
+                })
                 .map_err(|err| format!("failed to write {}: {err}", out.display()))?;
             println!("deepfake report written: {}", out.display());
         }
@@ -671,15 +682,7 @@ pub fn doctor(case_dir: Option<&Path>, json: bool) -> Result<(), String> {
         }
     }
 
-    // deepfake-lens mirrors api_env: env override file, PATH shim, then
-    // python interpreter fallback (the lane only needs `python -m
-    // deepfake_lens.cli` importable).
-    let deepfake_ok = std::env::var("FRAMETRACE_DEEPFAKE_LENS")
-        .ok()
-        .map(|v| !v.trim().is_empty() && PathBuf::from(v.trim()).is_file())
-        .unwrap_or(false)
-        || crate::tool_policy::resolve_tool_binary("deepfake-lens", &["deepfake-lens"]).is_ok()
-        || crate::tool_policy::resolve_tool_binary("python", &["python", "python3", "py"]).is_ok();
+    let deepfake_ok = crate::deepfake::lens_available();
     checks.push(if deepfake_ok {
         DoctorCheck::ok("deepfake-lens", "합성 영상 스크리닝 사용 가능".into())
     } else {
@@ -700,40 +703,47 @@ pub fn doctor(case_dir: Option<&Path>, json: bool) -> Result<(), String> {
         &crate::tool_policy::foreign_runtime_dlls_in_tools_bin(),
     ));
 
-    // Writable probe + free space on the case (or current) volume.
-    let probe_dir = case_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let probe = probe_dir.join(format!(".frametrace-doctor-{}", std::process::id()));
-    match fs::write(&probe, b"probe") {
-        Ok(()) => {
-            let _ = fs::remove_file(&probe);
-            checks.push(DoctorCheck::ok(
+    if let Some(probe_dir) = case_dir {
+        ensure_case(probe_dir)?;
+        let probe = probe_dir.join(format!(".frametrace-doctor-{}", std::process::id()));
+        match fs::File::create_new(&probe).and_then(|mut file| {
+            let result = file.write_all(b"probe");
+            drop(file);
+            result.and(fs::remove_file(&probe))
+        }) {
+            Ok(()) => {
+                checks.push(DoctorCheck::ok(
+                    "case volume writable",
+                    format!("{} — 쓰기 가능", probe_dir.display()),
+                ));
+            }
+            Err(err) => checks.push(DoctorCheck::fail(
                 "case volume writable",
-                format!("{} — 쓰기 가능", probe_dir.display()),
-            ));
+                format!("{} — 쓰기 불가: {err}", probe_dir.display()),
+            )),
         }
-        Err(err) => checks.push(DoctorCheck::fail(
+        match fs2::free_space(probe_dir) {
+            Ok(free) => {
+                let gib = free as f64 / (1024.0 * 1024.0 * 1024.0);
+                checks.push(if free < 10 * 1024 * 1024 * 1024 {
+                    DoctorCheck::warn(
+                        "free space",
+                        format!("{gib:.1} GiB 여유 — 대용량 이미지 추출 전 용량 확보 권장"),
+                    )
+                } else {
+                    DoctorCheck::ok("free space", format!("{gib:.1} GiB 여유"))
+                });
+            }
+            Err(err) => checks.push(DoctorCheck::warn(
+                "free space",
+                format!("여유 공간 조회 실패: {err}"),
+            )),
+        }
+    } else {
+        checks.push(DoctorCheck::warn(
             "case volume writable",
-            format!("{} — 쓰기 불가: {err}", probe_dir.display()),
-        )),
-    }
-    match fs2::free_space(&probe_dir) {
-        Ok(free) => {
-            let gib = free as f64 / (1024.0 * 1024.0 * 1024.0);
-            checks.push(if free < 10 * 1024 * 1024 * 1024 {
-                DoctorCheck::warn(
-                    "free space",
-                    format!("{gib:.1} GiB 여유 — 대용량 이미지 추출 전 용량 확보 권장"),
-                )
-            } else {
-                DoctorCheck::ok("free space", format!("{gib:.1} GiB 여유"))
-            });
-        }
-        Err(err) => checks.push(DoctorCheck::warn(
-            "free space",
-            format!("여유 공간 조회 실패: {err}"),
-        )),
+            "사건 폴더 미지정 — 쓰기 검사 생략".into(),
+        ));
     }
 
     // HMAC keyring: absent is a warning (structural-only audit), present-
@@ -765,7 +775,6 @@ pub fn doctor(case_dir: Option<&Path>, json: bool) -> Result<(), String> {
     }
 
     if let Some(case_dir) = case_dir {
-        ensure_case(case_dir)?;
         let db_path = case_db::case_db_path(case_dir);
         if db_path.is_file() {
             match rusqlite::Connection::open(&db_path).and_then(|conn| {

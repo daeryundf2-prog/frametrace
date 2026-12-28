@@ -262,6 +262,25 @@ const work = mkdtempSync(join(tmpdir(), 'ft-range-sync-'));
 try {
   const ctx = await browser.newContext({ viewport: { width: 1366, height: 768 } });
   const page = await ctx.newPage();
+  // The mock server has no media. Drive the same presentation callback as
+  // Chromium so a seek position alone cannot stand in for a decoded frame.
+  await page.addInitScript(() => {
+    const callbacks = new WeakMap();
+    HTMLVideoElement.prototype.requestVideoFrameCallback = function (fn) {
+      callbacks.set(this, fn);
+    };
+    window.present = (video, position, mediaTime) => {
+      // Present the initial paused picture before seeking away from it.
+      if (!video.readyState) callbacks.get(video)(performance.now(), { mediaTime: 0 });
+      Object.defineProperties(video, {
+        currentTime: { value: position, configurable: true },
+        readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA, configurable: true },
+      });
+      video.dispatchEvent(new Event('seeking'));
+      callbacks.get(video)(performance.now(), { mediaTime });
+      video.dispatchEvent(new Event('seeked'));
+    };
+  });
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   // Loads the page with exactly `ls` in localStorage (null = nothing).
@@ -287,11 +306,13 @@ try {
     await page.waitForSelector('#mediaStage video', { state: 'attached' });
   };
   const setPoint = async (which, t) => {
-    await page.evaluate((v) => {
+    await page.evaluate(([point, time]) => {
       const video = document.querySelector('#mediaStage video');
-      Object.defineProperty(video, 'currentTime', { get: () => v, configurable: true });
-    }, t);
-    await page.evaluate((w) => document.getElementById(w === 'in' ? 'btnSetIn' : 'btnSetOut').click(), which);
+      // IN takes the frame start, OUT the position within the frame.
+      const isIn = point === 'in';
+      window.present(video, isIn ? time + 0.01 : time, isIn ? time : time - 0.01);
+      document.getElementById(isIn ? 'btnSetIn' : 'btnSetOut').click();
+    }, [which, t]);
   };
   const addTag = async (tag) => {
     await page.evaluate(() => document.getElementById('btnTagMenu').click());
@@ -309,6 +330,9 @@ try {
   // ① i/o → payload → server → saved.
   await open(null);
   await select(A);
+  await page.evaluate(() => document.getElementById('btnSetIn').click());
+  check('① no presented picture: IN refused without a draft', /장면을 확인하지 못해/.test(await page.locator('#toastHost').innerText()) &&
+    await page.evaluate(() => FTViewer.summary().pending === 0) && imports.length === 0);
   await setPoint('in', 12.5);
   await setPoint('out', 20);
   await saveNow();
@@ -421,6 +445,11 @@ try {
 
   await fpage.close();
   const chipOf = (id) => page.evaluate((i) => document.querySelector(`#recordGrid .card[data-id="${CSS.escape(i)}"] .mark-chip`)?.className || '', id);
+  // loadServerQueue updates the indicator synchronously but schedules the
+  // grid render. Observe both before draining the mock queue.
+  const waitQueuedChip = (id) => page.waitForFunction((i) =>
+    FTViewer.saveState() === 'queued' && document.querySelector(`#recordGrid .card[data-id="${CSS.escape(i)}"] .mark-chip.important`),
+    id, { timeout: 10000 });
 
   // ⑨ A3: the annotations could not be read.
   mock.annError = 'database is locked';
@@ -482,7 +511,7 @@ try {
   mock.pending = 1;
   mock.pendingItems = [{ id: C, mark: { id: C, status: 'important', note: 'queued note', marked_unix: 5 }, tags: ['현장'], deleted: false, base_revision: 0, client_id: 'w-before-reload' }];
   await open(null);
-  await page.waitForFunction(() => FTViewer.saveState() === 'queued', null, { timeout: 10000 });
+  await waitQueuedChip(C);
   check('⑩ after a reload the queued value shows (important) and the state is "queued"', /important/.test(await chipOf(C)) && await state() === 'queued', await chipOf(C));
   const warns = await page.evaluate(() => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; });
   check('⑩ leaving the page warns while the server queue holds marks', warns === true);
@@ -577,7 +606,7 @@ try {
   mock.pageCap = 2;
   mock.pendingItems = [{ id: C, mark: { id: C, status: 'important', note: 'q', marked_unix: 5 }, tags: null, deleted: false, base_revision: 1, client_id: 'w-x' }];
   await open(null);
-  await page.waitForFunction(() => FTViewer.saveState() === 'queued', null, { timeout: 10000 });
+  await waitQueuedChip(C);
   const overlay = await chipOf(C);
   mock.pending = 0; // drained — the body met a newer revision and was not applied
   await waitState('saved', 15000);
@@ -629,7 +658,7 @@ try {
   many.push({ id: C, mark: { id: C, status: 'important', note: 'page 2', marked_unix: 5 }, tags: null, deleted: false, base_revision: 2 });
   Object.assign(mock, { pending: 3, pendingCursor: true, pendingItems: many, pendingQueries: [], pendingUnreadable: [{ file: '00000000000000000000000000000005.json', error: 'EOF while parsing' }, { file: '00000000000000000000000000000006.json', error: 'invalid utf-8' }] });
   await open(null);
-  await page.waitForFunction(() => FTViewer.saveState() === 'queued', null, { timeout: 10000 });
+  await waitQueuedChip(C);
   const q18 = await page.evaluate(() => ({ v: document.getElementById('saveState').dataset.queueValues || '', u: document.getElementById('saveState').dataset.queueUnreadable || '', title: document.getElementById('saveState').title,
     notice: document.getElementById('queueUnreadableNotice')?.innerText || '', role: document.getElementById('queueUnreadableNotice')?.getAttribute('role') }));
   check('⑱ U1: 800 ids in one queue file read across the page boundary with the string cursor (?after=7%3A499)',

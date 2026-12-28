@@ -36,7 +36,13 @@ pub(crate) fn api_start(request: &Request, state: &SharedState) -> String {
         }
         _ => None,
     };
-    if !source_path.exists() {
+    if let Err(err) = source_path.metadata() {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return api_err(&format!(
+                "소스 경로를 확인할 수 없습니다 ({}): {err}",
+                source_path.display()
+            ));
+        }
         return format!(
             "{{\"ok\":false,\"error\":{}}}",
             json_string(&format!(
@@ -220,6 +226,7 @@ fn begin_pipeline_locked(
         guard.finalize_incomplete = None;
         guard.finalize_recovered = None;
     }
+    guard.case_epoch = guard.case_epoch.wrapping_add(1);
     guard.case_dir = Some(job.case_dir.clone());
     guard.case_job = None;
     guard.media_roots = start_media_roots(job.kind, &job.case_dir, &job.source_path);
@@ -830,8 +837,6 @@ pub(crate) fn run_folder_pipeline(state: SharedState, job: PipelineJob) {
             source_text.clone(),
             "--kind".into(),
             "folder".into(),
-            "--write-protect".into(),
-            "launcher-managed read-only review".into(),
         ],
         &state,
     ) {

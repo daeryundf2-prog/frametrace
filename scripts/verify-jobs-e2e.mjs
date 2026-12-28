@@ -372,7 +372,11 @@ try {
   // ---- 5. > 4 MiB frame capture over HTTP -----------------------------------
   const groups = 1_500_000; // "/9j/" = FF D8 FF; each "AAAA" = 3 zero bytes → ~6 MB of base64
   const image = '/9j/' + 'AAAA'.repeat(groups);
-  const cap = await postJson('/api/capture-frame', { id: clipId, image, time: '1.000' }, 'text/plain');
+  // A capture belongs to the case generation the viewer loaded after the carve.
+  const frame = { id: clipId, image, time: '1.000' };
+  const unbound = await postJson('/api/capture-frame', frame, 'text/plain');
+  check('capture-frame refuses an unbound capture after analysis', !unbound.ok && /케이스가 바뀌었습니다/.test(unbound.error), unbound.error);
+  const cap = await postJson('/api/capture-frame', { ...frame, caseBinding: meta.caseBinding }, 'text/plain');
   check('capture-frame accepts a > 4 MiB payload', cap.ok && image.length > 4 * 1024 * 1024, cap.ok ? cap.path : cap.error);
   if (cap.ok) {
     const saved = join(caseDir, cap.path);

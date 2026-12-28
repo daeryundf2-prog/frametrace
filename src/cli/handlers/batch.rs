@@ -93,8 +93,8 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
                             burn_in: None,
                             hash_source: false,
                         };
-                        let selector = resolved.display().to_string();
-                        let result = video_export::export_video(case_dir, &selector, &options)?;
+                        let selector = video_export::media_path(&resolved)?;
+                        let result = video_export::export_video(case_dir, selector, &options)?;
                         for warning in result.warnings() {
                             crate::util::print_result_warning(&format!(
                                 "{}: {warning}",
@@ -123,7 +123,7 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
                         // proxy name by record id and source path hash.
                         let result = artifacts::generate_proxy(
                             case_dir,
-                            &resolved.display().to_string(),
+                            video_export::media_path(&resolved)?,
                             &artifacts::ProxyOptions::default(),
                         )?;
                         Ok(BatchOutcome {
@@ -156,7 +156,7 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
                         };
                         let result = artifacts::generate_thumbnail(
                             case_dir,
-                            &resolved.display().to_string(),
+                            video_export::media_path(&resolved)?,
                             &options,
                         )?;
                         Ok(BatchOutcome {

@@ -36,7 +36,7 @@ use crate::case_db::merge_annotations::{
     apply_merge_annotations, load_source_annotations,
 };
 use crate::case_db::{IndexedVideoRow, upsert_indexed_rows};
-use crate::scan::{json_record_lines, set_json_field, tsv_escape};
+use crate::scan::{set_json_field, tsv_escape};
 use crate::util::{json_escape, now_unix, read_to_string, write_text_atomic};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -82,8 +82,7 @@ impl MergeResult {
 
 /// Merge every `source_case_dirs` index into `case_dir`'s index. Sources are
 /// processed in argument order; the operation fails loudly when a source has
-/// no index (a likely operator error) but tolerates unparseable rows by
-/// skipping them, matching the read policy of the other index consumers.
+/// no index (a likely operator error) or has a damaged row.
 pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<MergeResult, String> {
     if source_case_dirs.is_empty() {
         return Err("merge-cases requires at least one source case directory".to_string());
@@ -181,7 +180,17 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 let mut kept: serde_json::Value =
                     serde_json::from_str(&existing_lines[position])
                         .map_err(|err| format!("invalid merged record: {err}"))?;
-                let provenance = serde_json::json!({"source_case": source_root, "record": value});
+                let same = merge_digest(&kept)
+                    .zip(merge_digest(&value))
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(&b));
+                let mut provenance =
+                    serde_json::json!({"source_case": source_root, "record": value});
+                if !same {
+                    provenance["identity_conflict"] = true.into();
+                    eprintln!(
+                        "warning: {source_path}: different or unknown hash, annotations withheld"
+                    );
+                }
                 let entries = kept
                     .as_object_mut()
                     .expect("record object")
@@ -192,11 +201,13 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 if !entries.contains(&provenance) {
                     entries.push(provenance);
                 }
-                mapping.push(MergedIdMapping {
-                    original_id: original_id.clone(),
-                    new_id: string_field(&kept, "id"),
-                    source_path: source_path.clone(),
-                });
+                if same {
+                    mapping.push(MergedIdMapping {
+                        original_id: original_id.clone(),
+                        new_id: string_field(&kept, "id"),
+                        source_path: source_path.clone(),
+                    });
+                }
                 existing_lines[position] = kept.to_string();
                 duplicates += 1;
                 continue;
@@ -393,7 +404,19 @@ fn read_index_lines(case_dir: &Path, required: bool) -> Result<Vec<String>, Stri
         }
         Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
     };
-    Ok(json_record_lines(&text))
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(i, line)| {
+            let at = || format!("{}:{}", path.display(), i + 1);
+            let row: serde_json::Value =
+                serde_json::from_str(line).map_err(|e| format!("{}: {e}", at()))?;
+            if string_field(&row, "id").is_empty() || string_field(&row, "source_path").is_empty() {
+                return Err(format!("{}: missing id/source_path", at()));
+            }
+            Ok(line.to_owned())
+        })
+        .collect()
 }
 
 pub(crate) fn load_target_lines(case_dir: &Path) -> Result<Vec<String>, String> {
@@ -443,6 +466,26 @@ fn line_id(line: &str) -> String {
         .ok()
         .map(|value| string_field(&value, "id"))
         .unwrap_or_default()
+}
+
+// A digest obtained now can stand in for a missing scan digest only
+// while the lossless source still agrees with that case's observation.
+fn merge_digest(row: &serde_json::Value) -> Option<String> {
+    if let Some(hash) = row["sha256"].as_str().filter(|h| !h.trim().is_empty()) {
+        return Some(hash.to_owned());
+    }
+    let path = crate::model::record_os_path(row)?;
+    let before = crate::audio_level::stat_stamp(&path)?;
+    if row["size_bytes"].as_u64() != Some(before.size)
+        || row["modified_unix"].as_u64() != before.binding().1
+        || row["modified_nanos"].as_u64().is_some_and(|n| {
+            before.modified_nanos.map(|t| t % 1_000_000_000) != Some(u128::from(n))
+        })
+    {
+        return None;
+    }
+    let digest = crate::audit::digest_file(&path).ok()?;
+    (crate::audio_level::stat_stamp(&path) == Some(before)).then_some(digest)
 }
 
 fn string_field(value: &serde_json::Value, key: &str) -> String {
@@ -867,6 +910,12 @@ mod tests {
             .filter_map(|r| r["source_path_raw_hex"].as_str())
             .collect();
         assert_eq!(raws.len(), 2, "{rows:?}");
+        assert_eq!(
+            crate::case_db::load_video_record_lines(&target)
+                .unwrap()
+                .len(),
+            3
+        );
         // Merging again recognises both by their lossless key (no growth).
         let again = merge_cases(&target, std::slice::from_ref(&source)).unwrap();
         assert_eq!(again.merged_records, 0);
@@ -1627,5 +1676,52 @@ mod tests {
 
         let _ = fs::remove_dir_all(&target);
         let _ = fs::remove_dir_all(&no_index);
+    }
+
+    #[test]
+    fn merge_measures_unhashed_observations_only_while_current() {
+        let dir = temp_case("measured", None);
+        for i in 0..30 {
+            let file = dir.join(format!("{i}.mp4"));
+            fs::write(&file, [i]).unwrap();
+            let (size, seconds) = crate::audio_level::stat_stamp(&file).unwrap().binding();
+            let mut row =
+                serde_json::json!({"source_path":file,"size_bytes":size,"modified_unix":seconds});
+            assert_eq!(
+                merge_digest(&row).unwrap(),
+                crate::audit::digest_file(&file).unwrap()
+            );
+            row["modified_unix"] = 1.into();
+            assert!(merge_digest(&row).is_none());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn redo_merge_rejects_path_conflicts_and_torn_rows() {
+        for (tag, input) in [
+            ("hash", row("vid_000001", "/a", 3, Some("bb"))),
+            ("torn", format!("{{\n{}", row("vid_000002", "/b", 3, None))),
+        ]
+        .into_iter()
+        .rev()
+        {
+            let t = temp_case(
+                &format!("{tag}-t"),
+                Some(&row("vid_000001", "/a", 3, Some("aa"))),
+            );
+            let source = temp_case(&format!("{tag}-s"), Some(&input));
+            let result = merge_cases(&t, std::slice::from_ref(&source));
+            if tag == "torn" {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    jsonl_ids(&t)[0]["merge_provenance"][0]["identity_conflict"],
+                    true
+                );
+            }
+            fs::remove_dir_all(t).unwrap();
+            fs::remove_dir_all(source).unwrap();
+        }
     }
 }

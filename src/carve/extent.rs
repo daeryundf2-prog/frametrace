@@ -450,6 +450,7 @@ pub(super) fn jpeg_extent(source: &Path, start: u64, span: u64) -> (u64, String)
     let mut cursor = start + 2;
     let mut segments = 0u32;
     let mut scans = 0u32;
+    let mut frame = false;
     let mut block = vec![0u8; 64 * 1024];
     loop {
         if cursor + 2 > hard_end {
@@ -468,6 +469,13 @@ pub(super) fn jpeg_extent(source: &Path, start: u64, span: u64) -> (u64, String)
         }
         match marker[1] {
             0xFF => cursor += 1,
+            0xD8 if scans > 0 => {
+                return (
+                    cursor - start,
+                    "JPEG truncated before next SOI (missing EOI)".into(),
+                );
+            }
+            0xD9 if scans == 0 || !frame => return not_jpeg(cursor - start),
             0xD9 => {
                 return (
                     cursor + 2 - start,
@@ -500,7 +508,7 @@ pub(super) fn jpeg_extent(source: &Path, start: u64, span: u64) -> (u64, String)
                         if carry {
                             carry = false;
                             if !matches!(byte, 0x00 | 0xD0..=0xD7 | 0xFF) {
-                                cursor += i as u64 - 1;
+                                cursor = cursor + i as u64 - 1;
                                 break 'scan;
                             }
                         }
@@ -523,6 +531,7 @@ pub(super) fn jpeg_extent(source: &Path, start: u64, span: u64) -> (u64, String)
                     break;
                 }
                 cursor += 2 + len;
+                frame |= matches!(marker[1],0xC0..=0xC3|0xC5..=0xC7|0xC9..=0xCB|0xCD..=0xCF);
                 segments += 1;
             }
         }

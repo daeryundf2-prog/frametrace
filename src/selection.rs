@@ -155,7 +155,8 @@ pub struct MarksFile {
 
 /// Minimal JSON field/array accessors reused by other modules (e.g. reading
 /// the video index for thumbnail generation).
-pub(crate) fn json_array_field(text: &str, key: &str) -> Option<String> {
+#[cfg(test)]
+fn json_array_field(text: &str, key: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(text)
         .ok()?
         .get(key)?
@@ -163,7 +164,8 @@ pub(crate) fn json_array_field(text: &str, key: &str) -> Option<String> {
         .map(|array| serde_json::Value::Array(array.clone()).to_string())
 }
 
-pub(crate) fn json_objects_in_array(array_text: &str) -> Vec<String> {
+#[cfg(test)]
+fn json_objects_in_array(array_text: &str) -> Vec<String> {
     serde_json::from_str::<serde_json::Value>(array_text)
         .ok()
         .and_then(|value| value.as_array().cloned())
@@ -174,7 +176,8 @@ pub(crate) fn json_objects_in_array(array_text: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn json_string_field(line: &str, key: &str) -> Option<String> {
+#[cfg(test)]
+fn json_string_field(line: &str, key: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(line)
         .ok()?
         .get(key)?

@@ -982,7 +982,7 @@ async function captureCurrentFrame(videoEl, recordId, btn) {
   const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
   const b64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
   await withBusy(btn, async () => {
-    const data = await viewerPost("/api/capture-frame", { id: recordId, image: b64, time: time.toFixed(6), clock });
+    const data = await viewerPost("/api/capture-frame", { caseBinding: DATA.caseBinding, id: recordId, image: b64, time: time.toFixed(6), clock });
     if (!data.ok) throw new Error(data.error || "");
     toast(tf("toast.captureSaved", { path: data.path }));
   }, { fail: err => (err instanceof TypeError || err instanceof SyntaxError) ? t("toast.captureOffline") : tf("toast.captureFail", { err: err?.message || "" }) });
@@ -1017,19 +1017,26 @@ function setRangePoint(which) {
   // position (same order as the panes, 60-details.js).
   const panes = [...els.mediaStage.querySelectorAll("video")].slice(1);
   const mates = panes.length ? matesOf(record).slice(0, panes.length) : [];
-  const store = now => storeRangePoints(which, [
-    { item: record, now },
-    ...mates.map((item, i) => ({ item, now: Number(panes[i].currentTime) }))
-  ]);
-  const shown = shownFrames.get(video);
-  const idle = !playerQueued && (!shown || !video.readyState);
-  if (idle) { store(Number(video.currentTime)); return; }
-  // IN is the start of the picture on screen, so the clip begins with it;
-  // OUT is the position inside the picture, so the clip still holds it.
-  onShownPicture(video, picture => {
-    if (picture === null) { toast(t("toast.pictureUnknown")); return; }
+  const players = [video, ...panes], items = [record, ...mates];
+  // A queued frame step may still be seeking when IN/OUT is pressed.
+  // Check readiness after it settles, but reject unrelated moves since the key.
+  const moves = players.map(v => shownFrames.get(v)?.moves);
+  return inPlayerOrder(async () => {
+    if (players.length !== items.length || players.some(v => v.readyState < 2)) {
+      toast(t("toast.pictureUnknown")); return;
+    }
+    const pictures = await Promise.all(players.map(pictureShown));
+    const live = els.mediaStage.querySelectorAll("video");
+    if (selectedRecord() !== record || players.some((v, i) => live[i] !== v ||
+        v.seeking || v.readyState < 2 || moves[i] !== shownFrames.get(v)?.moves ||
+        !Number.isFinite(pictures[i]))) {
+      toast(t("toast.pictureUnknown")); return;
+    }
     if (refuseLockedEdit()) return;
-    store(which === "in" ? picture : Math.max(Number(video.currentTime), picture + 0.002));
+    storeRangePoints(which, items.map((item, i) => {
+      const margin = Math.min(0.002, 0.5 / Math.max(item.fps || 30, item.tickRate || 0));
+      return { item, now: which === "in" ? pictures[i] : Math.max(players[i].currentTime, pictures[i] + margin) };
+    }));
   });
 }
 function storeRangePoints(which, points) {
@@ -1297,7 +1304,7 @@ async function exportRanges(btn) {
       if (ftSignal.aborted) return; // another case is open; the jobs sheet lists what was done
       const name = nameOf(record);
       if (stopped) { lines.push(`– ${name}: ${t("ranges.notStarted")}`); continue; }
-      const body = { id: record.id, path: record.path || "", start: range.in.toFixed(3), duration: (range.out - range.in).toFixed(3) };
+      const body = { caseBinding: DATA.caseBinding, sha256: record.sha256, id: record.id, path: record.path || "", start: range.in.toFixed(3), duration: (range.out - range.in).toFixed(3) };
       if (range.clock === "proxy") body.from_proxy = "true";
       if (exhibit) { body.burn_in = "true"; body.exhibit = `${exhibit}-${first + i}`; }
       try {
@@ -1334,7 +1341,7 @@ async function exportClip(btn, burn) {
   if (!ans) return;
   const tin = parseClipTime(ans.in), tout = parseClipTime(ans.out);
   if (!Number.isFinite(tin) || !Number.isFinite(tout) || tout <= tin) { toast(t("clip.badRange")); return; }
-  const body = { id: record.id, path: record.path || "", start: tin.toFixed(3), duration: (tout - tin).toFixed(3) };
+  const body = { caseBinding: DATA.caseBinding, sha256: record.sha256, id: record.id, path: record.path || "", start: tin.toFixed(3), duration: (tout - tin).toFixed(3) };
   if (range.clock === "proxy") body.from_proxy = "true";
   if (burn) { body.burn_in = "true"; body.exhibit = (ans.exhibit || "").trim(); }
   await withBusy(btn, async () => {

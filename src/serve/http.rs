@@ -1312,7 +1312,15 @@ pub(crate) fn serve_case_file_with(
     extras: &RequestExtras,
     state: &SharedState,
 ) -> Result<(), String> {
-    let case_dir = state_lock(state).case_dir.clone();
+    // Snapshot the same epoch and directory, even if a different case
+    // opens while verifying the generated review script.
+    let (case_dir, binding) = {
+        let guard = state_lock(state);
+        (
+            guard.case_dir.clone(),
+            (guard.case_epoch != 0).then(|| guard.case_binding()),
+        )
+    };
     let Some(case_dir) = case_dir else {
         return write_simple(stream, 404, b"no case loaded");
     };
@@ -1358,10 +1366,20 @@ pub(crate) fn serve_case_file_with(
     let head_only = HEAD_ONLY.with(std::cell::Cell::get);
     let mut verified_stream: Option<VerifiedStream> = None;
     let mut memory_body: Option<Vec<u8>> = None;
+    let mut suffix = String::new();
     let mut safety = content_safety_headers(&path, false, false);
     if is_script || is_page {
         match verify_for_serving(&case_dir, &path, total, is_page, head_only) {
             ServeVerdict::Trusted { script_src, body } => {
+                if is_script
+                    && full == case_dir.join("review/data-bundle.js")
+                    && let Some(binding) = binding
+                {
+                    suffix = format!(
+                        "\n;window.__FRAMETRACE_DATA__.caseBinding = {};\n",
+                        serde_json::json!(binding)
+                    );
+                }
                 if is_page {
                     safety = trusted_page_headers(script_src.as_deref());
                 }
@@ -1422,8 +1440,14 @@ pub(crate) fn serve_case_file_with(
     } else {
         ("private, max-age=60", String::new())
     };
+    let cache = if full == case_dir.join("review/data-bundle.js") {
+        "no-store"
+    } else {
+        cache
+    };
+    let wire_len = total + suffix.len() as u64;
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {total}\r\nCache-Control: {cache}\r\n{etag_header}X-Content-Type-Options: nosniff\r\n{REFERRER_POLICY}{safety}Connection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {wire_len}\r\nCache-Control: {cache}\r\n{etag_header}X-Content-Type-Options: nosniff\r\n{REFERRER_POLICY}{safety}Connection: close\r\n\r\n",
         mime_for(&path),
     );
     stream
@@ -1432,7 +1456,13 @@ pub(crate) fn serve_case_file_with(
     match verified_stream {
         Some(verified) => stream_verified(stream, &path, verified),
         None => stream_body(stream, &mut file, total),
+    }?;
+    if !head_only && !suffix.is_empty() {
+        stream
+            .write_all(suffix.as_bytes())
+            .map_err(|err| err.to_string())?;
     }
+    Ok(())
 }
 
 /// R7-S2: files up to this size are verified by reading them into memory
@@ -2248,15 +2278,10 @@ pub(crate) fn serve_media(
     // first request for it copies that one file out of the image (only
     // listed files of the bound case qualify ??never an arbitrary path).
     let case_dir = state_lock(state).case_dir.clone();
-    if !candidate.is_file()
-        && let Some(case_dir) = case_dir.as_deref()
+    if let Some(case_dir) = case_dir.as_deref()
         && let Err(err) = crate::lazy_extract::ensure_materialized(case_dir, &candidate)
     {
-        return write_simple(
-            stream,
-            502,
-            format!("?대?吏?먯꽌 ?곸긽???쎌? 紐삵뻽?듬땲?? {err}").as_bytes(),
-        );
+        return write_simple(stream, 502, extract_failure(&err).as_bytes());
     }
     let canonical = match candidate.canonicalize() {
         Ok(path) => path,
@@ -2405,11 +2430,7 @@ pub(crate) fn serve_thumb(
                 .and_then(|_| stream.write_all(&bytes))
                 .map_err(|err| format!("write failed: {err}"))
         }
-        Err(err) => write_simple(
-            stream,
-            502,
-            format!("?몃꽕?쇱쓣 留뚮뱾吏 紐삵뻽?듬땲?? {err}").as_bytes(),
-        ),
+        Err(err) => write_simple(stream, 502, thumb_failure(&err).as_bytes()),
     }
 }
 
@@ -2434,13 +2455,7 @@ fn make_thumb(
     if !allowed {
         return Err("path outside approved roots".to_string());
     }
-    let fresh = match (std::fs::metadata(&canonical), std::fs::metadata(thumb)) {
-        (Ok(source), Ok(thumb)) => match (source.modified(), thumb.modified()) {
-            (Ok(source), Ok(thumb)) => thumb >= source,
-            _ => false,
-        },
-        _ => false,
-    };
+    let fresh = crate::video_export::thumbnail_matches(&canonical, thumb, None);
     if fresh {
         return Ok(());
     }
@@ -2449,7 +2464,7 @@ fn make_thumb(
     }
     let ffmpeg = crate::tool_policy::resolve_tool_binary("ffmpeg", &["ffmpeg"])
         .map_err(|err| err.to_string())?;
-    let source_text = canonical.to_string_lossy().to_string();
+    let source_text = crate::video_export::media_path(&canonical)?.to_string();
     // A frame a few seconds in shows the scene better than a black first
     // frame; a clip shorter than that falls back to its start.
     crate::video_export::extract_review_thumbnail(
@@ -2841,4 +2856,19 @@ mod tests_origin_and_paths {
         let refusal = String::from_utf8_lossy(&remote_path_refusal(REMOTE_PATH_ERROR)).to_string();
         assert!(refusal.starts_with("HTTP/1.1 400 "), "{refusal}");
     }
+}
+
+fn extract_failure(err: &str) -> String {
+    format!("이미지에서 영상을 읽지 못했습니다 · {err}")
+}
+
+fn thumb_failure(err: &str) -> String {
+    format!("썸네일을 만들지 못했습니다 · {err}")
+}
+
+#[test]
+fn redo_failure_messages() {
+    assert!(extract_failure("E1").contains("이미지"));
+    assert!(thumb_failure("E2").contains("썸네일"));
+    assert!(thumb_failure("E2").contains("E2"));
 }

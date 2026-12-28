@@ -68,21 +68,25 @@ function trackShownFrame(video) {
   let timer = 0;
   const settle = () => {
     clearTimeout(timer);
-    shown.known = true;
+    shown.known = shown.time !== null;
     at = video.currentTime;
     shown.waiting.splice(0).forEach(done => done(shown.time));
   };
   const settleWhenQuiet = () => {
     clearTimeout(timer);
     timer = setTimeout(() => {
-      if (!video.seeking && shown.time !== null && !video.ownerDocument.hidden) settle();
+      if (!video.seeking && !video.ownerDocument.hidden) settle();
     }, reports ? 400 : 3000);
   };
   const next = () => video.requestVideoFrameCallback((_, meta) => {
     next();
     shown.time = meta.mediaTime;
     reports += 1;
-    if (resting || (!video.paused && !video.seeking && reports > 1)) settle();
+    // A paused seek can present its frame before even the seeking event.
+    // Tie that report to this position so seeking keeps it. Wait for seeked
+    // before releasing the next step, or the two seeks can overlap.
+    if (video.seeking && video.paused && shown.known) at = video.currentTime;
+    if (!video.seeking && (resting || (!video.paused && reports > 1))) settle();
     else settleWhenQuiet();
   });
   next();
@@ -97,6 +101,7 @@ function trackShownFrame(video) {
     clearTimeout(timer);
     if (shown.steps) shown.steps -= 1; else shown.moves += 1;
     resting = shown.known && video.paused;
+    if (!resting || video.currentTime !== at) shown.time = null;
     shown.known = false;
     reports = 0;
   });
@@ -104,7 +109,7 @@ function trackShownFrame(video) {
     if (video.seeking) return;
     // Known: the picture came first, and whoever asked since then waits.
     // A seek to where the player already is presents nothing.
-    if (shown.known || (resting && video.currentTime === at)) settle();
+    if (shown.known || (resting && (reports || video.currentTime === at))) settle();
     else settleWhenQuiet();
   });
   video.addEventListener("play", () => { resting = false; });
@@ -119,11 +124,17 @@ function trackShownFrame(video) {
 // A player that opened no file has no picture, only a position.
 function pictureShown(video) {
   const shown = shownFrames.get(video);
-  if (!shown || !video.readyState) return Promise.resolve(video.currentTime);
+  // Seeking can drop readyState to HAVE_METADATA until the new frame arrives.
+  // Keep the step queued for its presentation report, never use the seek time.
+  if (!shown || (!video.seeking && video.readyState < 2)) return Promise.resolve(null);
   if (shown.known && !video.seeking && video.paused) return Promise.resolve(shown.time);
   return new Promise(done => {
-    shown.waiting.push(done);
-    setTimeout(() => done(null), 5000);
+    const finish = time => { clearTimeout(timeout); done(time); };
+    const timeout = setTimeout(() => {
+      shown.waiting = shown.waiting.filter(f => f !== finish);
+      done(null);
+    }, 5000);
+    shown.waiting.push(finish);
   });
 }
 
@@ -166,7 +177,8 @@ function finestFrame() {
   const rec = typeof selectedRecord === "function" ? selectedRecord() : null;
   const tick = Number(rec?.tickRate);
   const average = frameDuration();
-  return { step: tick <= 240 ? Math.min(average, 1 / tick) : average, sure: tick <= 240 };
+  const sure = tick >= 1 && tick <= 1000;
+  return { step: sure ? Math.min(average, 1 / tick) : average, sure };
 }
 
 // Null = moved elsewhere meanwhile, or not reported: the step ends there.
@@ -184,9 +196,17 @@ async function showAt(video, time) {
 async function showNeighbour(video, dir) {
   const from = await pictureShown(video);
   if (from === null) return;
-  if (dir < 0) { await showAt(video, Math.max(0, from - 0.002)); return; }
-  const max = Number.isFinite(video.duration) ? video.duration : 1e9;
   const { step, sure } = finestFrame();
+  const epsilon = Math.min(0.002, step / 4);
+  if (dir < 0) {
+    const seen = await showAt(video, Math.max(0, from - epsilon));
+    if (seen !== null && seen < from - step - epsilon) {
+      // A shorter interval than advertised may lie in between.
+      await showAt(video, Math.max(0, from - 0.00001));
+    }
+    return;
+  }
+  const max = Number.isFinite(video.duration) ? video.duration : 1e9;
   let same = from; // the latest time known to still show `from`
   let probe = Math.min(max, from + 1.5 * step);
   let next = await showAt(video, probe);
@@ -199,15 +219,16 @@ async function showNeighbour(video, dir) {
     if (next === null) return;
   }
   if (next <= from) return; // the last picture
-  if (sure && next === first && Math.abs(next - from - step) < 0.002) return;
+  if (sure && next === first && Math.abs(next - from - step) < epsilon) return;
   // Something may lie in between: look right before it, then halve.
-  for (probe = next - 0.002; next - same > 0.003; probe = (same + next) / 2) {
+  for (probe = next - epsilon; next - same > epsilon * 1.5; probe = (same + next) / 2) {
     const seen = await showAt(video, probe);
     if (seen === null) return;
+    if (seen >= next) break;
     if (seen > from) next = seen;
     else same = probe;
   }
-  await showAt(video, Math.min(max, next + 0.001));
+  await showAt(video, Math.min(max, next + epsilon / 2));
 }
 
 // `held`: a key repeating faster than pictures can be found; its extra
@@ -289,6 +310,7 @@ function playerDescriptor() {
     status: record.status,
     statusLabel: statusLabel(record.status),
     src: mediaSrcFor(record),
+    caseBinding: DATA.caseBinding,
     clock: playsProxy(record) ? "proxy" : "source",
     mark: state.marks[record.id]?.status || "",
     tags: tagListFor(record),
@@ -326,11 +348,19 @@ const viewerBridge = {
   // reason) on the descriptor, so the pop-out never claims "실행 취소됨"
   // or a mark that did not happen.
   mark(status) {
+    if (status && typeof status === "object") {
+      if (state.activeId !== status.id || status.caseBinding !== DATA.caseBinding) return bridgeRefused("locked");
+      status = status.value;
+    }
     if (refuseLockedEdit()) return bridgeRefused("locked");
     markActive(status);
     return playerDescriptor();
   },
   toggleTag(tag) {
+    if (tag && typeof tag === "object") {
+      if (state.activeId !== tag.id || tag.caseBinding !== DATA.caseBinding) return bridgeRefused("locked");
+      tag = tag.value;
+    }
     if (refuseLockedEdit()) return bridgeRefused("locked");
     const id = state.activeId;
     if (id) {
@@ -361,7 +391,7 @@ const viewerBridge = {
     if (rid && seen.has(rid)) return seen.get(rid);
     const run = (async () => {
       try {
-        const body = arg && typeof arg === "object" ? { id: String(arg.id || "unknown"), image: String(arg.image || ""), time: String(arg.time || ""), clock: String(arg.clock || "") } : {};
+        const body = arg && typeof arg === "object" ? { caseBinding: arg.caseBinding, id: String(arg.id || "unknown"), image: String(arg.image || ""), time: String(arg.time || ""), clock: String(arg.clock || "") } : {};
         const data = await viewerPost("/api/capture-frame", body);
         return data && typeof data === "object" ? data : { ok: false, error: "?" };
       } catch (err) {
@@ -546,9 +576,9 @@ listEl.addEventListener("click",function(e){var it=e.target.closest(".li");if(!i
 listEl.addEventListener("keydown",function(e){if((e.key!=="Enter"&&e.key!==" ")||e.isComposing||e.keyCode===229)return;var it=e.target.closest(".li");if(!it)return;e.preventDefault();call("focus",it.dataset.id,function(d){if(d===undefined){dead();return;}applyDesc(d,true);});});
 function nav(step,autoplay){call("navigate",step,function(r){if(!r){dead();return;}applyDesc(r.descriptor,autoplay);if(!r.moved)note(step>0?${jsLit(t("player.last"))}:${jsLit(t("player.first"))});else note("");});}
 function refused(d){if(!d||!d.refused)return false;if(!d.none)applyDesc(d,false);note(d.refused);return true;}
-function doMark(m){if(!cur)return;call("focus",cur.id,function(f){if(f===undefined){dead();return;}call("mark",m||null,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,true);});});}
+function doMark(m){if(!cur)return;var edit={id:cur.id,caseBinding:cur.caseBinding,value:m||null};call("focus",edit.id,function(f){if(f===undefined){dead();return;}call("mark",edit,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,true);});});}
 function doHist(op){call(op,null,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,false);note(op==="undo"?${jsLit(t("player.undone"))}:${jsLit(t("player.redone"))});});}
-function doTag(t){if(!cur)return;call("focus",cur.id,function(f){if(f===undefined){dead();return;}call("toggleTag",t,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,false);});});}
+function doTag(t){if(!cur)return;var edit={id:cur.id,caseBinding:cur.caseBinding,value:t};call("focus",edit.id,function(f){if(f===undefined){dead();return;}call("toggleTag",edit,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,false);});});}
 var shownFrames=new WeakMap();
 ${trackShownFrame}
 ${pictureShown}
@@ -573,7 +603,7 @@ if(at===null||cur!==rec||(seen&&seen.moves!==moves)){note(${jsLit(t("toast.pictu
 var c=document.createElement("canvas");c.width=v.videoWidth;c.height=v.videoHeight;
 c.getContext("2d").drawImage(v,0,0);
 var du=c.toDataURL("image/jpeg",0.92);
-var arg={id:cur?cur.id:"unknown",image:du.slice(du.indexOf(",")+1),time:at.toFixed(6),clock:cur?cur.clock:"",rid:TOKEN+"-"+Date.now().toString(36)+"-"+(++capN)};
+var arg={caseBinding:cur?.caseBinding,id:cur?cur.id:"unknown",image:du.slice(du.indexOf(",")+1),time:at.toFixed(6),clock:cur?cur.clock:"",rid:TOKEN+"-"+Date.now().toString(36)+"-"+(++capN)};
 capture(arg);
 });
 };
@@ -591,7 +621,7 @@ capture(arg);
 var capN=0,CAP_MS=30000,PING_MS=1500;
 function shown(d){note(d.ok?${jsLit(t("player.savedPfx"))}+" "+d.path:d.auth?String(d.error||${jsLit(t("net.authRefused"))}):${jsLit(t("player.capFailPfx"))}+" "+(d.error||""));}
 function alive(cb){call("ping",null,function(d){cb(!!(d&&d.alive));},PING_MS);}
-function capDirect(arg){var body={id:arg.id,image:arg.image,time:arg.time,clock:arg.clock};
+function capDirect(arg){var body={caseBinding:arg.caseBinding,id:arg.id,image:arg.image,time:arg.time,clock:arg.clock};
 fetch("/api/capture-frame",{method:"POST",headers:{"Content-Type":"text/plain"},body:JSON.stringify(body)}).then(function(r){if(r.status===401)return{ok:false,auth:true,error:${jsLit(t("net.authRefused"))}};return r.json().catch(function(){return{ok:false,error:"HTTP "+r.status};});}).then(shown).catch(function(){note(${jsLit(t("player.capOffline"))})});}
 function capVia(arg,tries){call("capture",arg,function(d){if(d){shown(d);return;}alive(function(ok){if(ok&&tries<4)capVia(arg,tries+1);else note(ok?${jsLit(t("player.capSlow"))}:${jsLit(t("player.capUnsure"))});});},CAP_MS);}
 function capture(arg){alive(function(ok){if(ok)capVia(arg,0);else capDirect(arg);});}

@@ -76,6 +76,8 @@ const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) 
     untrustedValidationsByPath: new Map(), validationFlagsByPath: new Map(), recordStatusOf: () => ({ status: '' }),
   });
   vm.runInContext(src30.slice(src30.indexOf('const TIME_PATTERNS'), src30.indexOf('function channelLabel')) +
+    src30.slice(src30.indexOf('function fitsUnhashed'), src30.indexOf('const validationFlagsByPath')) +
+    src30.slice(src30.indexOf('function recoveryKey'), src30.indexOf('const recoveryPreviewKeys')) +
     src30.slice(src30.indexOf('function isDeletedEntry'), src30.indexOf('// A playable derived copy')) + src82, made);
   const row = { id: 'tframes:1', source: 'allocated-tails', stream: 'allocated-tails', grade: 'frames', name: 'tframes_1.avi', preview_path: 'tframes_1.avi', card_path: 'event/20261222_180000_F.avi' };
   const claims = (r) => { const rec = made.recoveryRecord(r); return [made.recordingTimeFor(rec), made.recTypeFor(rec), made.channelCodeOf(rec), made.wallStart(rec), rec.originalPath]; };
@@ -110,7 +112,7 @@ try {
   const card = (name) => page.locator('#recordGrid .card', { hasText: name });
   if (!(await until(async () => (await page.locator('#recordGrid .card').count()) === 4, 30000))) throw new Error('grid not ready');
   const shot = async (name) => { if (shots) { mkdirSync(shots, { recursive: true }); await page.screenshot({ path: join(shots, name + '.png') }); } };
-  const video = () => page.evaluate(() => { const v = document.querySelector('#mediaStage video'); return v ? { paused: v.paused, at: v.currentTime, ready: v.readyState, error: v.error && v.error.code } : null; });
+  const video = () => page.evaluate(() => { const v = document.querySelector('#mediaStage video'); return v ? { paused: v.paused, seeking: v.seeking, at: v.currentTime, ready: v.readyState, error: v.error && v.error.code } : null; });
   const title = () => page.locator('#mediaTitle').textContent();
   const toastText = () => page.locator('#toastHost').innerText().catch(() => '');
 
@@ -136,7 +138,11 @@ try {
   check('d. a typed time filters nothing away', (await page.locator('#recordGrid .card').count()) === 4);
   await shot('triage-time-hint');
   await page.keyboard.press('Enter');
-  const hit = await until(async () => { const v = await video(); return /143000_전방/.test(await title()) && v && v.at > 0 && v; });
+  // currentTime changes before timeupdate/seeked refresh the device clock.
+  const hit = await until(async () => {
+    const v = await video();
+    return /143000_전방/.test(await title()) && v && v.at > 0 && !v.seeking && v.ready >= 2 && v;
+  });
   check('d. Enter opens the video of that moment, at that moment', !!hit && hit.paused && Math.abs(hit.at - 5) < 0.2, `${await title()} ${JSON.stringify(hit)}`);
   check('d. the hint is gone after the jump', await page.locator('#queryHint').isHidden());
   check('d. the other channel of that moment is named', /같은 시각의 다른 영상: .*143000_후방/.test(await toastText()), (await toastText()).replace(/\s+/g, ' '));
@@ -185,8 +191,12 @@ try {
   await until(async () => page.evaluate(() => { const v = [...document.querySelectorAll('#mediaStage video')]; return v.length === 2 && v.every((x) => x.readyState >= 1); }));
   const seek = async (s) => { await page.evaluate((x) => { document.querySelector('#mediaStage video').currentTime = x; }, s); await until(async () => page.evaluate((x) => [...document.querySelectorAll('#mediaStage video')].every((v) => !v.seeking && Math.abs(v.currentTime - x) < 0.05), s)); };
   const ranges = async () => (await server.getJson('/api/records-meta')).annotations.marks.filter((m) => m.range_in != null || m.range_out != null || (m.range && (m.range.in != null || m.range.out != null)));
+  // The seek can finish before the panes report their displayed pictures.
+  // Do not supersede the pending IN with another seek or read OUT too early.
   await seek(2); await page.keyboard.press('i');
+  await page.locator('#rangeLabel').filter({ hasText: /2\.0s ~ —/ }).waitFor();
   await seek(4); await page.keyboard.press('o');
+  await page.locator('#rangeLabel').filter({ hasText: /2\.0s ~ 4\.0s/ }).waitFor();
   check('f. the toast names both channels', /전방\S* 구간 2\.0s ~ 4\.0s · 후방\S* 구간 2\.0s ~ 4\.0s/.test(await toastText()), (await toastText()).replace(/\s+/g, ' ').slice(0, 200));
   const openMenu = async () => { await page.click('#btnExportMenu'); await page.locator('#btnExportRanges').waitFor({ state: 'visible' }); return page.locator('#btnExportRanges').innerText(); };
   check('f. two ranges to export', /\(2\)/.test(await openMenu()));

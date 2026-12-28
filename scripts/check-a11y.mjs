@@ -34,6 +34,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { startIsolatedServer } from './lib/isolated-server.mjs';
+import { openStartScreen } from './lib/open-start-screen.mjs';
 import { routeTools } from './lib/tools-mock.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -355,21 +356,17 @@ const waitProject = async (page) => {
 };
 const PAGES = [
   { id: 'shell-empty', path: '/', prep: async (page) => {
-    await page.waitForSelector('#hViewerHost:not([hidden]), #inputCard:not([hidden])', { timeout: 20000 });
-    if (await page.locator('#hViewerHost').isVisible()) { await page.click('#hProjectBtn'); await page.click('#hProjectNew'); }
-    await page.waitForSelector('#inputCard:not([hidden])');
+    await openStartScreen(page);
     await page.waitForTimeout(500);
   } },
   // Contract §28: the 도구 panel (mocked /api/tools) and its confirm dialog.
   { id: 'shell-empty-tools', path: '/', route: (page) => routeTools(page), prep: async (page) => {
-    await page.waitForSelector('#hViewerHost:not([hidden]), #inputCard:not([hidden])', { timeout: 20000 });
-    if (await page.locator('#hViewerHost').isVisible()) { await page.click('#hProjectBtn'); await page.click('#hProjectNew'); }
+    await openStartScreen(page);
     await page.waitForSelector('#hToolsPanel:not([hidden])', { timeout: 8000 });
     await page.waitForTimeout(300);
   } },
   { id: 'shell-empty-tools-dialog', path: '/', route: (page) => routeTools(page), prep: async (page) => {
-    await page.waitForSelector('#hViewerHost:not([hidden]), #inputCard:not([hidden])', { timeout: 20000 });
-    if (await page.locator('#hViewerHost').isVisible()) { await page.click('#hProjectBtn'); await page.click('#hProjectNew'); }
+    await openStartScreen(page);
     await page.waitForSelector('#hToolsPanel:not([hidden])', { timeout: 8000 });
     await page.click('#hToolsList button[data-tool-install="ffmpeg"]');
     await page.waitForSelector('#dlgBackdrop:not([hidden])');
@@ -377,8 +374,7 @@ const PAGES = [
   } },
   // A running install (followed after a reload): progress + [중단].
   { id: 'shell-empty-tools-running', path: '/', route: (page) => routeTools(page, { steps: 100000, install: { id: 52731, tool: 'ffmpeg', state: 'downloading', stage: 'download', bytes: 1048576, total: 4194304, error: null, started_unix: 1, finished_unix: null, installed_files: [], audit_warning: null } }), prep: async (page) => {
-    await page.waitForSelector('#hViewerHost:not([hidden]), #inputCard:not([hidden])', { timeout: 20000 });
-    if (await page.locator('#hViewerHost').isVisible()) { await page.click('#hProjectBtn'); await page.click('#hProjectNew'); }
+    await openStartScreen(page);
     await page.waitForSelector('#hToolsList button[data-tool-cancel="ffmpeg"]', { timeout: 8000 });
     await page.waitForTimeout(300);
   } },

@@ -181,7 +181,7 @@ fn read_case_rows(case_dir: &Path) -> Result<(Vec<CaseRow>, Coverage), String> {
             id: row.id,
             source_path: row.source_path,
             size_bytes: row.size_bytes,
-            sha256: row.sha256,
+            sha256: row.sha256.filter(|h| !h.trim().is_empty()),
             stale: row.stale,
         })
         .collect();
@@ -249,7 +249,9 @@ fn diff_rows(
         // 2) Same source path: equal hashes cannot reach here (step 1 would
         // have matched), so a hashed B row means a mismatch; an unhashed B
         // row pairs on path+size.
-        if let Some(candidates) = b_by_path.get(a_row.path_key.as_str()) {
+        if !a_row.path_key.is_empty()
+            && let Some(candidates) = b_by_path.get(a_row.path_key.as_str())
+        {
             let mut size_pair: Option<usize> = None;
             let mut mismatch: Option<usize> = None;
             for &index in candidates {
@@ -264,7 +266,10 @@ fn diff_rows(
                         }
                     }
                     _ => {
-                        if size_pair.is_none() && b_row.size_bytes == a_row.size_bytes {
+                        if size_pair.is_none()
+                            && a_row.size_bytes.is_some()
+                            && b_row.size_bytes == a_row.size_bytes
+                        {
                             size_pair = Some(index);
                         }
                     }
@@ -619,5 +624,18 @@ mod tests {
         assert!(!outside.exists());
         let _ = fs::remove_dir_all(&case_a);
         let _ = fs::remove_dir_all(&case_b);
+    }
+
+    #[test]
+    fn missing_sizes_are_not_a_match() {
+        let row = r#"{"id":"a","source_path":"test"}"#;
+        let a = temp_case("unknown-a", row);
+        let b = temp_case("unknown-b", row);
+        assert_eq!(
+            compare_cases(&a, &b, &a.join("reports/case-compare.json"))
+                .unwrap()
+                .both_count,
+            0
+        );
     }
 }

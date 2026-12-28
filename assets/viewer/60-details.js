@@ -10,9 +10,14 @@ function drawTelemetry(report) {
   const note = document.getElementById("telemetryNote");
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const caveats = [report.trust_note, report.note].filter(Boolean).join(" · ");
+  if (report.trust === "unauth") {
+    note.textContent = caveats || t("telemetry.noPoints");
+    return;
+  }
   const pts = (report.points || []).filter(p => Number.isFinite(p.lat) && Number.isFinite(p.lon));
   if (pts.length < 2) {
-    note.textContent = report.note || t("telemetry.noPoints");
+    note.textContent = caveats || t("telemetry.noPoints");
     return;
   }
   // Relative track sketch — no basemap: the viewer stays fully offline.
@@ -39,7 +44,7 @@ function drawTelemetry(report) {
   ctx.beginPath(); ctx.arc(X(last), Y(last), 3.5, 0, 7); ctx.fill();
   const speed = Number.isFinite(report.max_speed_kmh) ? ` · ${tf("telemetry.maxSpeed", { v: report.max_speed_kmh.toFixed(0) })}` : "";
   const camm = report.camm ? ` · ${t("telemetry.cammCaveat")}` : "";
-  note.textContent = tf("telemetry.summary", { n: pts.length }) + speed + camm;
+  note.textContent = tf("telemetry.summary", { n: pts.length }) + speed + camm + (caveats ? " · " + caveats : "");
 }
 
 
@@ -89,12 +94,14 @@ function renderDetails() {
   if (mediaRenderedFor !== mediaKey || !els.mediaStage.firstElementChild) {
     const why = needsProxy(record);
     const online = location.protocol === "http:" || location.protocol === "https:";
-    if (mediaSrc && dualMates.length) {
+    if (mediaSrc && isJpeg(record)) {
+      els.mediaStage.innerHTML = `<img src="${escapeHtml(mediaSrc)}" alt="${escapeHtml(record.name || record.id)}" style="max-width:100%;max-height:100%;object-fit:contain">`;
+    } else if (mediaSrc && dualMates.length) {
       els.mediaStage.innerHTML = `<div class="dual-stage">${[record, ...dualMates].map(r =>
         `<div class="dual-pane"><video controls preload="metadata" src="${escapeHtml(mediaSrcFor(r))}"></video>` +
         `<span class="dual-label">${escapeHtml(`${channelLabel(channelCodeOf(r))} · ${r.originalName || r.name || r.id}`)}</span></div>`
       ).join("")}</div>`;
-      wireDualSync(els.mediaStage.querySelectorAll("video"));
+      wireDualSync(els.mediaStage.querySelectorAll("video"), [record, ...dualMates]);
     } else if (mediaSrc) {
       els.mediaStage.innerHTML = `<video controls preload="metadata" src="${escapeHtml(mediaSrc)}"></video>`;
     } else if (why && online) {

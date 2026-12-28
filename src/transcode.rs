@@ -72,6 +72,9 @@ pub fn unplayable_reason(
     video_codec: &str,
 ) -> Option<String> {
     let ext = ext.to_ascii_lowercase();
+    if matches!(ext.as_str(), "jpg" | "jpeg") {
+        return None;
+    }
     if PROPRIETARY_EXTS.contains(&ext.as_str()) {
         return Some(format!("proprietary extension .{ext}"));
     }
@@ -326,4 +329,9 @@ mod tests {
         assert_eq!((third.proxied, third.skipped_existing), (0, 1), "{third:?}");
         let _ = std::fs::remove_dir_all(&case_dir);
     }
+}
+
+#[test]
+fn redo_jpeg() {
+    assert!(unplayable_reason("jpg", Some(true), "image2", "mjpeg").is_none());
 }

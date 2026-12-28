@@ -253,3 +253,23 @@ cargo run -- deepfake-scan ./case-001 --retry-failed
 ```
 
 `scan-folder --deepfake` screens each indexed file during the scan; `deepfake-screen` prints one file's JSON report (add `--json-out` to save it); `deepfake-scan` covers every case record that lacks an artifact — indexed videos plus carved and filesystem-recovered files from E01 pipelines — and `--force`/`--retry-failed` control re-screening. Reports land in `case-001/artifacts/deepfake/<id>.json` and surface as band-colored badges in the evidence viewer after `make-review`. Full contract, tool resolution order, and framing rules: `docs/DEEPFAKE_LENS.md`.
+
+`deepfake-screen --json-out`은 새 파일에만 기록합니다. `doctor`는 사건 폴더를 명시한 경우에만 그 폴더에서 쓰기와 여유 공간을 확인합니다.
+
+기기 시각 검색과 표시는 달력에 있는 날짜만 사용합니다. 원본 직접 재생은 알려진 양의 시작 PTS를 반영하고 프록시는 0초부터 계산합니다.
+
+각인 내보내기는 원본 해시를 다시 계산하고 색인과 불일치하면 중단합니다. 선택 묶음에서는 SHA-256 불일치 사본을 제외하고 manifest에 사유와 실제 해시를 남깁니다.
+
+증분 스캔과 재개는 크기와 나노초 단위 수정 시각이 일치할 때만 결과를 재사용합니다. 크기나 해시가 바뀌면 이전 행과 검토 기록을 별도로 보존하고 새 ID로 색인합니다. 읽기 실패는 경고하고 마지막 확인 기록을 유지합니다. 초 단위 시각만 있는 구형 색인도 재분석에서 길이와 코덱을 유지합니다. 사건 병합은 손상 행에서 중단하며 동일 경로의 해시가 없으면 크기와 수정 시각이 기록과 일치하는 원본을 읽어 비교합니다. 해시가 다르거나 비교할 수 없으면 출처만 보존하고 주석 이관을 보류합니다.
+
+목록과 메타데이터가 다른 사건 전환 시점에 속하면 다시 조회합니다. 뷰어는 목록에서 받은 caseBinding을 캡처와 클립 요청에 그대로 보내며, 서버에서 사건을 다시 열거나 분석한 뒤 이전 요청은 거부됩니다.
+
+복구 후보는 이미지와 파티션별로 구분합니다. 드라이브 글자나 마운트 위치가 바뀌어도 같은 볼륨으로 확인되면 기존 ID를 유지합니다. 녹화 목록이 불완전한 카드는 일련번호와 이전 삭제 항목을 대조할 수 있을 때 경고와 함께 진행합니다. 미할당 영역 지도나 기존 미리보기의 출처를 확인할 수 없으면 복구를 중단합니다. 기존 파일은 보존합니다. 복구 목록을 읽지 못했다는 경고가 있으면 후보 수를 확정할 수 없습니다.
+
+프록시와 썸네일은 영수증에 입력·출력 SHA-256, 크기, 나노초 수정 시각을 기록합니다. 검토 시 크기와 시각이 그대로면 해시를 다시 계산하지 않습니다. 원본을 분리한 경우에도 색인과 모순되지 않는 검토 사본은 표시합니다. 구형 사본은 기존 색인 정보에 따라 경고와 함께 표시하며 원본 검증을 대신하지 않습니다. 입력 해시가 없는 구형 합성 영상 검사 보고서는 경로가 일치하면 과거 결과임을 표시하고 다음 검사 때 다시 분석합니다. JPEG는 영상 프록시 없이 사진으로 엽니다.
+
+DAV 내보내기 기록의 `video_frames`는 입력 레코드 수이며 `exported_video_frames`는 출력에서 디코드한 프레임 수입니다. 확인하지 못하면 `null`입니다. 일반 클립의 프레임 비교는 도구 출력이 16 MiB를 넘으면 미검증으로 알립니다. 수리한 MP4는 참조 영상의 전체 프레임 수와 총 재생 시간으로 평균 프레임률을 계산합니다. 유효한 시간표가 없으면 30 fps 가정과 길이 불확실성을 표시합니다.
+
+해시 색인이 없는 구형 사건은 출처를 확인하지 못했다는 경고와 함께 예전 프록시 이름을 지원합니다. 원본 일치를 확인하려면 재색인하고 프록시를 다시 만드십시오. 비유니코드 경로를 손실 없이 도구에 전달할 수 없으면 해당 파일은 변환과 선별 내보내기에서 보류합니다.
+
+판독 대기 상태나 충돌 일지를 읽을 수 없으면 패키지 생성을 중단합니다. `package-case --allow-pending`으로 계속하면 해당 사유와 예외 사용을 패키지 README와 manifest에 남깁니다. 검토용 썸네일의 로컬 해시 영수증은 패키지에서 제외합니다.

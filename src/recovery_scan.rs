@@ -59,6 +59,9 @@ const MIN_TAIL_BYTES: u64 = 1024 * 1024;
 /// One deleted video the review can show before it is read out.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RecoveryCandidate {
+    /// Suffix shared with the two block maps published by this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_run: Option<String>,
     /// Always [`ROW_KIND`].
     pub kind: String,
     /// `fls:<inode>` (the id the viewer always gave deleted entries, so
@@ -485,7 +488,7 @@ struct DeletedEntry {
 const MIN_SNIFF_BYTES: u64 = 256 * 1024;
 
 fn deleted_video_entries(case_dir: &Path) -> Result<Vec<DeletedEntry>, String> {
-    let Some(path) = crate::lazy_extract::latest_entries_jsonl(case_dir) else {
+    let Some(path) = crate::lazy_extract::published_entries_jsonl(case_dir) else {
         return Ok(Vec::new());
     };
     let text = fs::read_to_string(&path)
@@ -904,6 +907,7 @@ fn add_region_candidates(
         };
         let name = format!("{}carve_{image_offset}.{extension}", region.prefix);
         candidates.push(RecoveryCandidate {
+            map_run:None,
             kind: ROW_KIND.to_string(),
             id: format!("{}carve:{image_offset}", region.prefix),
             source: region.stream.to_string(),
@@ -983,6 +987,7 @@ fn add_region_candidates(
         let size = run.end - run.start;
         let name = format!("{}frames_{image_offset}.{extension}", region.prefix);
         candidates.push(RecoveryCandidate {
+            map_run: None,
             kind: ROW_KIND.to_string(),
             id: format!("{}frames:{image_offset}", region.prefix),
             source: region.stream.to_string(),
@@ -1037,7 +1042,7 @@ fn allocated_tails(
     unit: u64,
     tick: &(dyn Fn(u64) + Sync),
 ) -> Tails {
-    let files: Vec<(String, String, u64)> = crate::lazy_extract::latest_entries_jsonl(case_dir)
+    let files: Vec<(String, String, u64)> = crate::lazy_extract::published_entries_jsonl(case_dir)
         .and_then(|path| fs::read_to_string(path).ok())
         .unwrap_or_default()
         .lines()
@@ -1354,15 +1359,141 @@ pub(crate) fn write_candidates(
     scanned_unix: u64,
     candidates: &[RecoveryCandidate],
 ) -> Result<PathBuf, String> {
+    write_run(case_dir, &scanned_unix.to_string(), candidates)
+}
+
+// A location is not an identity. Sample the decoded volume, so a raw
+// image and its E01 copy have the same namespace after a move.
+fn volume_key(reader: &mut (impl Read + std::io::Seek), base: u64) -> Option<String> {
+    use std::io::SeekFrom;
+    let end = reader.seek(SeekFrom::End(0)).ok()?;
+    let len = end.checked_sub(base)?;
+    if len == 0 {
+        return None;
+    }
+    let mut sample = len.to_le_bytes().to_vec();
+    for (pos, count) in [
+        (base, 4 * 1024 * 1024),
+        (base + len / 2, 65536),
+        (base + len.saturating_sub(65536), 65536),
+    ] {
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        reader.take(count).read_to_end(&mut sample).ok()?;
+    }
+    Some(crate::sha256::digest_bytes(&sample))
+}
+
+fn image_key(path: &str, offset: u64) -> Option<String> {
+    let mut reader = crate::ewf::open_image(Path::new(path)).ok()?;
+    volume_key(&mut reader, offset.checked_mul(512)?)
+}
+
+/// The same finds at the same places: the image of an earlier scan whose
+/// recorded location no longer exists.
+fn same_finds(previous: &[RecoveryCandidate], rows: &[RecoveryCandidate], origin: &str) -> bool {
+    let keys = |rows: &[RecoveryCandidate]| {
+        let mut keys: Vec<_> = rows
+            .iter()
+            .map(|r| (r.id.clone(), r.name.clone(), r.size_bytes, r.image_offset))
+            .collect();
+        keys.sort();
+        keys
+    };
+    !previous.is_empty()
+        && previous.iter().all(|row| row.image_path == origin)
+        && keys(previous) == keys(rows)
+}
+
+fn scope_candidates(
+    case_dir: &Path,
+    rows: &mut [RecoveryCandidate],
+    key: Option<String>,
+) -> Result<(), String> {
+    let Some(first) = rows.first() else {
+        return Ok(());
+    };
+    let dir = case_dir.join("db/filesystem");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let origin = dir.join("recovery-origin.json");
+    let mut original: serde_json::Value = match fs::read(&origin) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let previous = checked_candidates(case_dir)?;
+            let initial = previous.first().unwrap_or(first);
+            serde_json::json!([initial.image_path, initial.partition_offset])
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let offset = original[1].as_u64().ok_or("invalid recovery origin")?;
+    let path = original[0]
+        .as_str()
+        .ok_or("invalid recovery origin")?
+        .to_owned();
+    let same_path = path == first.image_path;
+    if original.get(2).is_none_or(serde_json::Value::is_null) {
+        let known = if same_path && offset == first.partition_offset {
+            key.clone()
+        } else {
+            image_key(&path, offset).or_else(|| {
+                (offset == first.partition_offset
+                    && crate::lazy_extract::same_listing(
+                        case_dir,
+                        &path,
+                        &first.image_path,
+                        offset,
+                    )
+                    && checked_candidates(case_dir)
+                        .is_ok_and(|previous| same_finds(&previous, rows, &path)))
+                .then(|| key.clone())
+                .flatten()
+            })
+        };
+        original = serde_json::json!([path, offset, known]);
+        crate::util::write_text_atomic(&origin, &original.to_string())
+            .map_err(|e| e.to_string())?;
+    }
+    if offset == first.partition_offset
+        && match (original[2].as_str(), key.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => same_path,
+        }
+    {
+        return Ok(());
+    }
+    let source = crate::sha256::digest_bytes(
+        format!(
+            "{}:{}",
+            first.partition_offset,
+            key.as_deref().unwrap_or(&first.image_path)
+        )
+        .as_bytes(),
+    );
+    for row in rows {
+        let scope = &source[..24];
+        row.id = format!("{}:{scope}", row.id);
+        row.preview_path = row.preview_path.replacen(
+            "artifacts/Recovery/",
+            &format!("artifacts/Recovery/{scope}/"),
+            1,
+        );
+    }
+    Ok(())
+}
+
+fn write_run(
+    case_dir: &Path,
+    run: &str,
+    candidates: &[RecoveryCandidate],
+) -> Result<PathBuf, String> {
     let candidates_path = case_dir
         .join("db/filesystem")
-        .join(format!("recovery-candidates-{scanned_unix}.jsonl"));
+        .join(format!("recovery-candidates-{run}.jsonl"));
     let mut jsonl = String::new();
     for candidate in candidates {
         jsonl.push_str(&serde_json::to_string(candidate).map_err(|err| err.to_string())?);
         jsonl.push('\n');
     }
-    write_text(&candidates_path, &jsonl)
+    crate::util::write_text_atomic(&candidates_path, &jsonl)
         .map_err(|err| format!("failed to write {}: {err}", candidates_path.display()))?;
     Ok(candidates_path)
 }
@@ -1712,6 +1843,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         }
         places.push(place);
         candidates.push(RecoveryCandidate {
+            map_run: None,
             kind: ROW_KIND.to_string(),
             id: format!("fat:{slot}"),
             source: SOURCE_FAT_ENTRY.to_string(),
@@ -1864,7 +1996,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             ));
         }
         let first = candidates.len();
-        let reader = std::cell::RefCell::new(volume);
+        let reader = std::cell::RefCell::new(&mut *volume);
         add_region_candidates(
             &ImageTarget {
                 image: image.to_string(),
@@ -1917,6 +2049,16 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
                 crate::place_history::names(&row.former_files).replace(" → ", ", ")
             ));
         }
+    }
+    // Direct cards use the serial, size and previous deleted recordings
+    // in recover_from_card. Their display label includes the current slot.
+    if !image.starts_with(crate::card_recovery::CARD_PREFIX) {
+        let base = volume.base();
+        scope_candidates(
+            case_dir,
+            &mut candidates,
+            volume_key(volume.reader_mut(), base),
+        )?;
     }
     Ok((candidates, scan))
 }
@@ -2297,6 +2439,7 @@ fn scan_deleted_tsk(
             ),
         };
         candidates.push(RecoveryCandidate {
+            map_run: None,
             kind: ROW_KIND.to_string(),
             id: format!("fls:{}", entry.inode),
             source: "deleted-entry".to_string(),
@@ -2444,7 +2587,22 @@ fn scan_deleted_tsk(
     }
 
     let dir = case_dir.join("db/filesystem");
-    let map_path = dir.join(format!("unalloc-map-{scanned_unix}.json"));
+    let run = format!(
+        "{scanned_unix}-{:09}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .subsec_nanos()
+    );
+    scope_candidates(
+        case_dir,
+        &mut candidates,
+        image_key(&target.image, target.offset),
+    )?;
+    for row in &mut candidates {
+        row.map_run = Some(run.clone());
+    }
+    let map_path = dir.join(format!("unalloc-map-{run}.json"));
     let map = UnallocMap {
         image_path: target.image.clone(),
         partition_offset: target.offset,
@@ -2457,7 +2615,7 @@ fn scan_deleted_tsk(
         &serde_json::to_string(&map).map_err(|err| err.to_string())?,
     )
     .map_err(|err| format!("failed to write {}: {err}", map_path.display()))?;
-    let tail_map_path = dir.join(format!("tail-map-{scanned_unix}.json"));
+    let tail_map_path = dir.join(format!("tail-map-{run}.json"));
     let tail_map = UnallocMap {
         image_path: target.image.clone(),
         partition_offset: target.offset,
@@ -2470,7 +2628,7 @@ fn scan_deleted_tsk(
         &serde_json::to_string(&tail_map).map_err(|err| err.to_string())?,
     )
     .map_err(|err| format!("failed to write {}: {err}", tail_map_path.display()))?;
-    let candidates_path = write_candidates(case_dir, scanned_unix, &candidates)?;
+    let candidates_path = write_run(case_dir, &run, &candidates)?;
     summary.candidates_path = candidates_path.clone();
 
     crate::tsk::append_tsk_audit(
@@ -2512,33 +2670,194 @@ pub(crate) fn newest_named(case_dir: &Path, prefix: &str, suffix: &str) -> Optio
         .max()
 }
 
-/// The newest scan's candidate rows as JSONL text ("" when none) — appended
-/// to the `flsEntries` the viewer receives.
-pub fn latest_candidates_jsonl(case_dir: &Path) -> String {
-    newest_named(case_dir, "recovery-candidates-", ".jsonl")
-        .and_then(|path| fs::read_to_string(path).ok())
-        .unwrap_or_default()
+pub(crate) fn checked_candidates(case_dir: &Path) -> Result<Vec<RecoveryCandidate>, String> {
+    let (rows, error) = readable_candidates(case_dir);
+    match error {
+        Some(err) => Err(err),
+        None => Ok(rows),
+    }
 }
 
-/// Whether a scan for deleted videos has run for the case.
+// The viewer and individual reads can use independently valid rows.
+// Summaries and scans still require an intact snapshot.
+pub(crate) fn readable_candidates(case_dir: &Path) -> (Vec<RecoveryCandidate>, Option<String>) {
+    let mut warning = None;
+    match read_candidates(case_dir, &mut warning) {
+        Ok(rows) => (rows, warning),
+        Err(e) => (Vec::new(), Some(e)),
+    }
+}
+fn read_candidates(
+    case_dir: &Path,
+    warning: &mut Option<String>,
+) -> Result<Vec<RecoveryCandidate>, String> {
+    let dir = case_dir.join("db/filesystem");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    let mut best = None;
+    for entry in entries {
+        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        if let Some(run) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("recovery-candidates-"))
+            .and_then(|n| n.strip_suffix(".jsonl"))
+        {
+            let mut parts = run.split('-').map(|v| v.parse::<u64>().unwrap_or_default());
+            let key = (parts.next(), parts.next());
+            best = best.max(Some((key, path)));
+        }
+    }
+    let Some((_, path)) = best else {
+        return Ok(vec![]);
+    };
+    let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let run = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap()
+        .trim_start_matches("recovery-candidates-");
+    let mut rows = Vec::new();
+    for (i, line) in text.split(|b| *b == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let parsed = serde_json::from_slice::<RecoveryCandidate>(line)
+            .map_err(|e| e.to_string())
+            .and_then(|mut row| {
+                if row.map_run.as_ref().is_some_and(|v| v != run) {
+                    return Err("map run mismatch".into());
+                }
+                if row.byte_runs.is_empty() && row.stream_offset.is_some() {
+                    row.map_run = Some(run.into());
+                }
+                Ok(row)
+            });
+        match parsed {
+            Ok(row) => rows.push(row),
+            Err(err) => {
+                warning.get_or_insert_with(|| {
+                    format!(
+                        "{}:{}: {err} (partial recovery listing)",
+                        path.display(),
+                        i + 1
+                    )
+                });
+            }
+        }
+    }
+    Ok(rows)
+}
+
+pub(crate) fn viewer_candidates(case_dir: &Path) -> Vec<serde_json::Value> {
+    let (rows, warning) = readable_candidates(case_dir);
+    let mut entries: Vec<_> = rows
+        .into_iter()
+        .map(|r| serde_json::to_value(r).expect("candidate"))
+        .collect();
+    if let Some(w) = warning {
+        eprintln!("warning: {w}");
+        entries.push(serde_json::json!({"kind":"recovery-warning","message":w}));
+    }
+    entries
+}
+
+pub fn latest_candidates_jsonl(case_dir: &Path) -> String {
+    let (rows, warning) = readable_candidates(case_dir);
+    if let Some(w) = warning {
+        eprintln!("warning: {w}");
+    }
+    rows.iter()
+        .map(|r| serde_json::to_string(r).expect("candidate"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub(crate) fn scanned(case_dir: &Path) -> bool {
     newest_named(case_dir, "recovery-candidates-", ".jsonl").is_some()
 }
 
+#[cfg(test)]
 pub(crate) fn latest_candidates(case_dir: &Path) -> Vec<RecoveryCandidate> {
-    latest_candidates_jsonl(case_dir)
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+    checked_candidates(case_dir).unwrap()
+}
+
+pub(crate) fn verify_preview(
+    case_dir: &Path,
+    row: &RecoveryCandidate,
+    target: &Path,
+) -> Result<(), String> {
+    let lane = crate::audit::read_lane_rows(&case_dir.join("evidence/logs/tsk-audit.jsonl"))?;
+    // Audit paths are absolute, but the case root may have moved.
+    let relative = |path: &str| {
+        let path = path.replace('\\', "/");
+        path.rsplit_once("/artifacts/Recovery/")
+            .map(|(_, tail)| tail.to_owned())
+            .or_else(|| path.strip_prefix("artifacts/Recovery/").map(str::to_owned))
+    };
+    let logged = |path: &Path| {
+        let key = relative(path.to_str()?)?;
+        lane.usable()
+            .rev()
+            .find(|entry| {
+                entry.value["output_path"]
+                    .as_str()
+                    .and_then(relative)
+                    .as_ref()
+                    == Some(&key)
+            })
+            .map(|entry| &entry.value)
+    };
+    let matches = |entry: &serde_json::Value| {
+        (entry["image_path"] == row.image_path
+            || entry["image_path"].as_str().is_some_and(|old| {
+                if old.starts_with(crate::card_recovery::CARD_PREFIX) {
+                    return false;
+                }
+                let Ok(bytes) = fs::read(case_dir.join("db/filesystem/recovery-origin.json"))
+                else {
+                    return false;
+                };
+                let Ok(origin) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    return false;
+                };
+                origin[0] == old
+                    && origin[1] == row.partition_offset
+                    && origin[2].is_string()
+                    && image_key(&row.image_path, row.partition_offset).as_deref()
+                        == origin[2].as_str()
+            }))
+            && entry["partition_offset"] == row.partition_offset
+            && (entry["id"] == row.id
+                || entry["candidate_id"] == row.id
+                || (entry["event"] == "recover-inode"
+                    && entry.get("candidate_id").is_none()
+                    && row.source == "deleted-entry"
+                    && row.inode.is_some()
+                    && entry["inode"].as_str() == row.inode.as_deref()))
+    };
+    if let Some(entry) = logged(target)
+        && entry["sha256"] == crate::media_receipt::review_digest(target)?
+        && (matches(entry)
+            || (entry["event"] == "repair-video"
+                && logged(&target.with_extension("raw"))
+                    .is_some_and(|raw| matches(raw) && raw["sha256"] == entry["source_sha256"])))
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: recovery source or output hash unverified",
+        target.display()
+    ))
 }
 
 /// Makes `path` exist when it is the preview path of a candidate of the
 /// newest scan, reading that one candidate out of the image. `Ok(false)`
 /// when `path` is no such candidate.
 pub fn ensure_candidate(case_dir: &Path, path: &Path) -> Result<bool, String> {
-    if path.is_file() {
-        return Ok(true);
-    }
     let wanted = path_key(&crate::util::strip_windows_extended_prefix(path));
     let roots: Vec<PathBuf> = [
         Some(case_dir.to_path_buf()),
@@ -2554,7 +2873,10 @@ pub fn ensure_candidate(case_dir: &Path, path: &Path) -> Result<bool, String> {
     {
         return Ok(false);
     }
-    let candidates = latest_candidates(case_dir);
+    let (candidates, warning) = readable_candidates(case_dir);
+    if let Some(w) = &warning {
+        eprintln!("warning: {w}");
+    }
     let Some((target, candidate)) = candidates.iter().find_map(|candidate| {
         roots
             .iter()
@@ -2562,10 +2884,11 @@ pub fn ensure_candidate(case_dir: &Path, path: &Path) -> Result<bool, String> {
             .find(|full| path_key(full) == wanted)
             .map(|full| (full, candidate))
     }) else {
-        return Ok(false);
+        return warning.map_or(Ok(false), Err);
     };
     let lock = crate::lazy_extract::lock_target(case_dir, &wanted)?;
     if target.is_file() {
+        verify_preview(case_dir, candidate, &target)?;
         return Ok(true);
     }
     let read = match candidate.source.as_str() {
@@ -2579,7 +2902,7 @@ pub fn ensure_candidate(case_dir: &Path, path: &Path) -> Result<bool, String> {
             validate_in_background(case_dir, &target);
             Ok(true)
         }
-        Err(_) if target.is_file() => Ok(true),
+        Err(_) if target.is_file() => verify_preview(case_dir, candidate, &target).map(|()| true),
         Err(err) => Err(format!("{}: {err}", candidate.name)),
     }
 }
@@ -2708,7 +3031,7 @@ fn read_deleted_entry(
         timeout_secs: None,
         extract: false,
     };
-    crate::tsk::recover_inode_in(case_dir, &context, &options, true).map(|_| ())
+    crate::tsk::recover_candidate(case_dir, &context, &options, true, Some(candidate)).map(|_| ())
 }
 
 /// Writes at most `limit` bytes after skipping `skip` (an unallocated
@@ -2897,7 +3220,9 @@ fn read_unallocated(
     // video's header at `target`.
     if let Some(kind) = frame_kind(candidate) {
         let raw = target.with_extension("raw");
-        if !raw.is_file() {
+        if raw.is_file() {
+            verify_preview(case_dir, candidate, &raw)?;
+        } else {
             let as_read = RecoveryCandidate {
                 signature: Some("frame-run".to_string()),
                 ..candidate.clone()
@@ -2912,8 +3237,16 @@ fn read_unallocated(
             crate::fatfs::copy_runs(&mut image, runs, sink).map(|written| (written, 0))
         });
     }
-    let map_path = newest_named(case_dir, map_prefix(&candidate.stream), ".json")
-        .ok_or_else(|| format!("the {} map of the scan is missing", candidate.stream))?;
+    let run = candidate
+        .map_run
+        .as_deref()
+        .ok_or("candidate lacks scan run")?;
+    if !run.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return Err("invalid map run".into());
+    }
+    let map_path = case_dir
+        .join("db/filesystem")
+        .join(format!("{}{run}.json", map_prefix(&candidate.stream)));
     let map: UnallocMap = serde_json::from_str(
         &fs::read_to_string(&map_path)
             .map_err(|err| format!("failed to read {}: {err}", map_path.display()))?,
@@ -2922,6 +3255,19 @@ fn read_unallocated(
     let stream_offset = candidate
         .stream_offset
         .ok_or_else(|| "candidate has no stream offset".to_string())?;
+    if map.unit_bytes == 0
+        || map.unit_bytes != candidate.unit_bytes
+        || map.partition_offset != candidate.partition_offset
+        || map.image_path != candidate.image_path
+        || stream_offset
+            .checked_add(candidate.size_bytes)
+            .is_none_or(|end| end > map.stream_bytes)
+    {
+        return Err(format!(
+            "{}: candidate and block map disagree",
+            map_path.display()
+        ));
+    }
     let unit = map.unit_bytes;
     let intra = stream_offset % unit;
     let units = (intra + candidate.size_bytes).div_ceil(unit);
@@ -3182,5 +3528,112 @@ mod tests {
         window.feed(b"ab").unwrap();
         window.feed(b"cdefghij").unwrap();
         assert_eq!(window.inner, b"defgh");
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    fn fixture(tag: &str) -> (PathBuf, RecoveryCandidate) {
+        let root = std::env::temp_dir().join(format!("ft-binding-{tag}-{}", std::process::id()));
+        let dir = root.join("db/filesystem");
+        fs::create_dir_all(&dir).unwrap();
+        let row: RecoveryCandidate = serde_json::from_value(serde_json::json!({
+        "kind":ROW_KIND,"id":"ucarve:8","source":"unallocated","size_bytes":1,"size_exact":true,
+        "name":"x","extension":"mp4","image_path":"A","partition_offset":0,"unit_bytes":512,
+        "total_units":1,"overwritten_units":0,"stream_offset":0,"grade":"unknown","note":"",
+        "preview_path":"artifacts/Recovery/x.mp4"
+        }))
+        .unwrap();
+        write_candidates(&root, 1, std::slice::from_ref(&row)).unwrap();
+        (root, row)
+    }
+    #[test]
+    fn redo_wrong_map() {
+        let (root, row) = fixture("wrong");
+        let wrong = UnallocMap {
+            image_path: "B".into(),
+            partition_offset: 99,
+            unit_bytes: 0,
+            stream_bytes: 1,
+            runs: UnitRuns::default(),
+        };
+        fs::write(
+            root.join("db/filesystem/unalloc-map-2.json"),
+            serde_json::to_vec(&wrong).unwrap(),
+        )
+        .unwrap();
+        assert!(read_unallocated(&root, &row, &root.join("preview")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn legacy_inode_preview_follows_the_case_only() {
+        let (root, mut row) = fixture("legacy");
+        row.source = "deleted-entry".into();
+        row.id = "fls:74".into();
+        row.inode = Some("74".into());
+        let out = root.join(&row.preview_path);
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("evidence/logs")).unwrap();
+        fs::write(&out, b"A").unwrap();
+        crate::tsk::append_tsk_audit(&root,&serde_json::json!({
+            "event":"recover-inode","image_path":"A","inode":"74","partition_offset":0,
+            "output_path":format!("previous/{}",row.preview_path),"sha256":crate::audit::digest_file(&out).unwrap()
+        }).to_string()).unwrap();
+        verify_preview(&root, &row, &out).unwrap();
+        row.image_path = "B".into();
+        assert!(verify_preview(&root, &row, &out).is_err());
+        row.image_path = "A".into();
+        fs::write(&out, b"B").unwrap();
+        assert!(verify_preview(&root, &row, &out).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn redo_existing_preview() {
+        let (root, row) = fixture("preview");
+        let out = root.join(row.preview_path);
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::write(&out, b"B").unwrap();
+        assert!(ensure_candidate(&root, &out).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn a_torn_row_does_not_hide_its_neighbors() {
+        let (root, row) = fixture("partial");
+        let mut bytes = Vec::new();
+        for i in 0..30 {
+            let mut row = row.clone();
+            row.id = format!("ucarve:{i}");
+            if i == 10 {
+                bytes.extend_from_slice(b"{\xff\n");
+            }
+            bytes.extend(serde_json::to_vec(&row).unwrap());
+            bytes.push(b'\n');
+        }
+        fs::write(
+            root.join("db/filesystem/recovery-candidates-2.jsonl"),
+            bytes,
+        )
+        .unwrap();
+        assert!(checked_candidates(&root).is_err());
+        let seen = viewer_candidates(&root);
+        assert_eq!(seen.len(), 31);
+        assert_eq!(seen[29]["id"], "ucarve:29");
+        assert_eq!(seen[30]["kind"], "recovery-warning");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn redo_failed_listing() {
+        let (root, _) = fixture("list");
+        fs::write(root.join("db/videos.jsonl"), "").unwrap();
+        fs::write(root.join("db/filesystem/recovery-candidates-2.jsonl"), "{").unwrap();
+        assert!(
+            crate::client_summary::render(
+                &root,
+                &crate::client_summary::Moment::parse("2026-01-01 10:00", 0, 1).unwrap()
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

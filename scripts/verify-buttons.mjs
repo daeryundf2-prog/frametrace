@@ -60,7 +60,13 @@ const GLYPHS = /[◐☀⏻⤢⧉▾↗✓✕☰⚠⤓▸]/;
 const REQUIRED_ICONS = ['check', 'flag', 'question', 'x', 'warning', 'info', 'menu', 'chevron-down', 'chevron-right', 'chevron-up', 'external', 'theme', 'power', 'popout', 'fullscreen', 'download', 'camera', 'clip', 'court', 'proxy', 'dual', 'pip', 'theater', 'skip-back', 'skip-fwd', 'step-back', 'step-fwd', 'in', 'out', 'play', 'pause', 'search', 'filter', 'folder', 'file-image', 'project', 'activity', 'report', 'tools', 'help', 'close', 'undo', 'redo', 'tag', 'save', 'refresh', 'copy', 'calendar', 'lock', 'spinner'];
 
 // In-page: composited colours + metrics for one element (self-contained).
-function snapshotFn(el) {
+async function snapshotFn(el) {
+  // Live buttons transition for 120 ms. Sample the rendered state, not the
+  // first frame of its transition. Busy spinners can animate indefinitely.
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  await Promise.allSettled(el.getAnimations()
+    .filter(animation => animation instanceof CSSTransition)
+    .map(animation => animation.finished));
   const parse = (s) => {
     let m = /^rgba?\(([^)]+)\)$/.exec(s);
     if (m) { const p = m[1].split(/[ ,\/]+/).filter(Boolean).map(Number); return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 }; }
@@ -103,27 +109,22 @@ async function probeStates(page, handle, label, where, report, { toggleDisabled 
   await handle.scrollIntoViewIfNeeded().catch(() => {});
   await handle.evaluate((e) => e.blur && e.blur());
   await page.mouse.move(0, 0);
-  await page.waitForTimeout(30);
   const def = await snap();
   await handle.hover();
-  await page.waitForTimeout(40);
   const hov = await snap();
   await page.mouse.down();
-  await page.waitForTimeout(40);
   const act = await snap();
   await page.mouse.move(0, 0); // leave before release: no click fires on live pages
   await page.mouse.up();
   await handle.evaluate((e) => e.blur && e.blur());
   await page.keyboard.press('Shift');
   await handle.focus();
-  await page.waitForTimeout(40);
   const foc = await snap();
   await handle.evaluate((e) => e.blur && e.blur());
   const states = { default: def, hover: hov, active: act, focus: foc };
   let dis = null;
   if (toggleDisabled) {
     await handle.evaluate((e) => { e.disabled = true; });
-    await page.waitForTimeout(40);
     dis = await snap();
     await handle.evaluate((e) => { e.disabled = false; });
     states.disabled = dis;
