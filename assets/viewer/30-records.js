@@ -1503,7 +1503,11 @@ records.forEach(record => {
   record.thumb = DATA.thumbs?.[record.id] || null;
   // Artifact filenames sanitize record ids (inode:<off>:<ino> →
   // inode_<off>_<ino>) — mirror the same mapping for the lookup.
-  record.dfl = DATA.deepfake?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
+  const report = DATA.deepfake?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
+  record.dfl = report && report.frametrace_target_path === record.path &&
+    /^[0-9a-f]{64}$/i.test(report.frametrace_target_sha256 || "") &&
+    (!record.sha256 || record.sha256 === "-" || record.sha256.toLowerCase() === report.frametrace_target_sha256.toLowerCase())
+    ? report : null;
   record.telemetry = DATA.telemetry?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
   recordAnomalies(record);
 });
