@@ -10,9 +10,14 @@ function drawTelemetry(report) {
   const note = document.getElementById("telemetryNote");
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const caveats = [report.trust_note, report.note].filter(Boolean).join(" · ");
+  if (report.trust === "unauth") {
+    note.textContent = caveats || t("telemetry.noPoints");
+    return;
+  }
   const pts = (report.points || []).filter(p => Number.isFinite(p.lat) && Number.isFinite(p.lon));
   if (pts.length < 2) {
-    note.textContent = report.note || t("telemetry.noPoints");
+    note.textContent = caveats || t("telemetry.noPoints");
     return;
   }
   // Relative track sketch — no basemap: the viewer stays fully offline.
@@ -39,7 +44,7 @@ function drawTelemetry(report) {
   ctx.beginPath(); ctx.arc(X(last), Y(last), 3.5, 0, 7); ctx.fill();
   const speed = Number.isFinite(report.max_speed_kmh) ? ` · ${tf("telemetry.maxSpeed", { v: report.max_speed_kmh.toFixed(0) })}` : "";
   const camm = report.camm ? ` · ${t("telemetry.cammCaveat")}` : "";
-  note.textContent = tf("telemetry.summary", { n: pts.length }) + speed + camm;
+  note.textContent = tf("telemetry.summary", { n: pts.length }) + speed + camm + (caveats ? " · " + caveats : "");
 }
 
 

@@ -145,8 +145,7 @@ fn parse_nmea(sentence: &str) -> Option<TelemetryPoint> {
             if f.len() < 10 || f[2] != "A" {
                 return None;
             }
-            let lat = parse_coord(f[3], f[4])?;
-            let lon = parse_coord(f[5], f[6])?;
+            let (lat, lon) = parse_position(&f[3..7])?;
             if !plausible_fix(lat, lon) {
                 return None;
             }
@@ -162,11 +161,10 @@ fn parse_nmea(sentence: &str) -> Option<TelemetryPoint> {
         }
         "GGA" => {
             // Field 6 = fix quality; 0 is "no fix" (a stale or empty place).
-            if f.len() < 10 || f[6] == "0" {
+            if f.len() < 10 || !matches!(f[6].parse::<u8>(), Ok(1..=8)) {
                 return None;
             }
-            let lat = parse_coord(f[2], f[3])?;
-            let lon = parse_coord(f[4], f[5])?;
+            let (lat, lon) = parse_position(&f[2..6])?;
             if !plausible_fix(lat, lon) {
                 return None;
             }
@@ -181,6 +179,16 @@ fn parse_nmea(sentence: &str) -> Option<TelemetryPoint> {
         }
         _ => None,
     }
+}
+
+fn parse_position(fields: &[&str]) -> Option<(f64, f64)> {
+    if !matches!(fields[1], "N" | "S") || !matches!(fields[3], "E" | "W") {
+        return None;
+    }
+    Some((
+        parse_coord(fields[0], fields[1])?,
+        parse_coord(fields[2], fields[3])?,
+    ))
 }
 
 /// ddmm.mmmm / dddmm.mmmm + hemisphere → signed decimal degrees.
@@ -1666,5 +1674,15 @@ mod tests {
         assert!((fixed.lat - 37.2637).abs() < 1e-9);
         assert_eq!(fixed.alt_m, Some(42.0));
         assert!((fixed.speed_kmh.unwrap() - 49.68).abs() < 0.01);
+    }
+}
+
+#[test]
+fn redo_invalid_fix() {
+    for s in [
+        "$GPGGA,123519,4807.038,N,01131.000,E,,08,0.9,545.4,M,46.9,M,,",
+        "$GPGGA,123519,4807.038,N,01131.000,,1,08,0.9,545.4,M,46.9,M,,",
+    ] {
+        assert!(parse_nmea(s).is_none());
     }
 }
