@@ -1346,7 +1346,7 @@ const records = [
     const validation = boundValidation(item.output_path, item.sha256);
     const st = recordStatusOf(item, validation, untrustedValidationsByPath.get(normalizePath(item.output_path)), item.validation_status || "candidate-unvalidated");
     return {
-      id: `inode:${item.partition_offset ?? 0}:${item.inode || item.output_path}`,
+      id: item.candidate_id || `inode:${item.partition_offset ?? 0}:${item.inode || item.output_path}`,
       kind: "filesystem",
       name: item.output_path ? item.output_path.split(/[\\\/]/).pop() : item.inode,
       path: absolutizeArtifactPath(item.output_path),

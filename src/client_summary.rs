@@ -272,7 +272,7 @@ pub fn render(case_dir: &Path, moment: &Moment) -> Result<String, String> {
         device_at - moment.minutes * 60,
         device_at + moment.minutes * 60,
     );
-    let deleted = crate::recovery_scan::latest_candidates(case_dir);
+    let deleted = crate::recovery_scan::checked_candidates(case_dir)?;
     let (mut found, untimed_live, stale) = live_recordings(case_dir)?;
     let timed_live = found.len();
     found.extend(deleted.iter().filter_map(deleted_recording));

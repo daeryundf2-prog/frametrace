@@ -502,6 +502,15 @@ pub fn recover_inode_in(
     options: &TskRecoverOptions,
     sweep_parts: bool,
 ) -> Result<TskRecoverResult, String> {
+    recover_candidate(case_dir, context, options, sweep_parts, None)
+}
+pub(crate) fn recover_candidate(
+    case_dir: &Path,
+    context: &RecoverContext,
+    options: &TskRecoverOptions,
+    sweep_parts: bool,
+    candidate: Option<&crate::recovery_scan::RecoveryCandidate>,
+) -> Result<TskRecoverResult, String> {
     let image_path = context.image_path.clone();
     if options.inode.trim().is_empty() {
         return Err("inode must not be empty".to_string());
@@ -712,12 +721,14 @@ pub fn recover_inode_in(
     append_tsk_audit(
         case_dir,
         &format!(
-            "{{\"schema_version\":1,\"event\":\"{}\",\"recovered_unix\":{},\"image_path\":\"{}\",\"partition_offset\":{},\"inode\":\"{}\",\"output_path\":\"{}\",\"size_bytes\":{},\"sha256\":\"{}\",\"validation_status\":\"{}\",\"recover_deleted\":{},\"include_slack\":{},\"skip_sparse_holes\":{},\"icat_version\":\"{}\",\"command\":\"{}\",\"command_args\":{},\"warnings\":{}}}",
+            "{{\"schema_version\":1,\"event\":\"{}\",\"recovered_unix\":{},\"image_path\":\"{}\",\"partition_offset\":{},\"inode\":\"{}\",\"candidate_id\":{},\"original_path\":{},\"output_path\":\"{}\",\"size_bytes\":{},\"sha256\":\"{}\",\"validation_status\":\"{}\",\"recover_deleted\":{},\"include_slack\":{},\"skip_sparse_holes\":{},\"icat_version\":\"{}\",\"command\":\"{}\",\"command_args\":{},\"warnings\":{}}}",
             options.audit_event(),
             recovered_unix,
             json_escape(&image_path.to_string_lossy()),
             options.partition_offset,
             json_escape(&options.inode),
+            crate::audit::optional_string(candidate.map(|c| c.id.as_str())),
+            crate::audit::optional_string(candidate.and_then(|c| c.card_path.as_deref())),
             json_escape(&output_path.to_string_lossy()),
             size_bytes,
             json_escape(&sha256),

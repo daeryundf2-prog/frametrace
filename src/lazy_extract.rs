@@ -398,11 +398,8 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
 /// a CLI export child) are serialized by a lock file per target, so one
 /// copy runs and the rest find the published file.
 pub fn ensure_materialized(case_dir: &Path, path: &Path) -> Result<bool, String> {
-    if path.is_file() {
-        return Ok(true);
-    }
     // A deleted-video candidate (artifacts/Recovery/…) of the triage scan.
-    if crate::recovery_scan::ensure_candidate(case_dir, path)? {
+    if crate::recovery_scan::ensure_candidate(case_dir, path)? || path.is_file() {
         return Ok(true);
     }
     let wanted = path_key(&crate::util::strip_windows_extended_prefix(path));

@@ -2248,8 +2248,7 @@ pub(crate) fn serve_media(
     // first request for it copies that one file out of the image (only
     // listed files of the bound case qualify ??never an arbitrary path).
     let case_dir = state_lock(state).case_dir.clone();
-    if !candidate.is_file()
-        && let Some(case_dir) = case_dir.as_deref()
+    if let Some(case_dir) = case_dir.as_deref()
         && let Err(err) = crate::lazy_extract::ensure_materialized(case_dir, &candidate)
     {
         return write_simple(

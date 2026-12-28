@@ -178,20 +178,21 @@ fn outcomes_json(outcomes: &[BatchOutcome]) -> String {
 /// keeps each inode's original path (with recorder timestamps and channels).
 /// Pass the newest listing to the viewer so recovered rows can show original
 /// names and recording times.
-fn latest_fls_entries_jsonl(case_dir: &Path) -> String {
-    let mut text = crate::lazy_extract::latest_entries_jsonl(case_dir)
-        .and_then(|path| read_to_string(&path).ok())
+fn latest_fls_entries_jsonl(case_dir: &Path) -> Result<String, String> {
+    let mut text = crate::lazy_extract::published_entries_jsonl(case_dir)
+        .map(|path| read_to_string(&path).map_err(|e| format!("{}: {e}", path.display())))
+        .transpose()?
         .unwrap_or_default();
     // The deleted-video triage rows ride along (kind "recovery-candidate");
     // the viewer splits them out.
-    let candidates = crate::recovery_scan::latest_candidates_jsonl(case_dir);
+    let candidates = crate::recovery_scan::candidates_jsonl(case_dir)?;
     if !candidates.is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
         text.push_str(&candidates);
     }
-    text
+    Ok(text)
 }
 
 #[cfg(test)]

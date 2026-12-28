@@ -930,7 +930,7 @@ function techniqueRows() {{
     }}
     if (item.event !== "recover-inode") return;
     rows.push({{
-      id: `inode:${{item.partition_offset ?? 0}}:${{item.inode || item.output_path || ""}}`,
+      id: item.candidate_id || `inode:${{item.partition_offset ?? 0}}:${{item.inode || item.output_path || ""}}`,
       kind: "파일시스템 복구",
       how: `Sleuth Kit icat inode 복구 — inode ${{item.inode ?? "-"}} @ 파티션 오프셋 ${{item.partition_offset ?? "-"}}`,
       parser: "tsk/icat",

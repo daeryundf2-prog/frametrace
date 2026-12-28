@@ -657,10 +657,14 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
     // "recovery-candidate"), exactly as the bundle carries them.
     let fls_entries = match fls_entries {
         serde_json::Value::Array(mut rows) => {
+            let candidates = match crate::recovery_scan::checked_candidates(&case_dir) {
+                Ok(rows) => rows,
+                Err(err) => return api_err(&err),
+            };
             rows.extend(
-                crate::recovery_scan::latest_candidates_jsonl(&case_dir)
-                    .lines()
-                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()),
+                candidates
+                    .into_iter()
+                    .map(|row| serde_json::to_value(row).expect("candidate")),
             );
             serde_json::Value::Array(rows)
         }

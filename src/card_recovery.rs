@@ -53,13 +53,18 @@ impl Recordings {
                 found.complete = false;
                 continue;
             };
-            for entry in read.flatten() {
+            for entry in read {
+                let Ok(entry) = entry else {
+                    found.complete = false;
+                    continue;
+                };
                 entries += 1;
                 if entries > max_entries || Instant::now() > deadline {
                     found.complete = false;
                     return found;
                 }
                 let Ok(kind) = entry.file_type() else {
+                    found.complete = false;
                     continue;
                 };
                 if kind.is_dir() {
@@ -73,7 +78,13 @@ impl Recordings {
                         .ok()
                         .and_then(|meta| meta.modified().ok())
                         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |age| age.as_secs());
+                        .map_or_else(
+                            || {
+                                found.complete = false;
+                                0
+                            },
+                            |age| age.as_secs(),
+                        );
                     found.newest_unix = found.newest_unix.max(modified);
                 }
             }
@@ -141,6 +152,9 @@ impl CardSource {
             };
             if count && self.is_same_card(&present) {
                 present = present.with_recordings();
+                if !self.recordings.complete || !present.recordings.complete {
+                    return Err("녹화 목록이 불완전하여 동일 카드인지 확인할 수 없습니다".into());
+                }
             }
             if self.is_same_card(&present) {
                 return Ok(present);
@@ -262,6 +276,9 @@ pub fn recover_from_card<R: Read + Seek>(
     card: &CardSource,
     progress: Option<&ScanProgress<'_>>,
 ) -> Result<CardRecovery, String> {
+    if !card.recordings.complete {
+        return Err("녹화 목록이 불완전하여 카드 복구를 중단했습니다".into());
+    }
     let scanned_unix = crate::util::now_unix()?;
     let name = card.describe();
     let mut volume = crate::fatfs::Volume::open(reader, 0)
@@ -278,7 +295,7 @@ pub fn recover_from_card<R: Read + Seek>(
     )?;
 
     let bytes_of = |runs: &[(u64, u64)]| runs.iter().map(|run| run.1).sum::<u64>();
-    let earlier: Vec<RecoveryCandidate> = crate::recovery_scan::latest_candidates(case_dir)
+    let earlier: Vec<RecoveryCandidate> = crate::recovery_scan::checked_candidates(case_dir)?
         .into_iter()
         .filter(|row| row.image_path.starts_with(CARD_PREFIX))
         .collect();
@@ -339,6 +356,7 @@ pub fn recover_from_card<R: Read + Seek>(
         }
         let target = case_dir.join(&row.preview_path);
         if target.is_file() {
+            crate::recovery_scan::verify_preview(case_dir, row, &target)?;
             read += bytes;
             continue; // read out by an earlier run on this card
         }
@@ -668,5 +686,22 @@ mod tests {
         assert_eq!(run().read_out, 0);
         assert_eq!(crate::recovery_scan::latest_candidates(&case).len(), 2);
         let _ = fs::remove_dir_all(case);
+    }
+    #[test]
+    fn redo_incomplete_card() {
+        let root = new_case("incomplete");
+        let mut present = card();
+        present.recordings.complete = false;
+        let image = fat32_scenario().image;
+        let len = image.len() as u64;
+        assert!(
+            recover_from_card(
+                &root,
+                BlockReader::new(Cursor::new(image), len),
+                &present,
+                None
+            )
+            .is_err()
+        );
     }
 }

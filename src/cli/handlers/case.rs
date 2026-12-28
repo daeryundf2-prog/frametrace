@@ -417,7 +417,7 @@ pub fn make_review(case_dir: &Path, redact_paths: bool, build_proxies: bool) -> 
     // R19 I2: rows and `withheld` verdict from one read of the lane.
     let (anomaly_log_raw, anomaly_withheld, anomaly_head) = review_anomaly_lane(case_dir);
     let anomaly_log = redact(&anomaly_log_raw);
-    let fls_entries = redact(&latest_fls_entries_jsonl(case_dir));
+    let fls_entries = redact(&latest_fls_entries_jsonl(case_dir)?);
     // Optional proxy pre-build: browser-unplayable containers (AVI, DAV,
     // proprietary recorder exports) can't decode in the review page at all,
     // so an examiner who needs the standalone bundle to just play asks for
