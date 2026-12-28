@@ -1081,7 +1081,13 @@ enum PackageSkip {
 /// card files like any other — so only FrameTrace's own nested package and
 /// unfinished writes are left out there, and never silently.
 fn package_skip(path: &Path, rel: &Path, output_dir: &Path) -> PackageSkip {
-    if path == output_dir {
+    if path == output_dir
+        || (rel.starts_with("review/thumbs")
+            && rel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".jpg.sha256")))
+    {
         return PackageSkip::Silent;
     }
     if evidence_copy_dirs().iter().any(|dir| rel.starts_with(dir)) {
@@ -4365,6 +4371,18 @@ mod tests {
     }
 }
 
+#[test]
+fn thumbnail_receipts_are_local_only() {
+    for i in 0..30 {
+        let rel = PathBuf::from(format!("review/thumbs/vid_{i:06}.jpg.sha256"));
+        let out = Path::new("package");
+        assert!(matches!(package_skip(&rel, &rel, out), PackageSkip::Silent));
+        let thumb = rel.with_extension("");
+        assert!(matches!(package_skip(&thumb, &thumb, out), PackageSkip::No));
+        let real = Path::new("artifacts/Recovery").join(rel.file_name().unwrap());
+        assert!(matches!(package_skip(&real, &real, out), PackageSkip::No));
+    }
+}
 #[test]
 fn redo_package_estimate() {
     let root = std::env::temp_dir().join(format!("ft-estimate-{}", std::process::id()));
