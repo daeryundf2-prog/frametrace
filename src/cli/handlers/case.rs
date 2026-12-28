@@ -221,6 +221,9 @@ pub fn scan_folder(
         result.video_count as u64,
         "scan-folder completed",
     )?;
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
     println!("scan complete");
     println!("source registered: {} ({})", source.source_id, source.kind);
     println!("job: {} ({})", job.job_id, job.job_type);

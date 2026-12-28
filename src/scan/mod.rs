@@ -232,19 +232,42 @@ pub fn scan_folder(
             (None, "skipped".to_string())
         };
 
-        let changed = prior_hash.is_some_and(|old| {
-            sha256
-                .as_ref()
-                .is_none_or(|new| !old.eq_ignore_ascii_case(new))
+        // A failed read supplies no new identity. Retain the last successful
+        // observation (including its old timestamp) so a retry compares to it.
+        if let Some(old) = prior.filter(|r| r.sha256.is_some() && r.size_bytes == metadata.len())
+            && sha256.is_none()
+        {
+            warnings.push(format!(
+                "{}: unable to verify bytes, retaining previous observation {}",
+                path.display(),
+                old.id
+            ));
+            records.push(old.clone());
+            continue;
+        }
+        let changed = prior.is_some_and(|r| r.size_bytes != metadata.len())
+            || prior_hash
+                .zip(sha256.as_deref())
+                .is_some_and(|(old, new)| !old.eq_ignore_ascii_case(new));
+        // Old indexes only stored seconds. Use the precision available to
+        // retain probe metadata, without treating it as a precise hash stamp.
+        let prior_probe = prior.filter(|r| {
+            !options.use_ffprobe
+                && modified_unix.is_some()
+                && r.modified_unix == modified_unix
+                && (r.modified_nanos.is_none() || r.modified_nanos == modified_nanos)
         });
         if changed {
             let old_id = id_registry
                 .ids_by_source
                 .remove(&source_key)
                 .unwrap_or_default();
-            warnings.push(format!("{}: hash changed or unverifiable; keeping annotations on {old_id}, assigning a new id",path.display()));
+            warnings.push(format!(
+                "{}: file content changed; keeping annotations on {old_id}, assigning a new id",
+                path.display()
+            ));
         }
-        let probe = if let Some(donor) = carried.probe.filter(|_| !changed) {
+        let probe = if let Some(donor) = carried.probe.or(prior_probe).filter(|_| !changed) {
             donor.probe.clone()
         } else if options.use_ffprobe {
             ffprobe::probe(&path)

@@ -940,6 +940,15 @@ function techniqueRows() {{
       hash: item.sha256 || "-"
     }});
   }});
+  const present = new Set(rows.map(row => row.id));
+  function historical(id, old) {{
+    if (!id || present.has(id)) return;
+    present.add(id);
+    rows.push({{id, kind:"이전 판독 기록", how:old ? "원본 교체" : "현재 목록에 없음", parser:"-",
+      where:old?.source_path || "-", when:old?.modified_unix, meta:old?.video_codec || "-", hash:old?.sha256 || "-", historical:true}});
+  }}
+  for (const video of videos) if (Array.isArray(video.previous_versions)) for (const old of video.previous_versions) historical(old?.id, old);
+  for (const id of [...marksById.keys(), ...tagsById.keys()]) historical(id);
   return rows;
 }}
 
@@ -949,7 +958,7 @@ document.getElementById("techniques").innerHTML = techniqueRows().length ? `<tab
   </thead>
   <tbody>
     ${{techniqueRows().map(row => {{
-      const validation = validationForRow(row);
+      const validation = row.historical ? null : validationForRow(row);
       const status = validation?.validation_status || (row.kind === "원본 (논리 파일)" ? "색인됨 (재생성 검증 전)" : "candidate-unvalidated");
       const reason = validation ? (validation.validation_note || validation.ffprobe_error || "-") : "재생성 검증 대기 — 판독자 재생 확인 필요";
       return `<tr>

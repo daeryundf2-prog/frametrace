@@ -304,7 +304,7 @@ pub(super) fn same_file_state(
     modified_nanos: Option<u32>,
 ) -> bool {
     modified_unix.is_some()
-        && modified_nanos.is_some_and(|ns| ns != 0)
+        && modified_nanos.is_some()
         && record.modified_nanos == modified_nanos
         && record.size_bytes == size_bytes
         && record.modified_unix == modified_unix

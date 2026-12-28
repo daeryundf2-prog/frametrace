@@ -1451,3 +1451,48 @@ fn redo_short_search() {
             .is_none()
     );
 }
+
+#[test]
+fn old_probe_survives_light_rescan_and_replacement_keeps_history() {
+    let (case, source) = incremental_fixture("old-probe");
+    let path = source.join("a.mp4");
+    fs::write(&path, b"AB").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100))
+        .unwrap();
+    let opts = ScanOptions {
+        hash_files: true,
+        use_ffprobe: false,
+        ..Default::default()
+    };
+    let scan = || super::scan_folder(&case, &source, &opts, ResumeMode::Auto, None).unwrap();
+    let id = scan().records[0].id.clone();
+    let index = case.join("db/videos.jsonl");
+    let read =
+        || serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&index).unwrap()).unwrap();
+    let mut old = read();
+    old.as_object_mut().unwrap().remove("modified_nanos");
+    old["duration_seconds"] = 12.5.into();
+    old["video_codec"] = "h264".into();
+    old["format_name"] = "mp4".into();
+    old["ffprobe_ok"] = true.into();
+    old["ffprobe_error"] = serde_json::Value::Null;
+    fs::write(&index, old.to_string()).unwrap();
+    for _ in 0..2 {
+        let r = &scan().records[0];
+        assert_eq!(r.id, id);
+        assert_eq!(r.probe.duration_seconds, Some(12.5));
+        assert_eq!(r.confidence, "ffprobe-confirmed");
+    }
+    fs::write(&path, b"AC").unwrap();
+    assert_ne!(scan().records[0].id, id);
+    scan();
+    let current = read();
+    assert_eq!(current["previous_versions"][0]["id"], id);
+    assert_eq!(current["previous_versions"][0]["video_codec"], "h264");
+    assert!(current["video_codec"].is_null());
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
+}

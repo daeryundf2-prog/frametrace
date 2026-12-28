@@ -1438,6 +1438,27 @@ const records = [
   })
 ];
 
+// Preserve the examiner's original id even when a source was replaced,
+// another image was inspected or a recovery snapshot is incomplete.
+{
+  const present = new Set(records.map(r => r.id));
+  function historical(id, old) {
+    if (!id || present.has(id)) return;
+    present.add(id);
+    const reason = old ? "교체된 원본의 이전 기록" : "현재 목록에서 찾을 수 없는 판독 기록";
+    records.push({ id, kind: "history", name: old?.relative_path || id, path: "", fileUrl: "",
+      originalPath: old?.source_path || "", status: "candidate-unvalidated", indexStatus: "stale",
+      sha256: old?.sha256 || "-", size: old?.size_bytes, duration: old?.duration_seconds,
+      codec: old?.video_codec || "-", note: reason, warnings: [reason], validation: null });
+    inspectionWarnings.push(reason + " · " + id);
+  }
+  for (const video of videos) {
+    if (Array.isArray(video.previous_versions)) for (const old of video.previous_versions) historical(old?.id, old);
+  }
+  for (const mark of DATA.annotations?.marks || []) historical(annotationMarkId(mark));
+  for (const entry of DATA.annotations?.tags || []) historical(entry.id);
+}
+
 // A recovered/carved record whose bytes hash like an earlier record (a live
 // video, or another candidate) is the same video: flagged, never hidden.
 {
@@ -1596,7 +1617,7 @@ function resolveProxyPaths(list, data) {
   }
   return "names";
 }
-resolveProxyPaths(records, DATA);
+resolveProxyPaths(records.filter(r => r.kind !== "history"), DATA);
 
 // O(1) lookups for the hot paths (selectedRecord, selectedRecords,
 // dual-channel pairing) — records never change after load.
