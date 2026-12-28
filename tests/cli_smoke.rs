@@ -982,3 +982,54 @@ fn r13_i3_key_source_env_takes_only_key_secret_names() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn screening_never_replaces_an_existing_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = unique_temp_dir("screen");
+    fs::create_dir_all(&root).unwrap();
+    let tool = root.join("deepfake-lens");
+    fs::write(&tool, "#!/bin/sh\necho '{\"score\":1}'\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let input = root.join("video.mp4");
+    fs::write(&input, "original").unwrap();
+    let screen = |out: &Path| {
+        Command::new(frametrace())
+            .isolated()
+            .env("FRAMETRACE_DEEPFAKE_LENS", &tool)
+            .arg("deepfake-screen")
+            .arg(&input)
+            .arg("--json-out")
+            .arg(out)
+            .output()
+            .unwrap()
+    };
+    let report = root.join("report.json");
+    assert_success(&screen(&report));
+    assert!(!screen(&input).status.success());
+    assert_eq!(fs::read(&input).unwrap(), b"original");
+    assert!(!screen(&report).status.success());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_leaves_unspecified_volumes_alone() {
+    let root = unique_temp_dir("doctor");
+    fs::create_dir_all(&root).unwrap();
+    let output = Command::new("sh")
+        .isolated()
+        .current_dir(&root)
+        .args([
+            "-c",
+            "echo keep > .frametrace-doctor-$$; exec \"$1\" doctor --json",
+            "sh",
+            frametrace(),
+        ])
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::remove_dir_all(root).unwrap();
+}

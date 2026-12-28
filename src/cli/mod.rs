@@ -606,7 +606,7 @@ pub enum Commands {
     /// review-priority signals, not authenticity verdicts.
     DeepfakeScreen {
         file: PathBuf,
-        /// Write the full JSON report to this path instead of stdout
+        /// Write JSON to a new file only. Existing files are never replaced.
         #[arg(long)]
         json_out: Option<PathBuf>,
     },
