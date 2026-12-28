@@ -78,7 +78,7 @@ pub(crate) fn api_capture_frame(request: &Request, state: &SharedState) -> Strin
     let logged = audit::append_chained_jsonl(
         &case_dir.join("evidence/logs/capture-log.jsonl"),
         &format!(
-            "{{\"event\":\"frame-capture\",\"record_id\":{},\"output\":{},\"sha256\":{},\"video_time_seconds\":{},\"video_time_clock\":{},\"unix\":{stamp}}}",
+            "{{\"event\":\"frame-capture\",\"record_id\":{},\"output\":{},\"sha256\":{},\"video_time_seconds\":{},\"video_time_clock\":{},\"captured_unix\":{stamp}}}",
             json_string(&id),
             json_string(&rel),
             json_string(&digest),
