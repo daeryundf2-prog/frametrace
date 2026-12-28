@@ -79,7 +79,7 @@ pub type FtsSearchHit = (
 /// substring scan without treating it as zero hits.
 pub fn fts_search_video_ids(case_dir: &Path, query: &str) -> Result<Option<FtsSearchHit>, String> {
     let path = case_db_path(case_dir);
-    if !path.is_file() || query.len() < 3 {
+    if !path.is_file() || query.chars().count() < 3 {
         return Ok(None);
     }
     let conn = open_readonly_case_db(&path)?;
@@ -88,7 +88,7 @@ pub fn fts_search_video_ids(case_dir: &Path, query: &str) -> Result<Option<FtsSe
     }
     // Trigram MATCH needs the query as one quoted phrase so embedded
     // whitespace/punctuation stays a literal substring, and queries
-    // shorter than three bytes can never form a trigram.
+    // shorter than three characters can never form a trigram.
     let fts_query = format!("\"{}\"", query.replace('"', "\"\""));
     let mut stmt = conn
         .prepare("SELECT id FROM videos_fts WHERE videos_fts MATCH ?1")

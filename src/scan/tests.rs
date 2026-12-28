@@ -1429,3 +1429,25 @@ fn redo_audio_probe() {
         "ffprobe-confirmed"
     );
 }
+
+#[test]
+fn redo_short_search() {
+    let (case, source) = incremental_fixture("short-fts");
+    fs::write(source.join("전방영상.mp4"), b"AB").unwrap();
+    super::scan_folder(
+        &case,
+        &source,
+        &ScanOptions {
+            use_ffprobe: false,
+            ..Default::default()
+        },
+        ResumeMode::Auto,
+        None,
+    )
+    .unwrap();
+    assert!(
+        crate::case_db::fts_search_video_ids(&case, "전방")
+            .unwrap()
+            .is_none()
+    );
+}
