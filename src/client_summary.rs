@@ -122,14 +122,19 @@ fn name_time(path: &str) -> Option<i64> {
 }
 
 /// The live recordings, and how many of them tell no time by their name.
-fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize), String> {
+fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize), String> {
     let path = case_dir.join("db/videos.jsonl");
     let text = std::fs::read_to_string(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let mut stale = 0;
     let (mut found, mut untimed) = (Vec::new(), 0);
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let row: serde_json::Value = serde_json::from_str(line)
             .map_err(|err| format!("invalid row in {}: {err}", path.display()))?;
+        if row["index_status"] == "stale" {
+            stale += 1;
+            continue;
+        }
         let Some(source) = row["source_path"].as_str() else {
             continue;
         };
@@ -144,7 +149,7 @@ fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize), String> {
             untimed += 1;
         }
     }
-    Ok((found, untimed))
+    Ok((found, untimed, stale))
 }
 
 fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
@@ -160,7 +165,11 @@ fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
             (None, _) => State::Piece,
             (_, "intact") => State::Whole,
             (_, "partial") => State::Partly,
-            (_, "overwritten") if row.replaced_by.iter().any(|file| file.live) => {
+            (_, "overwritten")
+                if row.replaced_by.iter().any(|file| {
+                    file.live && crate::tsk::path_has_video_extension(&file.card_path)
+                }) =>
+            {
                 State::Overwritten
             }
             (_, "overwritten") => State::Taken,
@@ -169,6 +178,7 @@ fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
         replaced: row
             .replaced_by
             .iter()
+            .filter(|file| crate::tsk::path_has_video_extension(&file.card_path))
             .filter_map(|file| name_time(&file.card_path))
             .collect(),
     })
@@ -178,6 +188,9 @@ fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
 fn spoken(seconds: i64, day: Option<&str>) -> String {
     let stamp = display_stamp(seconds);
     let (date, time) = (&stamp[..10], &stamp[11..16]);
+    if day.is_some_and(|other| other[..4] != date[..4]) {
+        return format!("{}년 {}", &date[..4], spoken(seconds, None));
+    }
     if day == Some(date) {
         time.to_string()
     } else {
@@ -260,7 +273,7 @@ pub fn render(case_dir: &Path, moment: &Moment) -> Result<String, String> {
         device_at + moment.minutes * 60,
     );
     let deleted = crate::recovery_scan::latest_candidates(case_dir);
-    let (mut found, untimed_live) = live_recordings(case_dir)?;
+    let (mut found, untimed_live, stale) = live_recordings(case_dir)?;
     let timed_live = found.len();
     found.extend(deleted.iter().filter_map(deleted_recording));
     let untimed_deleted = deleted.len() - (found.len() - timed_live);
@@ -271,7 +284,7 @@ pub fn render(case_dir: &Path, moment: &Moment) -> Result<String, String> {
         deleted: untimed_deleted,
         not_searched: !crate::recovery_scan::scanned(case_dir),
     };
-    Ok(page(moment, &found, &unplaced))
+    Ok(page_with_stale(moment, &found, &unplaced, stale))
 }
 
 /// What the summary cannot place in time, and says so.
@@ -282,7 +295,16 @@ struct Unplaced {
     not_searched: bool,
 }
 
+#[cfg(test)]
 fn page(moment: &Moment, found: &[Recording], unplaced: &Unplaced) -> String {
+    page_with_stale(moment, found, unplaced, 0)
+}
+fn page_with_stale(
+    moment: &Moment,
+    found: &[Recording],
+    unplaced: &Unplaced,
+    stale: usize,
+) -> String {
     let count = |states: &[State]| found.iter().filter(|r| states.contains(&r.state)).count();
     let kept = count(&[State::Kept]);
     let overwritten = count(&[State::Overwritten]);
@@ -301,6 +323,11 @@ fn page(moment: &Moment, found: &[Recording], unplaced: &Unplaced) -> String {
         "이 시간대에 시작된 것으로 확인되는 녹화 중 <b>온전히 남아 있는 것은 없습니다.</b>"
             .to_string()
     });
+    if stale > 0 {
+        points.push(format!(
+            "직전 스캔에서 확인 불가: 이전 색인 {stale}개는 잔존 집계에서 제외했습니다."
+        ));
+    }
     if unplaced.live > 0 {
         points.push(format!(
             "이 밖에 <b>파일 이름에 녹화 시각이 없는 영상이 {}개 남아 있습니다.</b> 이 시간대의 것인지는 열어 보아야 알 수 있습니다.",
@@ -355,6 +382,14 @@ fn page(moment: &Moment, found: &[Recording], unplaced: &Unplaced) -> String {
         }
     };
 
+    let with_year = |when: i64, text: String| {
+        let stamp = display_stamp(when);
+        if stamp[..4] != display_stamp(moment.at)[..4] {
+            format!("{}년 {text}", &stamp[..4])
+        } else {
+            text
+        }
+    };
     let mut rows = String::new();
     for line in lines(found) {
         let later = sessions(line.replaced.iter().map(|t| real(*t)).collect());
@@ -362,12 +397,12 @@ fn page(moment: &Moment, found: &[Recording], unplaced: &Unplaced) -> String {
             // A long list helps nobody.
             [(first, _), _, _, .., (_, last)] => format!(
                 "{}부터 {} 사이에 여러 번",
-                spoken(first, None),
-                spoken(last, None)
+                with_year(first, spoken(first, None)),
+                with_year(last, spoken(last, None))
             ),
             _ => later
                 .iter()
-                .map(|(from, to)| span(*from, *to))
+                .map(|(from, to)| with_year(*from, span(*from, *to)))
                 .collect::<Vec<_>>()
                 .join(" → "),
         };
@@ -529,4 +564,18 @@ mod tests {
         }
         assert!(Moment::parse("2026-01-15 14:30", 0, 0).is_err());
     }
+}
+
+#[test]
+fn redo_live_summary() {
+    let root = std::env::temp_dir().join(format!("ft-stale-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("db")).unwrap();
+    std::fs::write(
+        root.join("db/videos.jsonl"),
+        r#"{"id":"vid_1","source_path":"20260101_103000.mp4","index_status":"stale"}"#,
+    )
+    .unwrap();
+    let html = render(&root, &Moment::parse("2026-01-01 10:30", 0, 1).unwrap()).unwrap();
+    assert!(!html.contains("1개가 남아 있습니다"));
+    assert!(html.contains("1개") && html.contains("확인 불가"));
 }
