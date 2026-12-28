@@ -2655,16 +2655,36 @@ pub(crate) fn verify_preview(
     target: &Path,
 ) -> Result<(), String> {
     let lane = crate::audit::read_lane_rows(&case_dir.join("evidence/logs/tsk-audit.jsonl"))?;
+    // Audit paths are absolute, but the case root may have moved.
+    let relative = |path: &str| {
+        let path = path.replace('\\', "/");
+        path.rsplit_once("/artifacts/Recovery/")
+            .map(|(_, tail)| tail.to_owned())
+            .or_else(|| path.strip_prefix("artifacts/Recovery/").map(str::to_owned))
+    };
     let logged = |path: &Path| {
+        let key = relative(path.to_str()?)?;
         lane.usable()
             .rev()
-            .find(|entry| entry.value["output_path"].as_str().map(Path::new) == Some(path))
+            .find(|entry| {
+                entry.value["output_path"]
+                    .as_str()
+                    .and_then(relative)
+                    .as_ref()
+                    == Some(&key)
+            })
             .map(|entry| &entry.value)
     };
     let matches = |entry: &serde_json::Value| {
         entry["image_path"] == row.image_path
             && entry["partition_offset"] == row.partition_offset
-            && (entry["id"] == row.id || entry["candidate_id"] == row.id)
+            && (entry["id"] == row.id
+                || entry["candidate_id"] == row.id
+                || (entry["event"] == "recover-inode"
+                    && entry.get("candidate_id").is_none()
+                    && row.source == "deleted-entry"
+                    && row.inode.is_some()
+                    && entry["inode"].as_str() == row.inode.as_deref()))
     };
     if let Some(entry) = logged(target)
         && entry["sha256"] == crate::audit::digest_file(target)?
@@ -3388,6 +3408,28 @@ mod binding_tests {
         )
         .unwrap();
         assert!(read_unallocated(&root, &row, &root.join("preview")).is_err());
+    }
+    #[test]
+    fn legacy_inode_preview_follows_the_case_only() {
+        let (root, mut row) = fixture("legacy");
+        row.source = "deleted-entry".into();
+        row.id = "fls:74".into();
+        row.inode = Some("74".into());
+        let out = root.join(&row.preview_path);
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("evidence/logs")).unwrap();
+        fs::write(&out, b"A").unwrap();
+        crate::tsk::append_tsk_audit(&root,&serde_json::json!({
+            "event":"recover-inode","image_path":"A","inode":"74","partition_offset":0,
+            "output_path":format!("previous/{}",row.preview_path),"sha256":crate::audit::digest_file(&out).unwrap()
+        }).to_string()).unwrap();
+        verify_preview(&root, &row, &out).unwrap();
+        row.image_path = "B".into();
+        assert!(verify_preview(&root, &row, &out).is_err());
+        row.image_path = "A".into();
+        fs::write(&out, b"B").unwrap();
+        assert!(verify_preview(&root, &row, &out).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn redo_existing_preview() {

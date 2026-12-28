@@ -959,7 +959,10 @@ const EXTRACTED_OUTPUT_RE = /(^|[\\/])artifacts[\\/]extracted[\\/]/i;
 // A triage candidate read out for playback/export logs its own recovery
 // event; it stays one record (the candidate, so marks keep their id) that
 // takes the read's hash and size, not a second "filesystem" record.
-const recoveryPreviewKeys = new Set(recoveryRows.map(row => normalizePath(absolutizeArtifactPath(row.preview_path))));
+function recoveryKey(path) {
+  return normalizePath(path).replace(/^.*[\\/]artifacts[\\/]recovery[\\/]/i, "artifacts/recovery/");
+}
+const recoveryPreviewKeys = new Set(recoveryRows.map(row => recoveryKey(absolutizeArtifactPath(row.preview_path))));
 const recoveryReadByKey = new Map();
 const extractedShaByKey = new Map();
 filesystemLog.forEach(item => {
@@ -967,11 +970,11 @@ filesystemLog.forEach(item => {
   // path: the rebuild (repair-video) is that candidate's read.
   if (!item || !item.output_path || (item.event !== "recover-inode" && item.event !== "extract-inode" && item.event !== "recover-unallocated" && item.event !== "recover-fat-entry" && item.event !== "repair-video")) return;
   const key = normalizePath(item.output_path);
-  if (recoveryPreviewKeys.has(key)) recoveryReadByKey.set(key, item);
+  if (recoveryPreviewKeys.has(recoveryKey(key))) recoveryReadByKey.set(recoveryKey(key), item);
   else if (EXTRACTED_OUTPUT_RE.test(String(item.output_path)) && item.sha256) extractedShaByKey.set(key, item.sha256);
 });
 const recoveredFilesystemLog = currentLogEntries(
-  filesystemLog.filter(item => item && item.event === "recover-inode" && item.output_path && !EXTRACTED_OUTPUT_RE.test(String(item.output_path)) && !recoveryPreviewKeys.has(normalizePath(item.output_path))),
+  filesystemLog.filter(item => item && item.event === "recover-inode" && item.output_path && !EXTRACTED_OUTPUT_RE.test(String(item.output_path)) && !recoveryPreviewKeys.has(recoveryKey(item.output_path))),
   item => JSON.stringify([item.image_path || item.output_path, item.partition_offset ?? 0, item.inode || item.output_path]),
   logChains && logChains.filesystemLog, filesystemLog);
 // Case-level warnings recorded on inspection events (e.g. a truncated
@@ -1164,7 +1167,7 @@ function recoveryName(row) {
 function recoveryRecord(row) {
   const path = absolutizeArtifactPath(row.preview_path);
   const key = normalizePath(path);
-  const read = recoveryReadByKey.get(key) || null;
+  const read = recoveryReadByKey.get(recoveryKey(key)) || null;
   const validation = boundValidation(path, read?.sha256);
   const st = recordStatusOf(read, validation, untrustedValidationsByPath.get(key), "candidate-unvalidated");
   const entry = isDeletedEntry(row);
@@ -1240,7 +1243,7 @@ function repairedRecord(item) {
     validationFlags: validationFlagsByPath.get(key) || []
   };
 }
-const repairLog = filesystemLog.filter(item => item && item.event === "repair-video" && item.output_path && !recoveryPreviewKeys.has(normalizePath(item.output_path)));
+const repairLog = filesystemLog.filter(item => item && item.event === "repair-video" && item.output_path && !recoveryPreviewKeys.has(recoveryKey(item.output_path)));
 const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null).map(row => String(row.inode)));
 
 const records = [
