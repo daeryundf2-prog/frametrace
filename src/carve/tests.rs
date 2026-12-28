@@ -2197,3 +2197,21 @@ fn redo_jpeg_boundaries() {
     );
     assert!(first.1.contains("truncated"));
 }
+
+#[test]
+fn redo_carve_warnings() {
+    let root = std::env::temp_dir().join(format!("ft-carve-torn-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("db")).unwrap();
+    std::fs::write(root.join("db/videos.jsonl"), "{").unwrap();
+    let image = root.join("card");
+    std::fs::write(&image, vec![0; 1024]).unwrap();
+    let result = super::carve_file(
+        &root,
+        &image,
+        &Default::default(),
+        crate::checkpoint::ResumeMode::Auto,
+        None,
+    )
+    .unwrap();
+    assert!(result.warnings.iter().any(|s| s.contains("videos.jsonl")));
+}

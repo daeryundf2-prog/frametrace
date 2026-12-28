@@ -595,7 +595,7 @@ pub fn carve_file(
     // Output paths of artifacts replayed from the checkpoint; a prior run
     // may already have logged them (see `write_carve_outputs`).
     let mut replayed_outputs: Vec<PathBuf> = Vec::new();
-    let mut first_by_hash = frames::indexed_hashes(case_dir);
+    let mut first_by_hash = frames::indexed_hashes(case_dir, &mut warnings);
     // Fragment-prone signatures (elementary streams, embeddable JPEGs)
     // inside a span already claimed by an earlier candidate are the same
     // file's payload — suppress them instead of shredding one file into

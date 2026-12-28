@@ -47,15 +47,21 @@ pub(super) fn headerless_runs(
 
 /// SHA-256 -> id of the case's indexed videos: a carved copy of one of them
 /// is a duplicate, not a recovery.
-pub(super) fn indexed_hashes(case_dir: &Path) -> HashMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(case_dir.join("db/videos.jsonl")) else {
-        return HashMap::new();
+pub(super) fn indexed_hashes(
+    case_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> HashMap<String, String> {
+    let index = match crate::scan::read_index_rows(case_dir) {
+        Ok(rows) => rows,
+        Err(err) => {
+            warnings.push(format!("duplicate comparison unavailable: {err}"));
+            return HashMap::new();
+        }
     };
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter_map(|row| {
-            let field = |key: &str| Some(row.get(key)?.as_str()?.to_string());
-            Some((field("sha256")?.to_ascii_lowercase(), field("id")?))
-        })
+    warnings.extend(index.warnings());
+    index
+        .rows
+        .into_iter()
+        .filter_map(|row| Some((row.sha256?.to_ascii_lowercase(), row.id)))
         .collect()
 }
