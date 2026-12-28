@@ -111,9 +111,12 @@ pub fn resolved_lens_binary() -> Option<String> {
 /// plus an interpreter for `python -m deepfake_lens.cli`.
 pub fn lens_available() -> bool {
     resolved_lens_binary().is_some()
-        || (std::env::var("FRAMETRACE_DEEPFAKE_LENS_HOME")
-            .is_ok_and(|home| !home.trim().is_empty())
-            && resolve_tool_binary("python", &["python", "python3", "py"]).is_ok())
+        || (std::env::var("FRAMETRACE_DEEPFAKE_LENS_HOME").is_ok_and(|home| {
+            !home.trim().is_empty()
+                && Path::new(home.trim())
+                    .join("deepfake_lens/cli.py")
+                    .is_file()
+        }) && resolve_tool_binary("python", &["python", "python3", "py"]).is_ok())
 }
 
 pub fn screen_with_binary(binary: &str, path: &Path) -> DeepfakeSummary {

@@ -1033,3 +1033,24 @@ fn doctor_leaves_unspecified_volumes_alone() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn redo_python_alone() {
+    let root = unique_temp_dir("lens");
+    fs::create_dir_all(&root).unwrap();
+    #[cfg(unix)]
+    fs::copy("/usr/bin/true", root.join("python")).unwrap();
+    let out = Command::new(frametrace())
+        .args(["doctor", "--json"])
+        .isolated()
+        .env("PATH", &root)
+        .env_remove("FRAMETRACE_DEEPFAKE_LENS_HOME")
+        .env_remove("FRAMETRACE_DEEPFAKE_LENS")
+        .output()
+        .unwrap();
+    let msg = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        msg.contains("deepfake-lens") && !msg.contains("합성 영상 스크리닝 사용 가능"),
+        "{msg}"
+    );
+}

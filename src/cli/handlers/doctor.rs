@@ -682,15 +682,7 @@ pub fn doctor(case_dir: Option<&Path>, json: bool) -> Result<(), String> {
         }
     }
 
-    // deepfake-lens mirrors api_env: env override file, PATH shim, then
-    // python interpreter fallback (the lane only needs `python -m
-    // deepfake_lens.cli` importable).
-    let deepfake_ok = std::env::var("FRAMETRACE_DEEPFAKE_LENS")
-        .ok()
-        .map(|v| !v.trim().is_empty() && PathBuf::from(v.trim()).is_file())
-        .unwrap_or(false)
-        || crate::tool_policy::resolve_tool_binary("deepfake-lens", &["deepfake-lens"]).is_ok()
-        || crate::tool_policy::resolve_tool_binary("python", &["python", "python3", "py"]).is_ok();
+    let deepfake_ok = crate::deepfake::lens_available();
     checks.push(if deepfake_ok {
         DoctorCheck::ok("deepfake-lens", "합성 영상 스크리닝 사용 가능".into())
     } else {

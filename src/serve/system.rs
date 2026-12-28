@@ -250,18 +250,7 @@ pub(crate) fn probe_env_outcome() -> (String, bool) {
     let media = has("ffmpeg") && has("ffprobe");
     let ewf = has("ewfinfo") && has("ewfverify") && has("ewfexport");
     let tsk = has("mmls") && has("fls") && has("icat");
-    // deepfake-lens resolves via FRAMETRACE_DEEPFAKE_LENS first, then tools/bin /
-    // PATH — mirror that order so the badge matches what the pipeline
-    // would actually run.
-    let deepfake = std::env::var("FRAMETRACE_DEEPFAKE_LENS")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map(|v| PathBuf::from(&v).is_file() || tool_available(&v, ""))
-        .unwrap_or(false)
-        || has("deepfake-lens")
-        // Track S: the private venv of an on-demand install.
-        || crate::tool_install::private_venv_executable("deepfake-lens").is_some();
+    let deepfake = crate::deepfake::lens_available();
     let tools_map: serde_json::Map<String, serde_json::Value> = tools
         .iter()
         .map(|(name, ok)| (name.to_string(), serde_json::Value::Bool(*ok)))
