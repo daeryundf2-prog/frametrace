@@ -364,6 +364,13 @@ pub fn run_with_timeout_detailed(
     command: &mut Command,
     timeout_secs: Option<u64>,
 ) -> Result<Output, RunError> {
+    capture_limited(command, timeout_secs, u64::MAX)
+}
+pub(crate) fn capture_limited(
+    command: &mut Command,
+    timeout_secs: Option<u64>,
+    limit: u64,
+) -> Result<Output, RunError> {
     let program = command.get_program().to_string_lossy().to_string();
     hide_console(command);
     let Some(secs) = timeout_secs else {
@@ -378,26 +385,37 @@ pub fn run_with_timeout_detailed(
     let mut child = command
         .spawn()
         .map_err(|err| RunError::Failed(format!("failed to run {program}: {err}")))?;
-    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
-    let stdout_reader = std::thread::spawn(move || {
+    fn drain(mut pipe: impl std::io::Read, limit: u64) -> Result<Vec<u8>, RunError> {
+        use std::io::Read;
         let mut buffer = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout_pipe, &mut buffer);
-        buffer
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buffer);
-        buffer
-    });
+        pipe.by_ref()
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut buffer)
+            .map_err(|e| RunError::Failed(format!("pipe read: {e}")))?;
+        if buffer.len() as u64 > limit {
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            return Err(RunError::Failed(format!(
+                "tool output exceeds {limit} bytes"
+            )));
+        }
+        Ok(buffer)
+    }
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stdout_reader = std::thread::spawn(move || drain(stdout_pipe, limit));
+    let stderr_reader = std::thread::spawn(move || drain(stderr_pipe, limit));
     let status = child
         .wait_timeout(Duration::from_secs(secs))
         .map_err(|err| RunError::Failed(format!("failed to wait for {program}: {err}")))?;
     match status {
         Some(status) => Ok(Output {
             status,
-            stdout: stdout_reader.join().unwrap_or_default(),
-            stderr: stderr_reader.join().unwrap_or_default(),
+            stdout: stdout_reader
+                .join()
+                .map_err(|_| RunError::Failed("stdout reader failed".into()))??,
+            stderr: stderr_reader
+                .join()
+                .map_err(|_| RunError::Failed("stderr reader failed".into()))??,
         }),
         None => {
             let _ = child.kill();
@@ -3231,4 +3249,12 @@ mod tests {
         fs::write(second.join("manifest.json"), b"{}").unwrap();
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn redo_packet_limit() {
+    let mut command = Command::new("printf");
+    command.arg("0123456789");
+    assert!(capture_limited(&mut command, Some(10), 5).is_err());
 }

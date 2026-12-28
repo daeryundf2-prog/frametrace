@@ -74,6 +74,7 @@ pub struct ExportResult {
     /// How the clip's pictures differ from the source's in that range;
     /// `None` = they do not, or it could not be told.
     pub picture_difference: Option<PictureCheck>,
+    pub pictures_verified: bool,
     /// The range was marked on a proxy, and these proxies show other
     /// pictures at its times than the source (made before proxies kept
     /// uneven intervals).
@@ -124,6 +125,9 @@ impl ExportResult {
                 "장면의 시각이 원본과 다른 옛 프록시가 있습니다: {} — 이 구간을 프록시를 다시 만들기 전에 찍었다면 다른 장면을 가리킬 수 있으니 다시 찍으십시오. 그 뒤에 찍은 구간이면 맞습니다 (export-log outdated_proxies)",
                 self.outdated_proxies.join(", ")
             ));
+        }
+        if !self.pictures_verified {
+            out.push("프레임 목록을 읽지 못했거나 검증 한도를 넘었습니다. 출력과 원본의 프레임 일치 여부는 미확인입니다".into());
         }
         if let Some(check) = self.picture_difference {
             let what = match check.max_time_error {
@@ -325,6 +329,7 @@ pub fn export_video(
         missing_seconds,
         missing_at_start_seconds: clock.before_file(options),
         // Container ticks may round a time by a millisecond at each end.
+        pictures_verified: pictures.is_some(),
         picture_difference: pictures.filter(|check| !check.same(0.002)),
         outdated_proxies: proxies.map_or_else(Vec::new, |proxies| proxies.names),
         newest_proxy_outdated,
@@ -491,7 +496,8 @@ fn stored_pictures(video: &Path, from: Option<f64>, to: Option<f64>) -> Option<V
         let time = |time: Option<f64>| time.map_or(String::new(), |time| format!("{time:.3}"));
         command.args(["-read_intervals", &format!("{}%{}", time(from), time(to))]);
     }
-    let output = crate::util::run_with_timeout(command.arg(video), Some(600)).ok()?;
+    let output =
+        crate::util::capture_limited(command.arg(video), Some(600), 16 * 1024 * 1024).ok()?;
     if !output.status.success() {
         return None;
     }
