@@ -279,7 +279,15 @@ fn previous_repair(case_dir: &Path, source_sha256: &str) -> Option<serde_json::V
                 && entry
                     .get("output_path")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|path| Path::new(path).is_file())
+                    .is_some_and(|path| {
+                        let path = Path::new(path);
+                        path.metadata().is_ok_and(|m| {
+                            m.is_file()
+                                && m.len() > 0
+                                && Some(m.len()) == entry["size_bytes"].as_u64()
+                        }) && crate::audit::digest_file(path)
+                            .is_ok_and(|h| Some(h.as_str()) == entry["sha256"].as_str())
+                    })
         })
 }
 
@@ -2011,4 +2019,19 @@ mod tests {
         file.extend_from_slice(&[7; 100]);
         assert_eq!(mdat_range(&file), (32, file.len()));
     }
+}
+
+#[test]
+fn redo_previous_repair() {
+    let root = std::env::temp_dir().join(format!("ft-repair-copy-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("evidence/logs")).unwrap();
+    let file = root.join("out");
+    std::fs::write(&file, "bad").unwrap();
+    let row = serde_json::json!({"event":"repair-video","source_sha256":"A","output_path":file,"sha256":crate::sha256::digest_bytes(b"old"),"size_bytes":3});
+    crate::audit::append_chained_jsonl(
+        &root.join("evidence/logs/tsk-audit.jsonl"),
+        &row.to_string(),
+    )
+    .unwrap();
+    assert!(previous_repair(&root, "A").is_none());
 }
