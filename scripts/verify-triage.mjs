@@ -76,6 +76,8 @@ const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) 
     untrustedValidationsByPath: new Map(), validationFlagsByPath: new Map(), recordStatusOf: () => ({ status: '' }),
   });
   vm.runInContext(src30.slice(src30.indexOf('const TIME_PATTERNS'), src30.indexOf('function channelLabel')) +
+    src30.slice(src30.indexOf('function fitsUnhashed'), src30.indexOf('const validationFlagsByPath')) +
+    src30.slice(src30.indexOf('function recoveryKey'), src30.indexOf('const recoveryPreviewKeys')) +
     src30.slice(src30.indexOf('function isDeletedEntry'), src30.indexOf('// A playable derived copy')) + src82, made);
   const row = { id: 'tframes:1', source: 'allocated-tails', stream: 'allocated-tails', grade: 'frames', name: 'tframes_1.avi', preview_path: 'tframes_1.avi', card_path: 'event/20261222_180000_F.avi' };
   const claims = (r) => { const rec = made.recoveryRecord(r); return [made.recordingTimeFor(rec), made.recTypeFor(rec), made.channelCodeOf(rec), made.wallStart(rec), rec.originalPath]; };
