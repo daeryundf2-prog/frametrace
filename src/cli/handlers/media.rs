@@ -251,11 +251,20 @@ fn log_dav_export(
 
     let exported_video_frames =
         decoded_frames(requested_raw).map_or_else(|| "null".into(), |count| count.to_string());
-    let exported_note = if exported_video_frames == "null" {
+    let count_note = if exported_video_frames == "null" {
         "output frame count not verified"
     } else {
         "decoded video frames in the first output video stream"
     };
+    let channel_note = match (split_channel, method, summary) {
+        (Some(_), _, _) => {
+            "one MP4 per DHAV channel, only this channel exported, audio not carried"
+        }
+        (None, "ffmpeg-dhav-demux", None) => "input channels unverified, stream selected by ffmpeg",
+        (None, "ffmpeg-dhav-demux", Some(_)) => "single video channel exported by ffmpeg",
+        _ => "only the first video channel exported, audio not carried",
+    };
+    let exported_note = format!("{channel_note}. {count_note}");
     let null = || "null".to_string();
     // The ES path has no time table: say which rate its frames got, on
     // what basis, and which recorded time the clip does not hold.
@@ -300,7 +309,7 @@ fn log_dav_export(
             .unwrap_or_else(null),
         channel.map(|value| value.to_string()).unwrap_or_else(null),
         exported_video_frames,
-        json_escape(exported_note),
+        json_escape(&exported_note),
         frame_count_error,
         es_frame_rate,
         json_escape(validation),
@@ -652,6 +661,8 @@ mod tests {
         for (entry, channel) in entries.iter().zip([0, 1]) {
             assert_eq!(entry["channel"], channel, "{entry}");
             assert_eq!(entry["exported_video_frames"], 10, "{entry}");
+            let note = entry["exported_frames_note"].as_str().unwrap();
+            assert!(note.contains("only this channel") && note.contains("audio not carried"));
             assert_eq!(entry["remux_method"], "es-extract-remux", "{entry}");
             assert_eq!(entry["video_frames_by_channel"]["0"], 10, "{entry}");
             assert_eq!(entry["video_frames_by_channel"]["1"], 10, "{entry}");
