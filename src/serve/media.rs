@@ -205,7 +205,7 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     // The range was marked on the review proxy (it begins at 0).
     let from_proxy = body_value(&request.body, "from_proxy").as_deref() == Some("true");
     let source_version = match crate::video_export::resolve_video_source(&case_dir, &selector) {
-        Ok(source) => match audit::digest_file(&source) {
+        Ok(source) => match crate::media_receipt::review_digest(&source) {
             Ok(hash) => {
                 if binding.is_some() && id.starts_with("vid_") {
                     let expected = body_value(&request.body, "path").unwrap_or_default();

@@ -653,6 +653,76 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
     let Some(case_dir) = dir else {
         return "{\"ok\":false,\"error\":\"no case open\"}".to_string();
     };
+    let index = cached_index(state, &case_dir);
+    let media = || review_media(&case_dir, index.as_deref().ok());
+    // The proxy audit lane and output receipts can be checked independently
+    // of the other lanes. Keep one index snapshot for both halves.
+    thread::scope(|scope| {
+        let worker = if case_dir.join("artifacts/proxies/proxy-log.jsonl").is_file() {
+            thread::Builder::new().spawn_scoped(scope, media).ok()
+        } else {
+            None
+        };
+        records_meta(state, &case_dir, binding, index.as_deref().ok(), || {
+            worker.map_or_else(media, |job| job.join().expect("review media worker"))
+        })
+    })
+}
+
+struct ReviewMedia {
+    warning: Option<&'static str>,
+    thumbs: serde_json::Map<String, serde_json::Value>,
+    proxies: Vec<String>,
+    proxy_paths: serde_json::Map<String, serde_json::Value>,
+}
+
+fn review_media(case_dir: &Path, index: Option<&serde_json::Value>) -> ReviewMedia {
+    // R5-S15: per-record proxy paths (the viewer uses only these).
+    let mut sources = crate::media_receipt::ReviewSources::default();
+    let names = crate::artifacts::viewer_proxy_names(case_dir, index, &mut sources);
+    let proxy_paths = record_proxy_paths(case_dir, index, &names);
+    // Same thumb mapping the bundle generator emits: review/thumbs/<id>.jpg
+    // relative to the served viewer page.
+    let mut thumbs = serde_json::Map::new();
+    let by_id: HashMap<_, _> = index
+        .and_then(|v| v["videos"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect();
+    for stem in cached_thumb_stems(case_dir).iter() {
+        if let Some(row) = by_id.get(stem.as_str())
+            && !crate::video_export::indexed_thumbnail(
+                row,
+                &case_dir.join("review/thumbs").join(format!("{stem}.jpg")),
+                &mut sources,
+            )
+        {
+            continue;
+        }
+        thumbs.insert(
+            stem.clone(),
+            serde_json::Value::String(format!("thumbs/{stem}.jpg")),
+        );
+    }
+    // Proxies already on disk so the viewer can prefer them for
+    // browser-unplayable containers without a redundant generate pass.
+    let proxies = crate::artifacts::proxy_paths(&case_dir.join("artifacts/proxies"), &names);
+    ReviewMedia {
+        warning: sources.warning(),
+        thumbs,
+        proxies,
+        proxy_paths,
+    }
+}
+
+fn records_meta(
+    state: &SharedState,
+    case_dir: &Path,
+    binding: String,
+    index: Option<&serde_json::Value>,
+    load_media: impl FnOnce() -> ReviewMedia,
+) -> String {
     let read_json = |path: PathBuf| -> serde_json::Value {
         crate::util::read_to_string(&path)
             .ok()
@@ -672,11 +742,8 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
     // The scan object minus the (paged) videos array — built from the
     // shared index cache so the (large) videos array is neither re-parsed
     // nor cloned here.
-    let index = cached_index(state, &case_dir);
-    // R5-S15: per-record proxy paths (the viewer uses only these).
-    let proxy_paths = record_proxy_paths(&case_dir, index.as_deref().ok());
-    let scan = match index.as_deref() {
-        Ok(serde_json::Value::Object(map)) => {
+    let scan = match index {
+        Some(serde_json::Value::Object(map)) => {
             let mut scan: serde_json::Map<String, serde_json::Value> = map
                 .iter()
                 .filter(|(key, _)| key.as_str() != "videos")
@@ -685,15 +752,15 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
             scan.insert("videos".to_string(), serde_json::Value::Array(Vec::new()));
             serde_json::Value::Object(scan)
         }
-        Ok(other) => other.clone(),
-        Err(_) => serde_json::Value::Null,
+        Some(other) => other.clone(),
+        None => serde_json::Value::Null,
     };
     let fls_entries = crate::lazy_extract::published_entries_jsonl(&case_dir)
         .map(read_jsonl)
         .unwrap_or(serde_json::Value::Array(Vec::new()));
     // The deleted-video triage rows ride in the same array (kind
     // "recovery-candidate"), exactly as the bundle carries them.
-    let fls_entries = match fls_entries {
+    let mut fls_entries = match fls_entries {
         serde_json::Value::Array(mut rows) => {
             let candidates = match crate::recovery_scan::checked_candidates(&case_dir) {
                 Ok(rows) => rows,
@@ -708,42 +775,11 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
         }
         other => other,
     };
-    // Same thumb mapping the bundle generator emits: review/thumbs/<id>.jpg
-    // relative to the served viewer page.
-    let mut thumbs = serde_json::Map::new();
-    let by_id: HashMap<_, _> = index
-        .as_deref()
-        .ok()
-        .and_then(|v| v["videos"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|row| Some((row["id"].as_str()?, row)))
-        .collect();
-    for stem in cached_thumb_stems(&case_dir).iter() {
-        if let Some(row) = by_id.get(stem.as_str())
-            && !crate::model::record_os_path(row).is_some_and(|source| {
-                crate::video_export::thumbnail_matches(
-                    &source,
-                    &case_dir.join("review/thumbs").join(format!("{stem}.jpg")),
-                    row["sha256"].as_str(),
-                )
-            })
-        {
-            continue;
-        }
-        thumbs.insert(
-            stem.clone(),
-            serde_json::Value::String(format!("thumbs/{stem}.jpg")),
-        );
-    }
-    // Proxies already on disk so the viewer can prefer them for
-    // browser-unplayable containers without a redundant generate pass.
-    let proxies = crate::artifacts::proxy_listing(&case_dir);
     // `{marks, tags, revisions, writers}` — the object make-review embeds
     // plus `writers` (which window wrote each current revision, §10.2). A
     // read failure is reported inside the object (empty lists plus
     // `error`) rather than silently presented as "no annotations".
-    let annotations = crate::case_db::review_annotations_value_with_writers(&case_dir)
+    let annotations = crate::case_db::review_annotations_value_with_writers(case_dir)
         .unwrap_or_else(|err| {
             serde_json::json!({
                 "marks": [],
@@ -756,7 +792,7 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
     // Plan §2.4: the measured-sound map, already bound to the current index
     // bytes (a measurement of other bytes is `stale`). A read failure is
     // reported beside an empty map, never presented as "nothing measured".
-    let (audio_levels, audio_levels_error) = match cached_audio_levels_json(state, &case_dir) {
+    let (audio_levels, audio_levels_error) = match cached_audio_levels_json(state, case_dir) {
         Ok(json) => (json, None),
         Err(err) => (Arc::new("{}".to_string()), Some(err)),
     };
@@ -779,7 +815,7 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
     let mut anomaly_head = serde_json::Value::Null;
     let mut lane_values = |name: &str, path: PathBuf| -> Vec<serde_json::Value> {
         let rel = path
-            .strip_prefix(&case_dir)
+            .strip_prefix(case_dir)
             .map(|rel| rel.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
         let lane = crate::audit::read_lane_rows(&path);
@@ -846,6 +882,15 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
             "withheld": withheld,
         }),
     );
+    let ReviewMedia {
+        warning,
+        thumbs,
+        proxies,
+        proxy_paths,
+    } = load_media();
+    if let (Some(rows), Some(message)) = (fls_entries.as_array_mut(), warning) {
+        rows.push(serde_json::json!({"kind":"recovery-warning","message":message}));
+    }
     let body = serde_json::json!({
         "ok": true,
         "caseBinding":binding,
@@ -896,13 +941,14 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
 /// the proxy generator hashed, or the spelling as logged); a pre-D5
 /// `<sanitized id or path>_proxy_*.mp4` has no hash and matches by name
 /// as before. The newest match wins. Runs outside the state lock.
-pub(crate) fn record_proxy_paths(
+fn record_proxy_paths(
     case_dir: &Path,
     index: Option<&serde_json::Value>,
+    names: &[String],
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut out = serde_json::Map::new();
     let dir = case_dir.join("artifacts/proxies");
-    let names = crate::artifacts::proxy_names(case_dir);
+
     if names.is_empty() {
         return out;
     }
@@ -910,7 +956,7 @@ pub(crate) fn record_proxy_paths(
     // first name.
     let mut fresh: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut legacy: HashMap<String, String> = HashMap::new();
-    for name in &names {
+    for name in names {
         if let Some(body) = name
             .strip_prefix("proxy_")
             .and_then(|rest| rest.strip_suffix(".mp4"))
@@ -954,11 +1000,16 @@ pub(crate) fn record_proxy_paths(
         if let Some(candidates) = fresh.get(&key)
             && let Some(source) = &source
         {
-            let mut hashes = vec![crate::artifacts::source_hash8(source)];
-            if let Ok(canonical) = crate::util::canonicalize_display(source) {
-                hashes.push(crate::artifacts::source_hash8(&canonical));
-            }
-            if let Some((_, name)) = candidates.iter().find(|(hash, _)| hashes.contains(hash)) {
+            let matching = |path: &Path| {
+                let key = crate::artifacts::source_hash8(path);
+                candidates.iter().find(|(hash, _)| *hash == key)
+            };
+            if let Some((_, name)) = matching(source).or_else(|| {
+                crate::util::canonicalize_display(source)
+                    .ok()
+                    .as_deref()
+                    .and_then(matching)
+            }) {
                 out.insert(id.to_string(), path_of(name));
                 return;
             }

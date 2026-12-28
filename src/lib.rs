@@ -30,6 +30,7 @@ pub mod html_report;
 pub mod join;
 pub mod known_hash;
 pub mod lazy_extract;
+mod media_receipt;
 pub mod model;
 pub mod native_image;
 pub mod package;

@@ -2768,7 +2768,7 @@ pub(crate) fn verify_preview(
                     && entry["inode"].as_str() == row.inode.as_deref()))
     };
     if let Some(entry) = logged(target)
-        && entry["sha256"] == crate::audit::digest_file(target)?
+        && entry["sha256"] == crate::media_receipt::review_digest(target)?
         && (matches(entry)
             || (entry["event"] == "repair-video"
                 && logged(&target.with_extension("raw"))

@@ -984,7 +984,7 @@ pub fn extract_review_thumbnail(
     seek: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
-    let input_sha = audit::digest_file(Path::new(source))?;
+    let input_sha = crate::media_receipt::review_digest(Path::new(source))?;
     let mut part = crate::join::pid_part_path(output, std::process::id()).into_os_string();
     // Keep a `.jpg` suffix so ffmpeg's image2 muxer accepts the name.
     part.push(".jpg");
@@ -1711,28 +1711,65 @@ fn publish_thumbnail(
     part: &Path,
     output: &Path,
 ) -> Result<(), String> {
-    if audit::digest_file(source)? != input_sha {
+    let input_stamp = crate::media_receipt::stamp(source).unwrap_or_default();
+    if crate::media_receipt::review_digest(source)? != input_sha {
         return Err("thumbnail source changed during extraction".into());
     }
     let output_sha = audit::digest_file(part)?;
     std::fs::rename(part, output).map_err(|e| format!("failed to publish thumbnail: {e}"))?;
     crate::util::write_text_atomic(
         &output.with_extension("jpg.sha256"),
-        &format!("{input_sha} {output_sha}"),
+        &format!(
+            "{input_sha} {output_sha} {input_stamp} {}",
+            crate::media_receipt::stamp(output).unwrap_or_default()
+        ),
     )
     .map_err(|e| e.to_string())
 }
 
 pub(crate) fn thumbnail_matches(source: &Path, output: &Path, indexed: Option<&str>) -> bool {
+    check_thumbnail(source, output, indexed, &mut Default::default())
+}
+
+fn check_thumbnail(
+    source: &Path,
+    output: &Path,
+    indexed: Option<&str>,
+    sources: &mut crate::media_receipt::ReviewSources,
+) -> bool {
     let Ok(text) = std::fs::read_to_string(output.with_extension("jpg.sha256")) else {
         return false;
     };
-    let Some((input, output_sha)) = text.split_once(' ') else {
+    let mut parts = text.split(' ');
+    let (Some(input), Some(sha)) = (parts.next(), parts.next()) else {
         return false;
     };
-    indexed.is_none_or(|hash| hash.eq_ignore_ascii_case(input))
-        && audit::digest_file(source).is_ok_and(|actual| actual == input)
-        && audit::digest_file(output).is_ok_and(|actual| actual == output_sha)
+    sources.source_matches(source, indexed, input, parts.next())
+        && crate::media_receipt::matches(output, sha, parts.next())
+}
+
+pub(crate) fn indexed_thumbnail(
+    row: &serde_json::Value,
+    output: &Path,
+    sources: &mut crate::media_receipt::ReviewSources,
+) -> bool {
+    let Some(source) = crate::model::record_os_path(row) else {
+        return false;
+    };
+    if matches!(output.with_extension("jpg.sha256").try_exists(), Ok(false))
+        && output.is_file()
+        && sources.legacy_source(
+            &source,
+            row["size_bytes"].as_u64(),
+            row["modified_unix"].as_u64(),
+            row["modified_nanos"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok()),
+        )
+    {
+        return true;
+    }
+    check_thumbnail(&source, output, row["sha256"].as_str(), sources)
 }
 
 #[test]
@@ -1747,6 +1784,10 @@ fn redo_thumbnail_receipt() {
     let hash = audit::digest_file(&src).unwrap();
     publish_thumbnail(&src, &hash, &part, &dst).unwrap();
     assert!(thumbnail_matches(&src, &dst, Some(&hash)));
+    std::fs::remove_file(&src).unwrap();
+    assert!(thumbnail_matches(&src, &dst, None));
+    assert!(!thumbnail_matches(&src, &dst, Some("different")));
     std::fs::write(&src, "b").unwrap();
     assert!(!thumbnail_matches(&src, &dst, None));
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -1633,23 +1633,23 @@ pub fn inspect(case_dir: &Path) -> Result<(), String> {
 }
 
 /// (id, source path) pairs for every video in the case index.
-fn collect_index_videos(index_json: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let Some(items) = crate::selection::json_array_field(index_json, "videos") {
-        for object in crate::selection::json_objects_in_array(&items) {
-            if crate::selection::json_string_field(&object, "source_path_raw_hex").is_some() {
+fn collect_index_videos(index_json: &str) -> Vec<serde_json::Value> {
+    let Ok(mut index) = serde_json::from_str::<serde_json::Value>(index_json) else {
+        return Vec::new();
+    };
+    let Some(rows) = index["videos"].as_array_mut() else {
+        return Vec::new();
+    };
+    std::mem::take(rows)
+        .into_iter()
+        .filter(|row| {
+            if row["source_path_raw_hex"].is_string() {
                 eprintln!("warning: non-Unicode thumbnail input cannot be passed as display text");
-                continue;
+                return false;
             }
-            if let (Some(id), Some(source)) = (
-                crate::selection::json_string_field(&object, "id"),
-                crate::selection::json_string_field(&object, "source_path"),
-            ) {
-                out.push((id, source));
-            }
-        }
-    }
-    out
+            row["id"].is_string() && row["source_path"].is_string()
+        })
+        .collect()
 }
 
 /// Every generated review proxy, as a JSON array literal for the data bundle.
@@ -1780,7 +1780,7 @@ struct ThumbnailStats {
 /// shows placeholders. Existing thumbs are reused after input and output hash checks.
 fn generate_review_thumbnails(
     case_dir: &Path,
-    videos: &[(String, String)],
+    videos: &[serde_json::Value],
 ) -> Result<(String, ThumbnailStats), String> {
     let mut stats = ThumbnailStats::default();
     let thumbs_dir = case_dir.join("review/thumbs");
@@ -1802,12 +1802,16 @@ fn generate_review_thumbnails(
     // runtime on multi-thousand-record cases, and each invocation is an
     // independent subprocess so parallelism is safe here — audit log appends
     // are not part of this loop).
+    let mut sources = crate::media_receipt::ReviewSources::default();
     let mut cached_ids = Vec::new();
-    let mut pending: Vec<(&String, &String)> = Vec::new();
-    for (id, source) in videos {
+    let mut pending: Vec<(&str, &str)> = Vec::new();
+    for row in videos {
+        let (Some(id), Some(source)) = (row["id"].as_str(), row["source_path"].as_str()) else {
+            continue;
+        };
         let output = thumbs_dir.join(format!("{id}.jpg"));
-        if thumbnail_is_fresh(Path::new(source), &output) {
-            cached_ids.push(id.clone());
+        if crate::video_export::indexed_thumbnail(row, &output, &mut sources) {
+            cached_ids.push(id.to_owned());
         } else if !Path::new(source).is_file() {
             // A live video indexed from an image listing and not read out
             // yet (crate::lazy_extract): reading every clip just for a
@@ -1816,6 +1820,9 @@ fn generate_review_thumbnails(
         } else {
             pending.push((id, source));
         }
+    }
+    if let Some(message) = sources.warning() {
+        eprintln!("warning: {message}");
     }
     stats.cached = cached_ids.len();
 
@@ -1864,7 +1871,7 @@ fn generate_review_thumbnails(
                         eprintln!("warning: thumbnail for {id} not created: {last_error}");
                     }
                     if created {
-                        lock_or_recover(created_ids).push((*id).clone());
+                        lock_or_recover(created_ids).push((*id).to_owned());
                     } else {
                         skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -1899,6 +1906,7 @@ fn generate_review_thumbnails(
     Ok((format!("{{{entries}}}"), stats))
 }
 
+#[cfg(test)]
 fn thumbnail_is_fresh(source: &Path, thumb: &Path) -> bool {
     crate::video_export::thumbnail_matches(source, thumb, None)
 }
