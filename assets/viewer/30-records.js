@@ -133,13 +133,11 @@ function matesOf(record) {
   if (!code || !key) return [];
   const bucket = recordsByPairKey.get(key);
   if (!bucket) return [];
-  const candidates = bucket.filter(r =>
+  return bucket.filter(r =>
     r.id !== record.id &&
     r.channelCode && r.channelCode !== code &&
     mediaSrcFor(r)
   );
-  const channels = bucket.map(r => r.channelCode);
-  return new Set(channels).size === channels.length ? candidates : [];
 }
 
 // Dual-channel panes: any pane can drive — user events are mirrored to the
