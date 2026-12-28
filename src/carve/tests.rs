@@ -2179,3 +2179,21 @@ fn uncovered_parts_subtracts_artifact_extents() {
     );
     assert!(super::uncovered_parts(&[(10, 90)], &artifacts).is_empty());
 }
+
+#[test]
+fn redo_jpeg_boundaries() {
+    let path = std::env::temp_dir().join(format!("ft-bound-{}", std::process::id()));
+    let jpeg = super::test_fixtures::jpeg(&mut super::test_fixtures::Rng::new(8), 300);
+    let truncated = &jpeg[..jpeg.len() - 2];
+    let bytes = [truncated, &jpeg].concat();
+    fs::write(&path, &bytes).unwrap();
+    let first = super::jpeg_extent(&path, 0, bytes.len() as u64);
+    let second = super::jpeg_extent(&path, truncated.len() as u64, jpeg.len() as u64);
+    fs::write(&path, b"\xff\xd8\xff\xe0\x00\x0c0123456789\xff\xd9").unwrap();
+    let empty = super::jpeg_extent(&path, 0, 18);
+    assert_eq!(
+        (first.0, second.0, empty.0),
+        (truncated.len() as u64, jpeg.len() as u64, 0)
+    );
+    assert!(first.1.contains("truncated"));
+}
