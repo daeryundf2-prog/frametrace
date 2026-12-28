@@ -982,7 +982,7 @@ async function captureCurrentFrame(videoEl, recordId, btn) {
   const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
   const b64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
   await withBusy(btn, async () => {
-    const data = await viewerPost("/api/capture-frame", { id: recordId, image: b64, time: time.toFixed(6), clock });
+    const data = await viewerPost("/api/capture-frame", { caseBinding: DATA.caseBinding, id: recordId, image: b64, time: time.toFixed(6), clock });
     if (!data.ok) throw new Error(data.error || "");
     toast(tf("toast.captureSaved", { path: data.path }));
   }, { fail: err => (err instanceof TypeError || err instanceof SyntaxError) ? t("toast.captureOffline") : tf("toast.captureFail", { err: err?.message || "" }) });
@@ -1302,7 +1302,7 @@ async function exportRanges(btn) {
       if (ftSignal.aborted) return; // another case is open; the jobs sheet lists what was done
       const name = nameOf(record);
       if (stopped) { lines.push(`– ${name}: ${t("ranges.notStarted")}`); continue; }
-      const body = { id: record.id, path: record.path || "", start: range.in.toFixed(3), duration: (range.out - range.in).toFixed(3) };
+      const body = { caseBinding: DATA.caseBinding, sha256: record.sha256, id: record.id, path: record.path || "", start: range.in.toFixed(3), duration: (range.out - range.in).toFixed(3) };
       if (range.clock === "proxy") body.from_proxy = "true";
       if (exhibit) { body.burn_in = "true"; body.exhibit = `${exhibit}-${first + i}`; }
       try {
@@ -1339,7 +1339,7 @@ async function exportClip(btn, burn) {
   if (!ans) return;
   const tin = parseClipTime(ans.in), tout = parseClipTime(ans.out);
   if (!Number.isFinite(tin) || !Number.isFinite(tout) || tout <= tin) { toast(t("clip.badRange")); return; }
-  const body = { id: record.id, path: record.path || "", start: tin.toFixed(3), duration: (tout - tin).toFixed(3) };
+  const body = { caseBinding: DATA.caseBinding, sha256: record.sha256, id: record.id, path: record.path || "", start: tin.toFixed(3), duration: (tout - tin).toFixed(3) };
   if (range.clock === "proxy") body.from_proxy = "true";
   if (burn) { body.burn_in = "true"; body.exhibit = (ans.exhibit || "").trim(); }
   await withBusy(btn, async () => {

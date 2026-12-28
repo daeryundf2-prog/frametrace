@@ -468,7 +468,7 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
     // A recover/carve job keeps the review phase (it may be
     // `review-partial`) but is not the scan pipeline: its busy never makes
     // a leftover checkpoint live.
-    let (case_dir, phase, busy) = {
+    let (case_dir, phase, busy, binding) = {
         let guard = state_lock(state);
         let case_job_running = guard
             .case_job
@@ -478,6 +478,7 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
             guard.case_dir.clone(),
             guard.phase,
             guard.busy && !case_job_running,
+            guard.case_binding(),
         )
     };
     let Some(case_dir) = case_dir else {
@@ -588,6 +589,7 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
         .collect();
     serde_json::json!({
         "ok": true,
+        "caseBinding":binding,
         "total": total,
         "offset": offset,
         "videos": page,
@@ -606,7 +608,11 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
 /// the paged API can fully replace the inline `__FRAMETRACE_DATA__`
 /// payload when the viewer is served over the workstation.
 pub(crate) fn api_records_meta(state: &SharedState) -> String {
-    let Some(case_dir) = state_lock(state).case_dir.clone() else {
+    let (dir, binding) = {
+        let guard = state_lock(state);
+        (guard.case_dir.clone(), guard.case_binding())
+    };
+    let Some(case_dir) = dir else {
         return "{\"ok\":false,\"error\":\"no case open\"}".to_string();
     };
     let read_json = |path: PathBuf| -> serde_json::Value {
@@ -795,6 +801,7 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
     );
     let body = serde_json::json!({
         "ok": true,
+        "caseBinding":binding,
         "manifest": read_json(case_dir.join("case.json")),
         // The viewer absolutizes relative carve/recovery artifact paths
         // against this — same field name as the standalone data bundle.

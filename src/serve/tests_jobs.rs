@@ -1682,3 +1682,31 @@ fn redo_replaced_clip() {
     let next = parse(&export_clip_with_exe(&req, &state, &exe));
     assert_ne!(next["job"]["id"], id);
 }
+
+#[test]
+fn redo_stale_window() {
+    let root = temp_case("stale-window");
+    let state = bound_state(&root, "review-ready");
+    let capture = parse(&crate::serve::media::api_capture_frame(
+        &request(
+            "POST",
+            "/api/capture-frame",
+            "",
+            r#"{"caseBinding":"A:1","id":"vid_000001","image":"/9j/4AAA","time":"2"}"#,
+        ),
+        &state,
+    ));
+    let exe = fake_cli(&root, FAKE_EXPORT, &fake_export_cmd());
+    let req = request(
+        "POST",
+        "/api/export-clip",
+        "",
+        &clip_body(r#","caseBinding":"A:1","path":"A.mp4""#),
+    );
+    let clip = parse(&export_clip_with_exe(&req, &state, &exe));
+    assert_eq!(
+        (capture["ok"].as_bool(), clip["ok"].as_bool()),
+        (Some(false), Some(false))
+    );
+    assert!(!root.join("artifacts/captures").exists());
+}

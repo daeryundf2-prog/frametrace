@@ -220,6 +220,7 @@ fn begin_pipeline_locked(
         guard.finalize_incomplete = None;
         guard.finalize_recovered = None;
     }
+    guard.case_epoch = guard.case_epoch.wrapping_add(1);
     guard.case_dir = Some(job.case_dir.clone());
     guard.case_job = None;
     guard.media_roots = start_media_roots(job.kind, &job.case_dir, &job.source_path);

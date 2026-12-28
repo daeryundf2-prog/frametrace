@@ -218,7 +218,7 @@ async function loadAllRecordPages(first, ui, live) {
         );
       }
       const pageVersion = versionOf(page);
-      if (!live && version !== null && pageVersion !== null && pageVersion !== version) {
+      if (page.caseBinding !== head.caseBinding || (!live && version !== null && pageVersion !== null && pageVersion !== version)) {
         if (restarts >= loaderLimits().maxRestarts) {
           throw ViewerLoadError(
             "불러오는 동안 케이스 색인이 계속 바뀌고 있습니다. 분석이 끝난 뒤 다시 시도하십시오. / The case index kept changing while loading — retry after the analysis finishes.",
@@ -240,14 +240,14 @@ async function loadAllRecordPages(first, ui, live) {
     }
     if (restarted) continue;
     ui.progress(Math.min(offset, total), total);
-    return { videos: [...byId.values()], total, received: offset, generation: head.generation ?? null };
+    return { caseBinding: head.caseBinding, videos: [...byId.values()], total, received: offset, generation: head.generation ?? null };
   }
 }
 
 // R10 U5: the data objects built from this server's API (10-boot
 // trustFromBundle) — a bundle cannot claim it by a field of its own.
 const LIVE_TRUST_DATA = new WeakSet();
-async function loadViewerDataFromApi(first, ui) {
+async function loadViewerDataFromApi(first, ui, attempt = 0) {
   const live = !!(first && first.live);
   const paged = await loadAllRecordPages(first, ui, live);
   ui.status("케이스 정보를 불러오는 중… / Loading case metadata…");
@@ -258,9 +258,16 @@ async function loadViewerDataFromApi(first, ui) {
       (meta && meta.error) || "/api/records-meta"
     );
   }
+  if (meta.caseBinding !== paged.caseBinding) {
+    if (attempt >= loaderLimits().maxRestarts) throw ViewerLoadError("케이스가 변경되었습니다. 다시 불러오십시오.", "/api/records-meta");
+    const head = await loaderFetchJson(`${loaderApiBase()}/api/records?offset=0&limit=${loaderLimits().pageSize}${live ? "&live=1" : ""}`);
+    if (!head?.ok) throw ViewerLoadError("케이스를 다시 불러오지 못했습니다.", head?.error);
+    return loadViewerDataFromApi(head, ui, attempt + 1);
+  }
   const scan = (meta && meta.scan && typeof meta.scan === "object") ? meta.scan : {};
   scan.videos = paged.videos;
   const data = {
+    caseBinding: meta.caseBinding,
     manifest: meta.manifest || {},
     // R7: case.json / the scan summary came back null (not valid JSON on
     // disk) — the viewer says so instead of an unexplained empty case.

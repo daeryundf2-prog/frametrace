@@ -1191,6 +1191,7 @@ pub(crate) fn api_open_case(request: &Request, state: &SharedState) -> String {
     if let Some(recovery) = recovery {
         super::finalize::apply_recovery_locked(&mut guard, recovery);
     }
+    guard.case_epoch = guard.case_epoch.wrapping_add(1);
     guard.case_dir = Some(case_dir.clone());
     let extra_root = prior_roots.iter().find(|root| **root != case_dir).cloned();
     guard.media_roots = prior_roots;

@@ -390,3 +390,13 @@ fn viewer_route_serves_embedded_page() {
     }
     assert!(!is_viewer_page_path("/viewer/thumbs/a.jpg"));
 }
+
+#[test]
+fn redo_page_identity() {
+    let root = temp_case("page-binding");
+    let state = shared(&root, "review-ready");
+    write_index(&root, &[video("vid_000001", None)]);
+    let reply = api_records(&get("/api/records", ""), &state);
+    let page: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert!(page["caseBinding"].is_string());
+}

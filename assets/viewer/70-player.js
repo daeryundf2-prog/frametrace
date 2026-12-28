@@ -304,6 +304,7 @@ function playerDescriptor() {
     status: record.status,
     statusLabel: statusLabel(record.status),
     src: mediaSrcFor(record),
+    caseBinding: DATA.caseBinding,
     clock: playsProxy(record) ? "proxy" : "source",
     mark: state.marks[record.id]?.status || "",
     tags: tagListFor(record),
@@ -341,11 +342,19 @@ const viewerBridge = {
   // reason) on the descriptor, so the pop-out never claims "실행 취소됨"
   // or a mark that did not happen.
   mark(status) {
+    if (status && typeof status === "object") {
+      if (state.activeId !== status.id || status.caseBinding !== DATA.caseBinding) return bridgeRefused("locked");
+      status = status.value;
+    }
     if (refuseLockedEdit()) return bridgeRefused("locked");
     markActive(status);
     return playerDescriptor();
   },
   toggleTag(tag) {
+    if (tag && typeof tag === "object") {
+      if (state.activeId !== tag.id || tag.caseBinding !== DATA.caseBinding) return bridgeRefused("locked");
+      tag = tag.value;
+    }
     if (refuseLockedEdit()) return bridgeRefused("locked");
     const id = state.activeId;
     if (id) {
@@ -376,7 +385,7 @@ const viewerBridge = {
     if (rid && seen.has(rid)) return seen.get(rid);
     const run = (async () => {
       try {
-        const body = arg && typeof arg === "object" ? { id: String(arg.id || "unknown"), image: String(arg.image || ""), time: String(arg.time || ""), clock: String(arg.clock || "") } : {};
+        const body = arg && typeof arg === "object" ? { caseBinding: arg.caseBinding, id: String(arg.id || "unknown"), image: String(arg.image || ""), time: String(arg.time || ""), clock: String(arg.clock || "") } : {};
         const data = await viewerPost("/api/capture-frame", body);
         return data && typeof data === "object" ? data : { ok: false, error: "?" };
       } catch (err) {
@@ -561,9 +570,9 @@ listEl.addEventListener("click",function(e){var it=e.target.closest(".li");if(!i
 listEl.addEventListener("keydown",function(e){if((e.key!=="Enter"&&e.key!==" ")||e.isComposing||e.keyCode===229)return;var it=e.target.closest(".li");if(!it)return;e.preventDefault();call("focus",it.dataset.id,function(d){if(d===undefined){dead();return;}applyDesc(d,true);});});
 function nav(step,autoplay){call("navigate",step,function(r){if(!r){dead();return;}applyDesc(r.descriptor,autoplay);if(!r.moved)note(step>0?${jsLit(t("player.last"))}:${jsLit(t("player.first"))});else note("");});}
 function refused(d){if(!d||!d.refused)return false;if(!d.none)applyDesc(d,false);note(d.refused);return true;}
-function doMark(m){if(!cur)return;call("focus",cur.id,function(f){if(f===undefined){dead();return;}call("mark",m||null,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,true);});});}
+function doMark(m){if(!cur)return;var edit={id:cur.id,caseBinding:cur.caseBinding,value:m||null};call("focus",edit.id,function(f){if(f===undefined){dead();return;}call("mark",edit,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,true);});});}
 function doHist(op){call(op,null,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,false);note(op==="undo"?${jsLit(t("player.undone"))}:${jsLit(t("player.redone"))});});}
-function doTag(t){if(!cur)return;call("focus",cur.id,function(f){if(f===undefined){dead();return;}call("toggleTag",t,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,false);});});}
+function doTag(t){if(!cur)return;var edit={id:cur.id,caseBinding:cur.caseBinding,value:t};call("focus",edit.id,function(f){if(f===undefined){dead();return;}call("toggleTag",edit,function(d){if(d===undefined){dead();return;}if(refused(d))return;applyDesc(d,false);});});}
 var shownFrames=new WeakMap();
 ${trackShownFrame}
 ${pictureShown}
@@ -588,7 +597,7 @@ if(at===null||cur!==rec||(seen&&seen.moves!==moves)){note(${jsLit(t("toast.pictu
 var c=document.createElement("canvas");c.width=v.videoWidth;c.height=v.videoHeight;
 c.getContext("2d").drawImage(v,0,0);
 var du=c.toDataURL("image/jpeg",0.92);
-var arg={id:cur?cur.id:"unknown",image:du.slice(du.indexOf(",")+1),time:at.toFixed(6),clock:cur?cur.clock:"",rid:TOKEN+"-"+Date.now().toString(36)+"-"+(++capN)};
+var arg={caseBinding:cur?.caseBinding,id:cur?cur.id:"unknown",image:du.slice(du.indexOf(",")+1),time:at.toFixed(6),clock:cur?cur.clock:"",rid:TOKEN+"-"+Date.now().toString(36)+"-"+(++capN)};
 capture(arg);
 });
 };
@@ -606,7 +615,7 @@ capture(arg);
 var capN=0,CAP_MS=30000,PING_MS=1500;
 function shown(d){note(d.ok?${jsLit(t("player.savedPfx"))}+" "+d.path:d.auth?String(d.error||${jsLit(t("net.authRefused"))}):${jsLit(t("player.capFailPfx"))}+" "+(d.error||""));}
 function alive(cb){call("ping",null,function(d){cb(!!(d&&d.alive));},PING_MS);}
-function capDirect(arg){var body={id:arg.id,image:arg.image,time:arg.time,clock:arg.clock};
+function capDirect(arg){var body={caseBinding:arg.caseBinding,id:arg.id,image:arg.image,time:arg.time,clock:arg.clock};
 fetch("/api/capture-frame",{method:"POST",headers:{"Content-Type":"text/plain"},body:JSON.stringify(body)}).then(function(r){if(r.status===401)return{ok:false,auth:true,error:${jsLit(t("net.authRefused"))}};return r.json().catch(function(){return{ok:false,error:"HTTP "+r.status};});}).then(shown).catch(function(){note(${jsLit(t("player.capOffline"))})});}
 function capVia(arg,tries){call("capture",arg,function(d){if(d){shown(d);return;}alive(function(ok){if(ok&&tries<4)capVia(arg,tries+1);else note(ok?${jsLit(t("player.capSlow"))}:${jsLit(t("player.capUnsure"))});});},CAP_MS);}
 function capture(arg){alive(function(ok){if(ok)capVia(arg,0);else capDirect(arg);});}

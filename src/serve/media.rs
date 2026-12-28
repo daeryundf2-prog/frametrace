@@ -14,6 +14,9 @@ pub(crate) fn api_capture_frame(request: &Request, state: &SharedState) -> Strin
         Ok(op) => op,
         Err(err) => return api_err(&err),
     };
+    if !state_lock(state).matches_binding(body_value(&request.body, "caseBinding").as_deref()) {
+        return api_err("케이스가 바뀌었습니다. 다시 불러오십시오.");
+    }
     let id = body_value(&request.body, "id").unwrap_or_default();
     if id.trim().is_empty() || id.len() > 512 || id.chars().any(char::is_control) {
         return api_err("증거 id가 올바르지 않습니다.");
@@ -127,6 +130,14 @@ const KEPT_FINISHED_CLIP_JOBS: usize = 32;
 
 /// [`api_export_clip`] parameterised on the CLI executable (tests).
 pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: &Path) -> String {
+    let binding = body_value(&request.body, "caseBinding");
+    let (_lease, bound_dir) = match try_begin_write_op(state) {
+        Ok(pair) => pair,
+        Err(err) => return api_err(&err),
+    };
+    if !state_lock(state).matches_binding(binding.as_deref()) {
+        return api_err("케이스가 바뀌었습니다. 다시 불러오십시오.");
+    }
     // `busy` here is only a fast-path snapshot; the authoritative check is
     // repeated under the registration lock below (finding 4).
     let (case_dir, busy) = match open_case_and_busy(state) {
@@ -134,6 +145,7 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
         Err(err) => return api_err(&err),
     };
     let id = body_value(&request.body, "id").unwrap_or_default();
+    debug_assert_eq!(case_dir, bound_dir);
     let start = body_value(&request.body, "start")
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(-1.0);
@@ -194,10 +206,27 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     let from_proxy = body_value(&request.body, "from_proxy").as_deref() == Some("true");
     let source_version = match crate::video_export::resolve_video_source(&case_dir, &selector) {
         Ok(source) => match audit::digest_file(&source) {
-            Ok(hash) => hash,
+            Ok(hash) => {
+                if binding.is_some() && id.starts_with("vid_") {
+                    let expected = body_value(&request.body, "path").unwrap_or_default();
+                    let indexed = audit::indexed_source_hash(&case_dir, &id, &source);
+                    let supplied = body_value(&request.body, "sha256");
+                    if source.to_str() != Some(expected.as_str())
+                        || [indexed, supplied]
+                            .iter()
+                            .flatten()
+                            .any(|h| h.len() == 64 && !hash.eq_ignore_ascii_case(h))
+                    {
+                        return api_err(
+                            "색인된 원본 경로 또는 해시가 바뀌었습니다. 다시 불러오십시오.",
+                        );
+                    }
+                }
+                hash
+            }
             Err(err) => return api_err(&err),
         },
-        Err(_) if case_dir.join("db/videos.jsonl").is_file() => {
+        Err(_) if binding.is_some() || case_dir.join("db/videos.jsonl").is_file() => {
             return api_err("색인에서 원본을 확인할 수 없습니다.");
         }
         Err(_) => String::new(),
@@ -230,6 +259,9 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     // two different jobs never get the same not-yet-created output path.
     let job = {
         let mut guard = state_lock(state);
+        if !guard.matches_binding(binding.as_deref()) {
+            return api_err("케이스가 바뀌었습니다.");
+        }
         match admit_clip_job(&guard, &key, &case_dir) {
             ClipAdmission::New => {}
             ClipAdmission::Running(existing) => {
