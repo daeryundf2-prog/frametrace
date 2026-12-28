@@ -90,8 +90,10 @@ public sealed partial class MainPage : Page
 			}
 			using var process = Process.Start(psi)
 				?? throw new InvalidOperationException("failed to start frametrace");
-			var stdout = await process.StandardOutput.ReadToEndAsync();
-			var stderr = await process.StandardError.ReadToEndAsync();
+			var stdoutTask = process.StandardOutput.ReadToEndAsync();
+			var stderrTask = process.StandardError.ReadToEndAsync();
+			var stdout = await stdoutTask;
+			var stderr = await stderrTask;
 			await process.WaitForExitAsync();
 			if (!string.IsNullOrWhiteSpace(stdout)) Append(stdout.TrimEnd());
 			if (!string.IsNullOrWhiteSpace(stderr)) Append(stderr.TrimEnd());
