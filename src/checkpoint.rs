@@ -140,9 +140,14 @@ impl RunCheckpoint {
             .truncate(false)
             .open(path)
             .map_err(|err| format!("failed to open checkpoint {}: {err}", path.display()))?;
-        let mut text = String::new();
-        file.read_to_string(&mut text)
-            .map_err(|err| format!("failed to read checkpoint {}: {err}", path.display()))?;
+        let mut bytes = Vec::new();
+        if mode != ResumeMode::Disabled {
+            file.read_to_end(&mut bytes)
+                .map_err(|err| format!("failed to read checkpoint {}: {err}", path.display()))?;
+            bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|err| format!("invalid checkpoint {}: {err}", path.display()))?;
 
         let mut resumed = false;
         let mut reset_stale = false;
@@ -591,5 +596,22 @@ mod tests {
     fn fingerprints_distinguish_input_lists() {
         assert_eq!(fingerprint(&["a", "bc"]), fingerprint(&["a", "bc"]));
         assert_ne!(fingerprint(&["ab", "c"]), fingerprint(&["a", "bc"]));
+    }
+
+    #[test]
+    fn redo_torn_utf8() {
+        use std::io::Write;
+        let path = temp_dir("utf8").join("progress");
+        let begin = |mode| RunCheckpoint::begin(&path, "scan-folder", "fp1", mode).unwrap();
+        drop(begin(ResumeMode::Auto));
+        for mode in [ResumeMode::Auto, ResumeMode::Disabled] {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(&[0xeb])
+                .unwrap();
+            assert_eq!(begin(mode).resumed(), mode == ResumeMode::Auto);
+        }
     }
 }
