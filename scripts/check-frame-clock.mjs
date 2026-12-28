@@ -18,6 +18,7 @@ const selectedRecord = () => current, playsProxy = r => r.proxy;
 const el = {}, document = {getElementById:()=>el}, tf = (_, o) => o.time;
 let v;
 const currentVideo = () => v;
+function showAt(v,time){v.target=time;return time;}
 (async () => {
 for(let i=0;i<30;i++){
   current = {name:"20260201_120000.mp4",fps:30};
@@ -43,13 +44,37 @@ assert.equal(wallStart({name:"20260229_100000.mp4"}),null);
 assert.ok(parseIncidentInput("2024-02-29 10:00"));
 if (clockOnly) return;
 events.seeking(); events.seeked(); timer();
-assert.equal(await pictureShown(v), null);
+assert.equal(shownFrames.get(v).time, null);
 current.fps=1000;
 let target;
-function showAt(v,time){target=time;return time;}
+
 cb(0,{mediaTime:0.010}); timer();
 await showNeighbour(v,-1);
-assert.equal(Math.floor(target*1000),9);
+assert.equal(Math.floor(v.target*1000),9);
 })()
 `, Object.assign(ctx, {clockOnly:process.argv.includes("--clock"),baseline:process.argv.includes("--baseline")}));
 console.log("30 frame and device clock controls passed");
+
+const range = source("80-review").match(/function setRangePoint\([^]*?\n}/)[0];
+await vm.runInNewContext(`
+${range}
+const currentVideo=()=>panes[0], selectedRecord=()=>primary, matesOf=()=>[mate];
+const primary={fps:30},mate={fps:60},shownFrames=new Map(),panes=[{},{}];
+const els={mediaStage:{querySelectorAll:()=>panes}}, refuseLockedEdit=()=>false;
+const inPlayerOrder=fn=>fn(), pictureShown=async v=>v.picture, t=x=>x;
+let result,warning;
+function toast(w){warning=w;}
+function storeRangePoints(which,values){result=values;}
+(async()=>{
+for(let i=0;i<30;i++){
+ for(const v of panes) Object.assign(v,{currentTime:i,readyState:4,picture:i});
+ await setRangePoint("out");
+ assert.equal(result.length,2);
+ assert.equal(result[0].now,result[1].now);
+ assert.ok(result[1].now>i);
+ panes[1].picture=null; result=null;
+ await setRangePoint("in");assert.equal(result,null);assert.ok(warning);
+}
+})()
+`,{assert});
+console.log("30 dual-pane frame checks passed");

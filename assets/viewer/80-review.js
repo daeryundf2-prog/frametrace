@@ -1017,19 +1017,24 @@ function setRangePoint(which) {
   // position (same order as the panes, 60-details.js).
   const panes = [...els.mediaStage.querySelectorAll("video")].slice(1);
   const mates = panes.length ? matesOf(record).slice(0, panes.length) : [];
-  const store = now => storeRangePoints(which, [
-    { item: record, now },
-    ...mates.map((item, i) => ({ item, now: Number(panes[i].currentTime) }))
-  ]);
-  const shown = shownFrames.get(video);
-  const idle = !playerQueued && (!shown || !video.readyState);
-  if (idle) { store(Number(video.currentTime)); return; }
-  // IN is the start of the picture on screen, so the clip begins with it;
-  // OUT is the position inside the picture, so the clip still holds it.
-  onShownPicture(video, picture => {
-    if (picture === null) { toast(t("toast.pictureUnknown")); return; }
+  const players = [video, ...panes], items = [record, ...mates];
+  if (players.length !== items.length || players.some(v => v.readyState < 2)) {
+    toast(t("toast.pictureUnknown")); return;
+  }
+  return inPlayerOrder(async () => {
+    const moves = players.map(v => shownFrames.get(v)?.moves);
+    const pictures = await Promise.all(players.map(pictureShown));
+    const live = els.mediaStage.querySelectorAll("video");
+    if (selectedRecord() !== record || players.some((v, i) => live[i] !== v ||
+        v.seeking || v.readyState < 2 || moves[i] !== shownFrames.get(v)?.moves ||
+        !Number.isFinite(pictures[i]))) {
+      toast(t("toast.pictureUnknown")); return;
+    }
     if (refuseLockedEdit()) return;
-    store(which === "in" ? picture : Math.max(Number(video.currentTime), picture + 0.002));
+    storeRangePoints(which, items.map((item, i) => {
+      const margin = Math.min(0.002, 0.5 / Math.max(item.fps || 30, item.tickRate || 0));
+      return { item, now: which === "in" ? pictures[i] : Math.max(players[i].currentTime, pictures[i] + margin) };
+    }));
   });
 }
 function storeRangePoints(which, points) {

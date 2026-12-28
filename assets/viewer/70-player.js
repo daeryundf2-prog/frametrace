@@ -68,14 +68,14 @@ function trackShownFrame(video) {
   let timer = 0;
   const settle = () => {
     clearTimeout(timer);
-    shown.known = true;
+    shown.known = shown.time !== null;
     at = video.currentTime;
     shown.waiting.splice(0).forEach(done => done(shown.time));
   };
   const settleWhenQuiet = () => {
     clearTimeout(timer);
     timer = setTimeout(() => {
-      if (!video.seeking && shown.time !== null && !video.ownerDocument.hidden) settle();
+      if (!video.seeking && !video.ownerDocument.hidden) settle();
     }, reports ? 400 : 3000);
   };
   const next = () => video.requestVideoFrameCallback((_, meta) => {
@@ -97,6 +97,7 @@ function trackShownFrame(video) {
     clearTimeout(timer);
     if (shown.steps) shown.steps -= 1; else shown.moves += 1;
     resting = shown.known && video.paused;
+    if (!resting || video.currentTime !== at) shown.time = null;
     shown.known = false;
     reports = 0;
   });
@@ -119,11 +120,15 @@ function trackShownFrame(video) {
 // A player that opened no file has no picture, only a position.
 function pictureShown(video) {
   const shown = shownFrames.get(video);
-  if (!shown || !video.readyState) return Promise.resolve(video.currentTime);
+  if (!shown || video.readyState < 2) return Promise.resolve(null);
   if (shown.known && !video.seeking && video.paused) return Promise.resolve(shown.time);
   return new Promise(done => {
-    shown.waiting.push(done);
-    setTimeout(() => done(null), 5000);
+    const finish = time => { clearTimeout(timeout); done(time); };
+    const timeout = setTimeout(() => {
+      shown.waiting = shown.waiting.filter(f => f !== finish);
+      done(null);
+    }, 5000);
+    shown.waiting.push(finish);
   });
 }
 
@@ -166,7 +171,8 @@ function finestFrame() {
   const rec = typeof selectedRecord === "function" ? selectedRecord() : null;
   const tick = Number(rec?.tickRate);
   const average = frameDuration();
-  return { step: tick <= 240 ? Math.min(average, 1 / tick) : average, sure: tick <= 240 };
+  const sure = tick >= 1 && tick <= 1000;
+  return { step: sure ? Math.min(average, 1 / tick) : average, sure };
 }
 
 // Null = moved elsewhere meanwhile, or not reported: the step ends there.
@@ -184,9 +190,17 @@ async function showAt(video, time) {
 async function showNeighbour(video, dir) {
   const from = await pictureShown(video);
   if (from === null) return;
-  if (dir < 0) { await showAt(video, Math.max(0, from - 0.002)); return; }
-  const max = Number.isFinite(video.duration) ? video.duration : 1e9;
   const { step, sure } = finestFrame();
+  const epsilon = Math.min(0.002, step / 4);
+  if (dir < 0) {
+    const seen = await showAt(video, Math.max(0, from - epsilon));
+    if (seen !== null && seen < from - step - epsilon) {
+      // A shorter interval than advertised may lie in between.
+      await showAt(video, Math.max(0, from - 0.00001));
+    }
+    return;
+  }
+  const max = Number.isFinite(video.duration) ? video.duration : 1e9;
   let same = from; // the latest time known to still show `from`
   let probe = Math.min(max, from + 1.5 * step);
   let next = await showAt(video, probe);
@@ -199,15 +213,16 @@ async function showNeighbour(video, dir) {
     if (next === null) return;
   }
   if (next <= from) return; // the last picture
-  if (sure && next === first && Math.abs(next - from - step) < 0.002) return;
+  if (sure && next === first && Math.abs(next - from - step) < epsilon) return;
   // Something may lie in between: look right before it, then halve.
-  for (probe = next - 0.002; next - same > 0.003; probe = (same + next) / 2) {
+  for (probe = next - epsilon; next - same > epsilon * 1.5; probe = (same + next) / 2) {
     const seen = await showAt(video, probe);
     if (seen === null) return;
+    if (seen >= next) break;
     if (seen > from) next = seen;
     else same = probe;
   }
-  await showAt(video, Math.min(max, next + 0.001));
+  await showAt(video, Math.min(max, next + epsilon / 2));
 }
 
 // `held`: a key repeating faster than pictures can be found; its extra

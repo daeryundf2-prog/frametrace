@@ -149,16 +149,18 @@ function matesOf(record) {
 // others. A suppress flag stops echo loops, and a drift poll re-locks
 // panes that wander (>0.3s) without a user event (decoder jitter,
 // background tab throttling).
-function wireDualSync(videos) {
+function wireDualSync(videos, items) {
   const list = Array.from(videos);
   if (list.length < 2) return;
+  const origins = new Map(list.map((v,i) => [v, playerOrigin(items[i])]));
+  const aligned = (src, dest) => Math.max(0, src.currentTime - origins.get(src)) + origins.get(dest);
   let suppress = false;
   const release = () => setTimeout(() => { suppress = false; }, 250);
   list.forEach(src => {
     src.addEventListener("play", () => {
       if (suppress) return;
       suppress = true;
-      list.forEach(v => { if (v !== src) { v.currentTime = src.currentTime; v.play().catch(() => {}); } });
+      list.forEach(v => { if (v !== src) { v.currentTime = aligned(src, v); v.play().catch(() => {}); } });
       release();
     });
     src.addEventListener("pause", () => {
@@ -170,7 +172,7 @@ function wireDualSync(videos) {
     src.addEventListener("seeked", () => {
       if (suppress) return;
       suppress = true;
-      list.forEach(v => { if (v !== src) v.currentTime = src.currentTime; });
+      list.forEach(v => { if (v !== src) v.currentTime = aligned(src, v); });
       release();
     });
     src.addEventListener("ratechange", () => {
@@ -184,8 +186,8 @@ function wireDualSync(videos) {
     if (!list[0].isConnected) { clearInterval(drift); return; }
     const driver = list.find(v => !v.paused) || list[0];
     list.forEach(v => {
-      if (v !== driver && Math.abs(v.currentTime - driver.currentTime) > 0.3) {
-        v.currentTime = driver.currentTime;
+      if (v !== driver && Math.abs(v.currentTime - aligned(driver, v)) > 0.3) {
+        v.currentTime = aligned(driver, v);
       }
     });
   }, 500);

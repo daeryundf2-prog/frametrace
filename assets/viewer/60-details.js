@@ -94,7 +94,7 @@ function renderDetails() {
         `<div class="dual-pane"><video controls preload="metadata" src="${escapeHtml(mediaSrcFor(r))}"></video>` +
         `<span class="dual-label">${escapeHtml(`${channelLabel(channelCodeOf(r))} · ${r.originalName || r.name || r.id}`)}</span></div>`
       ).join("")}</div>`;
-      wireDualSync(els.mediaStage.querySelectorAll("video"));
+      wireDualSync(els.mediaStage.querySelectorAll("video"), [record, ...dualMates]);
     } else if (mediaSrc) {
       els.mediaStage.innerHTML = `<video controls preload="metadata" src="${escapeHtml(mediaSrc)}"></video>`;
     } else if (why && online) {
