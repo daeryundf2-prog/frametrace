@@ -112,7 +112,7 @@ try {
   const card = (name) => page.locator('#recordGrid .card', { hasText: name });
   if (!(await until(async () => (await page.locator('#recordGrid .card').count()) === 4, 30000))) throw new Error('grid not ready');
   const shot = async (name) => { if (shots) { mkdirSync(shots, { recursive: true }); await page.screenshot({ path: join(shots, name + '.png') }); } };
-  const video = () => page.evaluate(() => { const v = document.querySelector('#mediaStage video'); return v ? { paused: v.paused, at: v.currentTime, ready: v.readyState, error: v.error && v.error.code } : null; });
+  const video = () => page.evaluate(() => { const v = document.querySelector('#mediaStage video'); return v ? { paused: v.paused, seeking: v.seeking, at: v.currentTime, ready: v.readyState, error: v.error && v.error.code } : null; });
   const title = () => page.locator('#mediaTitle').textContent();
   const toastText = () => page.locator('#toastHost').innerText().catch(() => '');
 
@@ -138,7 +138,11 @@ try {
   check('d. a typed time filters nothing away', (await page.locator('#recordGrid .card').count()) === 4);
   await shot('triage-time-hint');
   await page.keyboard.press('Enter');
-  const hit = await until(async () => { const v = await video(); return /143000_전방/.test(await title()) && v && v.at > 0 && v; });
+  // currentTime changes before timeupdate/seeked refresh the device clock.
+  const hit = await until(async () => {
+    const v = await video();
+    return /143000_전방/.test(await title()) && v && v.at > 0 && !v.seeking && v.ready >= 2 && v;
+  });
   check('d. Enter opens the video of that moment, at that moment', !!hit && hit.paused && Math.abs(hit.at - 5) < 0.2, `${await title()} ${JSON.stringify(hit)}`);
   check('d. the hint is gone after the jump', await page.locator('#queryHint').isHidden());
   check('d. the other channel of that moment is named', /같은 시각의 다른 영상: .*143000_후방/.test(await toastText()), (await toastText()).replace(/\s+/g, ' '));
