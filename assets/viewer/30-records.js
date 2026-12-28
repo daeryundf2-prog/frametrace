@@ -360,7 +360,7 @@ function proxyPathFor(record) {
   if (isJpeg(record)) return "";
   // The case's listing names the newest proxy; one this browser remembers
   // may have been made again since.
-  return record.proxyPath || state.proxies?.[record.id] || "";
+  return record.proxyPath || "";
 }
 
 // When the viewer is served by the local examiner workstation (http://127.0.0.1),

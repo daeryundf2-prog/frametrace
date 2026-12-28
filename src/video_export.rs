@@ -984,6 +984,7 @@ pub fn extract_review_thumbnail(
     seek: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
+    let input_sha = audit::digest_file(Path::new(source))?;
     let mut part = crate::join::pid_part_path(output, std::process::id()).into_os_string();
     // Keep a `.jpg` suffix so ffmpeg's image2 muxer accepts the name.
     part.push(".jpg");
@@ -1014,8 +1015,7 @@ pub fn extract_review_thumbnail(
             } else {
                 // Replacing an older thumbnail is intended here (make-review
                 // regenerates stale ones): rename over it atomically.
-                std::fs::rename(&part, output)
-                    .map_err(|err| format!("failed to publish thumbnail: {err}"))
+                publish_thumbnail(Path::new(source), &input_sha, &part, output)
             }
         }
         Ok(out) => Err(format!(
@@ -1703,4 +1703,50 @@ pub(crate) fn media_path(path: &Path) -> Result<&str, String> {
     path.to_str().ok_or_else(|| {
         "non-Unicode media path cannot be represented losslessly for this tool".into()
     })
+}
+
+fn publish_thumbnail(
+    source: &Path,
+    input_sha: &str,
+    part: &Path,
+    output: &Path,
+) -> Result<(), String> {
+    if audit::digest_file(source)? != input_sha {
+        return Err("thumbnail source changed during extraction".into());
+    }
+    let output_sha = audit::digest_file(part)?;
+    std::fs::rename(part, output).map_err(|e| format!("failed to publish thumbnail: {e}"))?;
+    crate::util::write_text_atomic(
+        &output.with_extension("jpg.sha256"),
+        &format!("{input_sha} {output_sha}"),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn thumbnail_matches(source: &Path, output: &Path, indexed: Option<&str>) -> bool {
+    let Ok(text) = std::fs::read_to_string(output.with_extension("jpg.sha256")) else {
+        return false;
+    };
+    let Some((input, output_sha)) = text.split_once(' ') else {
+        return false;
+    };
+    indexed.is_none_or(|hash| hash.eq_ignore_ascii_case(input))
+        && audit::digest_file(source).is_ok_and(|actual| actual == input)
+        && audit::digest_file(output).is_ok_and(|actual| actual == output_sha)
+}
+
+#[test]
+fn redo_thumbnail_receipt() {
+    let root = std::env::temp_dir().join(format!("ft-receipt-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let src = root.join("source");
+    let dst = root.join("image.jpg");
+    let part = root.join("part");
+    std::fs::write(&src, "a").unwrap();
+    std::fs::write(&part, "frame").unwrap();
+    let hash = audit::digest_file(&src).unwrap();
+    publish_thumbnail(&src, &hash, &part, &dst).unwrap();
+    assert!(thumbnail_matches(&src, &dst, Some(&hash)));
+    std::fs::write(&src, "b").unwrap();
+    assert!(!thumbnail_matches(&src, &dst, None));
 }

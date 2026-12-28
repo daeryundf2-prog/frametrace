@@ -123,6 +123,12 @@ pub fn generate_proxy(
             .and_then(crate::ffprobe::video_time_base),
         codecs.video,
     );
+    let input_sha = audit::digest_file(&source_path)?;
+    if audit::indexed_source_hash(case_dir, selector, &source_path)
+        .is_some_and(|s| !s.eq_ignore_ascii_case(&input_sha))
+    {
+        return Err("proxy input differs from index, rescan before generating a proxy".into());
+    }
     let args = proxy_ffmpeg_args(&source_path, &output_path, options, &codecs, &timing);
     // The newest proxy is the one played: it gets its name when complete.
     if let Some(parent) = output_path.parent() {
@@ -134,6 +140,13 @@ pub fn generate_proxy(
     }
     let part = crate::join::pid_part_path(&output_path, std::process::id());
     encode_proxy(&ffmpeg, &args, &part, options)
+        .and_then(|()| {
+            if audit::digest_file(&source_path)? == input_sha {
+                Ok(())
+            } else {
+                Err("proxy source changed during encoding".into())
+            }
+        })
         .and_then(
             |()| match crate::join::publish_part_as(&part, &output_path)? {
                 true => Ok(()),
@@ -160,6 +173,7 @@ pub fn generate_proxy(
         &args,
         Some(&codecs),
         &ffmpeg_version,
+        Some(&input_sha),
     )?;
     Ok(artifact)
 }
@@ -283,6 +297,7 @@ pub fn generate_thumbnail(
         &args,
         None,
         &ffmpeg_version,
+        None,
     )?;
     Ok(artifact)
 }
@@ -368,6 +383,10 @@ pub fn artifact_record_id(case_dir: &Path, selector: &str, source_path: &Path) -
 /// before older ones, and of one record's the last made (`_001`, a later
 /// time stamp) first. Empty files (names reserved by a killed run) are none.
 pub fn proxy_names(case_dir: &Path) -> Vec<String> {
+    matching_proxy_names(case_dir, |_| true)
+}
+
+fn matching_proxy_names(case_dir: &Path, matches: impl Fn(&str) -> bool) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(case_dir.join("artifacts/proxies"))
         .into_iter()
         .flatten()
@@ -377,8 +396,89 @@ pub fn proxy_names(case_dir: &Path) -> Vec<String> {
                 && entry.metadata().is_ok_and(|meta| meta.len() > 0)
         })
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".mp4"))
+        .filter(|name| name.ends_with(".mp4") && matches(name))
         .collect();
+    if !names.is_empty() {
+        let directory = case_dir.join("artifacts/proxies");
+        let indexed = case_dir
+            .join("db/videos.jsonl")
+            .try_exists()
+            .unwrap_or(true);
+        // TSV-only cases predate source digests and support legacy proxies.
+        let indexed = indexed
+            || match std::fs::read(case_dir.join("db/video_index.json")) {
+                Ok(bytes) => {
+                    serde_json::from_slice::<serde_json::Value>(&bytes).map_or(true, |v| {
+                        v["videos"]
+                            .as_array()
+                            .is_none_or(|rows| rows.iter().any(|row| row["sha256"].is_string()))
+                    })
+                }
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            };
+        let rows = match crate::scan::read_index_rows(case_dir) {
+            Ok(index) => index.rows,
+            Err(e) => {
+                eprintln!("warning: {e}");
+                return vec![];
+            }
+        };
+        let hashes: std::collections::HashMap<_, _> = rows
+            .iter()
+            .filter(|row| row.source_path_raw_hex.is_none())
+            .map(|row| (Path::new(&row.source_path), row.sha256.as_deref()))
+            .collect();
+        let lane = match audit::read_lane_rows(&directory.join("proxy-log.jsonl")) {
+            Ok(lane) => lane,
+            Err(e) => {
+                eprintln!("warning: {e}");
+                return vec![];
+            }
+        };
+        let logs: std::collections::HashMap<_, _> = lane
+            .usable()
+            .filter_map(|entry| {
+                let v = &entry.value;
+                Some((Path::new(v["output_path"].as_str()?).file_name()?, v))
+            })
+            .collect();
+        let mut unverified = false;
+        names.retain(|name| {
+            let Some(event) = logs.get(std::ffi::OsStr::new(name)) else {
+                unverified = true;
+                return !indexed;
+            };
+            let (Some(path), Some(sha), Some(output)) = (
+                event["source_path"].as_str(),
+                event["source_sha256"].as_str(),
+                event["output_sha256"].as_str(),
+            ) else {
+                unverified = true;
+                return !indexed;
+            };
+            let source = Path::new(path);
+            if hashes
+                .get(source)
+                .copied()
+                .flatten()
+                .is_some_and(|expected| !expected.eq_ignore_ascii_case(sha))
+            {
+                return false;
+            }
+            audit::digest_file(source).is_ok_and(|actual| actual == sha)
+                && audit::digest_file(&directory.join(name)).is_ok_and(|actual| actual == output)
+        });
+        if unverified {
+            eprintln!(
+                "warning: proxy without source digest ({})",
+                if indexed {
+                    "excluded"
+                } else {
+                    "legacy case, identity unverified"
+                }
+            );
+        }
+    }
     names.sort_unstable_by(|a, b| {
         let older = |name: &str| !name.starts_with("proxy_");
         older(a).cmp(&older(b)).then_with(|| b.cmp(a))
@@ -406,10 +506,6 @@ pub fn find_existing_proxy(case_dir: &Path, selector: &str) -> Option<PathBuf> {
 /// `proxy_<record id>_<hash8>[_NNN].mp4`, or — backward compatible — a
 /// proxy written before D5 under `<sanitize(selector)>_proxy_*.mp4`.
 pub fn existing_proxies(case_dir: &Path, selector: &str) -> Vec<PathBuf> {
-    let names = proxy_names(case_dir);
-    if names.is_empty() {
-        return Vec::new();
-    }
     let stem = resolve_video_source(case_dir, selector)
         .ok()
         .map(|source_path| {
@@ -432,11 +528,12 @@ pub fn existing_proxies(case_dir: &Path, selector: &str) -> Vec<PathBuf> {
     };
     let legacy = format!("{}_proxy_", sanitize_filename(selector));
     let dir = case_dir.join("artifacts/proxies");
-    names
-        .iter()
-        .filter(|name| path_free(name) || name.starts_with(&legacy))
-        .map(|name| dir.join(name))
-        .collect()
+    matching_proxy_names(case_dir, |name| {
+        path_free(name) || name.starts_with(&legacy)
+    })
+    .into_iter()
+    .map(|name| dir.join(name))
+    .collect()
 }
 
 fn proxy_ffmpeg_args(
@@ -513,6 +610,7 @@ fn append_artifact_log(
     command_args: &[String],
     codecs: Option<&crate::ffmpeg_encoders::CodecChoice>,
     ffmpeg_version: &str,
+    measured: Option<&str>,
 ) -> Result<(), String> {
     let path = case_dir.join(relative_log);
     let source_sha256 = audit::indexed_source_hash(
@@ -522,11 +620,12 @@ fn append_artifact_log(
     );
     let output_sha256 = audit::digest_file(&artifact.output_path)?;
     let line = format!(
-        "{{\"schema_version\":2,\"event\":\"make-{}\",\"created_unix\":{},\"kind\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
+        "{{\"schema_version\":2,\"event\":\"make-{}\",\"created_unix\":{},\"kind\":\"{}\",\"source_path\":\"{}\",\"source_sha256\":{},\"source_index_sha256\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
         json_escape(&artifact.kind),
         artifact.created_unix,
         json_escape(&artifact.kind),
         json_escape(&artifact.source_path.to_string_lossy()),
+        audit::optional_string(measured),
         audit::optional_string(source_sha256.as_deref()),
         json_escape(&artifact.output_path.to_string_lossy()),
         json_escape(&output_sha256),
@@ -568,6 +667,7 @@ mod tests {
             &["-i".to_string()],
             None,
             "ffmpeg version OLD-BUILD-before-install",
+            None,
         )
         .unwrap();
         let log = std::fs::read_to_string(proxies.join("proxy-log.jsonl")).unwrap();
@@ -794,4 +894,63 @@ mod tests {
         assert_eq!(bare.last().map(String::as_str), Some("proxy.mp4"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn redo_stale_proxy() {
+    let dir = std::env::temp_dir().join(format!("ft-px-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("db")).unwrap();
+    std::fs::create_dir_all(dir.join("artifacts/proxies")).unwrap();
+    let src = dir.join("video.mp4");
+    std::fs::write(&src, "new").unwrap();
+    let row = serde_json::json!({"id":"vid_1","source_path":src,"sha256":audit::digest_file(&src).unwrap()});
+    std::fs::write(dir.join("db/videos.jsonl"), row.to_string()).unwrap();
+    std::fs::write(dir.join("artifacts/proxies/vid_1_proxy_01.mp4"), "old").unwrap();
+    assert!(find_existing_proxy(&dir, "vid_1").is_none());
+}
+
+#[test]
+fn redo_proxy_bytes() {
+    let root = std::env::temp_dir().join(format!("ft-proxy-bytes-{}", std::process::id()));
+    let dir = root.join("artifacts/proxies");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(root.join("db")).unwrap();
+    let mut rows = String::new();
+    for n in 0..30 {
+        let src = root.join(format!("v{n}.mp4"));
+        std::fs::write(&src, n.to_string()).unwrap();
+        let sha = audit::digest_file(&src).unwrap();
+        rows.push_str(
+            &serde_json::json!({"id":format!("vid_{n}"),"source_path":src,"sha256":sha})
+                .to_string(),
+        );
+        rows.push('\n');
+        let out = dir.join(artifact_file_name(
+            "proxy",
+            &format!("vid_{n}"),
+            &src,
+            "mp4",
+        ));
+        std::fs::write(&out, format!("proxy{n}")).unwrap();
+        let artifact = DerivedArtifact {
+            source_path: src,
+            output_path: out,
+            kind: "proxy".into(),
+            created_unix: 1,
+        };
+        append_artifact_log(
+            &root,
+            "artifacts/proxies/proxy-log.jsonl",
+            &artifact,
+            &[],
+            None,
+            "synthetic",
+            Some(&sha),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("db/videos.jsonl"), rows).unwrap();
+    assert_eq!(proxy_names(&root).len(), 30);
+    std::fs::write(root.join("v0.mp4"), "x").unwrap();
+    assert_eq!(proxy_names(&root).len(), 29);
 }

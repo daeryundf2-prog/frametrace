@@ -711,7 +711,26 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
     // Same thumb mapping the bundle generator emits: review/thumbs/<id>.jpg
     // relative to the served viewer page.
     let mut thumbs = serde_json::Map::new();
+    let by_id: HashMap<_, _> = index
+        .as_deref()
+        .ok()
+        .and_then(|v| v["videos"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect();
     for stem in cached_thumb_stems(&case_dir).iter() {
+        if let Some(row) = by_id.get(stem.as_str())
+            && !crate::model::record_os_path(row).is_some_and(|source| {
+                crate::video_export::thumbnail_matches(
+                    &source,
+                    &case_dir.join("review/thumbs").join(format!("{stem}.jpg")),
+                    row["sha256"].as_str(),
+                )
+            })
+        {
+            continue;
+        }
         thumbs.insert(
             stem.clone(),
             serde_json::Value::String(format!("thumbs/{stem}.jpg")),
@@ -970,7 +989,7 @@ pub(crate) fn record_proxy_paths(
     {
         for video in videos {
             if let Some(id) = text(video, "id") {
-                let source = text(video, "source_path").map(PathBuf::from);
+                let source = crate::model::record_os_path(video);
                 consider(&id, source, None);
             }
         }

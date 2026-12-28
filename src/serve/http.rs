@@ -2425,13 +2425,7 @@ fn make_thumb(
     if !allowed {
         return Err("path outside approved roots".to_string());
     }
-    let fresh = match (std::fs::metadata(&canonical), std::fs::metadata(thumb)) {
-        (Ok(source), Ok(thumb)) => match (source.modified(), thumb.modified()) {
-            (Ok(source), Ok(thumb)) => thumb >= source,
-            _ => false,
-        },
-        _ => false,
-    };
+    let fresh = crate::video_export::thumbnail_matches(&canonical, thumb, None);
     if fresh {
         return Ok(());
     }
@@ -2440,7 +2434,7 @@ fn make_thumb(
     }
     let ffmpeg = crate::tool_policy::resolve_tool_binary("ffmpeg", &["ffmpeg"])
         .map_err(|err| err.to_string())?;
-    let source_text = canonical.to_string_lossy().to_string();
+    let source_text = crate::video_export::media_path(&canonical)?.to_string();
     // A frame a few seconds in shows the scene better than a black first
     // frame; a clip shorter than that falls back to its start.
     crate::video_export::extract_review_thumbnail(

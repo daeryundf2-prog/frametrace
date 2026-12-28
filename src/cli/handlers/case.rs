@@ -1774,7 +1774,7 @@ struct ThumbnailStats {
 
 /// Generates a representative frame per video into review/thumbs/<id>.jpg for
 /// the viewer's thumbnail grid. ffmpeg is optional: without it the viewer
-/// shows placeholders. Existing thumbs newer than their source are reused.
+/// shows placeholders. Existing thumbs are reused after input and output hash checks.
 fn generate_review_thumbnails(
     case_dir: &Path,
     videos: &[(String, String)],
@@ -1897,14 +1897,7 @@ fn generate_review_thumbnails(
 }
 
 fn thumbnail_is_fresh(source: &Path, thumb: &Path) -> bool {
-    let (Ok(source_meta), Ok(thumb_meta)) = (std::fs::metadata(source), std::fs::metadata(thumb))
-    else {
-        return false;
-    };
-    let (Ok(source_time), Ok(thumb_time)) = (source_meta.modified(), thumb_meta.modified()) else {
-        return false;
-    };
-    thumb_time >= source_time
+    crate::video_export::thumbnail_matches(source, thumb, None)
 }
 
 #[cfg(test)]
@@ -2940,4 +2933,15 @@ fn redo_raw_thumbnail_source() {
     let path = crate::audit::test_non_unicode_twin("clip", 0);
     let row = serde_json::json!({"videos":[{"id":"vid_1","source_path":path.to_string_lossy(),"source_path_raw_hex":crate::model::path_raw_hex(Path::new(&path))}]});
     assert!(collect_index_videos(&row.to_string()).is_empty());
+}
+
+#[test]
+fn redo_old_thumbnail() {
+    let dir = std::env::temp_dir().join(format!("ft-th-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("video");
+    let dst = dir.join("image");
+    std::fs::write(&src, "new").unwrap();
+    std::fs::write(&dst, "old").unwrap();
+    assert!(!thumbnail_is_fresh(&src, &dst));
 }
