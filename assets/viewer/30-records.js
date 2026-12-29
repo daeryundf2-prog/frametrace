@@ -55,11 +55,20 @@ function recordingNameTime(name) {
 
 // Footage found without a directory entry of its own (record.fragment) has no
 // recorded name, time or camera: a name it carries is another file's.
+function fileRecordingTime(record) {
+  for (const path of [record.originalPath, record.name, record.path]) {
+    const parsed = recordingNameTime(String(path || "").split(/[\\/]/).pop());
+    if (parsed) return parsed;
+  }
+  return null;
+}
 function recordingTimeFor(record) {
   if (record.fragment) return null;
+  const file = fileRecordingTime(record);
+  if (file) return file;
   for (const candidate of [record.originalPath, record.name, record.path]) {
     const parsed = recordingNameTime(candidate);
-    if (parsed) return parsed;
+    if (parsed) return { ...parsed, source: "folder" };
   }
   if (record.kind === "video" && record.modifiedUnix) {
     const day = new Date(record.modifiedUnix * 1000).toLocaleDateString("sv-SE");

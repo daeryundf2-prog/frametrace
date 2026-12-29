@@ -19,7 +19,7 @@ function parseIncidentInput(text) {
 // (never through the browser's time zone: a DST gap must not shift it).
 function wallStart(record) {
   if (!record || record.kind === "history" || record.indexStatus === "stale" || record.pictureSpan === false || record.fragment || record.kind === "joined" || record.kind === "repaired") return null;
-  const parsed = recordingNameTime(String(record.originalPath || record.name || "").split(/[\\/]/).pop());
+  const parsed = fileRecordingTime(record);
   const start = parsed && parsed.source === "name" ? Date.parse(parsed.wall + "Z") / 1000 : NaN;
   return Number.isFinite(start) ? start : null;
 }

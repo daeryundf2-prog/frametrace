@@ -37,6 +37,7 @@ This first implementation is the local core prototype:
 - Headerless AVI recovery prefers a header from the same partition. Timing borrowed from a reference is an estimate.
 - Incident search uses the picture stream and labels uncertain durations as estimates. Historical rows stay available for review. The client summary counts confirmed videos separately from audio-only and unconfirmed candidates.
 - The viewer checks telemetry against the source path, digest and extraction log. Requesting a fresh extraction reads the source again.
+- The recording date in a filename takes priority over dates in its parent folders.
 
 ## Tech Stack Direction
 
