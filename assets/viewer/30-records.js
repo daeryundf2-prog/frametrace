@@ -149,7 +149,7 @@ function matesOf(record) {
 }
 
 // Dual-channel panes: any pane can drive — user events are mirrored to the
-// others. A suppress flag stops echo loops, and a drift poll re-locks
+// others. Matching player state stops echo loops, and a drift poll re-locks
 // panes that wander (>0.3s) without a user event (decoder jitter,
 // background tab throttling).
 function wireDualSync(videos, items) {
@@ -157,42 +157,39 @@ function wireDualSync(videos, items) {
   if (list.length < 2) return;
   const origins = new Map(list.map((v,i) => [v, playerOrigin(items[i])]));
   const aligned = (src, dest) => Math.max(0, src.currentTime - origins.get(src)) + origins.get(dest);
-  let suppress = false;
-  const release = () => setTimeout(() => { suppress = false; }, 250);
-  list.forEach(src => {
+  const pendingSeek = new WeakMap();
+  const align = (src, dest) => {
+    const time = aligned(src, dest);
+    if (Math.abs(time - dest.currentTime) < 1e-6) return;
+    pendingSeek.set(dest, time);
+    dest.currentTime = time;
+  };
+  for (const src of list) {
     src.addEventListener("play", () => {
-      if (suppress) return;
-      suppress = true;
-      list.forEach(v => { if (v !== src) { v.currentTime = aligned(src, v); v.play().catch(() => {}); } });
-      release();
-    });
-    src.addEventListener("pause", () => {
-      if (suppress) return;
-      suppress = true;
-      list.forEach(v => { if (v !== src) v.pause(); });
-      release();
-    });
-    src.addEventListener("seeked", () => {
-      if (suppress) return;
-      suppress = true;
-      list.forEach(v => { if (v !== src) v.currentTime = aligned(src, v); });
-      release();
-    });
-    src.addEventListener("ratechange", () => {
-      if (suppress) return;
-      suppress = true;
-      list.forEach(v => { if (v !== src) v.playbackRate = src.playbackRate; });
-      release();
-    });
-  });
-  const drift = setInterval(() => {
-    if (!list[0].isConnected) { clearInterval(drift); return; }
-    const driver = list.find(v => !v.paused) || list[0];
-    list.forEach(v => {
-      if (v !== driver && Math.abs(v.currentTime - aligned(driver, v)) > 0.3) {
-        v.currentTime = aligned(driver, v);
+      if (src.paused) return;
+      for (const v of list) if (v !== src && v.paused) {
+        align(src, v);
+        v.play().catch(() => {});
       }
     });
+    src.addEventListener("pause", () => {
+      if (src.paused) for (const v of list) if (!v.paused) v.pause();
+    });
+    src.addEventListener("seeked", () => {
+      const target = pendingSeek.get(src);
+      pendingSeek.delete(src);
+      if (target != null && Math.abs(target - src.currentTime) < 0.05) return;
+      for (const v of list) if (v !== src) align(src, v);
+    });
+    src.addEventListener("ratechange", () => {
+      for (const v of list) if (v.playbackRate !== src.playbackRate) v.playbackRate = src.playbackRate;
+    });
+  }
+  const drift = setInterval(() => {
+    if (!list[0].isConnected) { clearInterval(drift); return; }
+    if (list.some(v => v.paused || v.seeking)) return;
+    const driver = list[0];
+    for (const v of list) if (v !== driver && Math.abs(v.currentTime - aligned(driver, v)) > 0.3) align(driver, v);
   }, 500);
 }
 
