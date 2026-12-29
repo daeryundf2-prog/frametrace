@@ -271,7 +271,22 @@ pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
         );
     }
     text.push('\n');
-    text.push_str(&serde_json::json!({"kind":"listing-origin","image_path":summary["image_path"],"partition_offset":summary["partition_offset"]}).to_string());
+    let source_key = crate::sha256::digest_bytes(
+        serde_json::json!([summary["image_path"], summary["partition_offset"]])
+            .to_string()
+            .as_bytes(),
+    );
+    // Keep legacy fls:<inode> marks on the original inspection only.
+    let first = inspection_history(case_dir)?.into_iter().next();
+    let original = first
+        .and_then(|path| crate::util::read_to_string(&path).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .is_some_and(|row| {
+            row["image_path"] == summary["image_path"]
+                && row["partition_offset"] == summary["partition_offset"]
+        });
+    let source_key = (!original).then_some(source_key);
+    text.push_str(&serde_json::json!({"kind":"listing-origin","source_key":source_key,"image_path":summary["image_path"],"partition_offset":summary["partition_offset"]}).to_string());
     Ok(text)
 }
 

@@ -1283,7 +1283,7 @@ function repairedRecord(item) {
   };
 }
 const repairLog = filesystemLog.filter(item => item && item.event === "repair-video" && item.output_path && !recoveryPreviewKeys.has(recoveryKey(item.output_path)));
-const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null).map(row => String(row.inode)));
+const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null && listingOrigin?.image_path && row.image_path === listingOrigin.image_path && row.partition_offset === listingOrigin.partition_offset).map(row => String(row.inode)));
 
 const records = [
   ...videos.map(video => {
@@ -1372,7 +1372,7 @@ const records = [
     .map(entry => {
       const inode = entry.inode != null ? String(entry.inode) : "";
       return {
-        id: `fls:${inode || entry.raw_line || "unknown"}`,
+        id: `fls:${listingOrigin?.source_key ? listingOrigin.source_key + ":" : ""}${inode || entry.raw_line || "unknown"}`,
         kind: "candidate",
         name: entry.path || entry.raw_line || `inode ${inode}`,
         path: "",
