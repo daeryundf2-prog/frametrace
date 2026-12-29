@@ -1035,7 +1035,7 @@ function setRangePoint(which) {
     if (refuseLockedEdit()) return;
     storeRangePoints(which, items.map((item, i) => {
       const margin = Math.min(0.002, 0.5 / Math.max(item.fps || 30, item.tickRate || 0));
-      return { item, now: which === "in" ? pictures[i] : Math.max(players[i].currentTime, pictures[i] + margin) };
+      return { item, now: which === "in" ? pictures[i] : Math.max(players[i].currentTime, pictures[i] + Math.max(margin, 1 / 90000)) };
     }));
   });
 }
@@ -1304,14 +1304,14 @@ async function exportRanges(btn) {
       if (ftSignal.aborted) return; // another case is open; the jobs sheet lists what was done
       const name = nameOf(record);
       if (stopped) { lines.push(`– ${name}: ${t("ranges.notStarted")}`); continue; }
-      const body = { caseBinding: DATA.caseBinding, sha256: record.sha256, id: record.id, path: record.path || "", start: range.in.toFixed(3), duration: (range.out - range.in).toFixed(3) };
+      const body = { caseBinding: DATA.caseBinding, sha256: record.sha256, id: record.id, path: record.path || "", ...clipTimes(range.in, range.out) };
       if (range.clock === "proxy") body.from_proxy = "true";
       if (exhibit) { body.burn_in = "true"; body.exhibit = `${exhibit}-${first + i}`; }
       try {
         const job = await runClipJob(body, { prefix: `${i + 1}/${list.length} · `, onCancel: () => { stopped = true; } });
         if (job.state === "cancelled") { stopped = true; lines.push(`– ${name}: ${t("ranges.cancelled")}`); continue; }
         done += 1;
-        lines.push(`✓ ${exhibit ? `${body.exhibit} · ` : ""}${name} (${range.in.toFixed(3)}s – ${range.out.toFixed(3)}s)\n   ${caseAbsPath(job.path) || "-"}\n   SHA-256: ${job.sha256 || t("clip.noSha")}`);
+        lines.push(`✓ ${exhibit ? `${body.exhibit} · ` : ""}${name} (${clipSeconds(Math.round(range.in * 1e6))}s – ${clipSeconds(Math.ceil(range.out * 1e6))}s)\n   ${caseAbsPath(job.path) || "-"}\n   SHA-256: ${job.sha256 || t("clip.noSha")}`);
         for (const text of job.warnings || []) lines.push(`   ${t("clip.warning")}: ${text}`);
       } catch (err) {
         if (err && err.ftAuth) throw err;
@@ -1323,6 +1323,16 @@ async function exportRanges(btn) {
   syncRangesButton();
 }
 
+function clipTimes(start, end) {
+  const first = Math.round(start * 1e6);
+  const last = Math.ceil(end * 1e6);
+  return { start: clipSeconds(first), duration: clipSeconds(last - first) };
+}
+// Keep the familiar display of whole milliseconds. Preserve all six
+// places when rounding to three would move the boundary.
+function clipSeconds(micros) {
+  return (micros / 1e6).toFixed(micros % 1000 === 0 ? 3 : 6);
+}
 async function exportClip(btn, burn) {
   await playerQueue; // an IN / OUT just asked for belongs to this range
   const record = selectedRecord();
@@ -1332,8 +1342,8 @@ async function exportClip(btn, burn) {
     return;
   }
   const fields = [
-    { name: "in", label: t("clip.in"), value: range.in.toFixed(3) },
-    { name: "out", label: t("clip.out"), value: range.out.toFixed(3) }
+    { name: "in", label: t("clip.in"), value: clipSeconds(Math.round(range.in * 1e6)) },
+    { name: "out", label: t("clip.out"), value: clipSeconds(Math.ceil(range.out * 1e6)) }
   ];
   if (burn) fields.push({ name: "exhibit", label: t("clip.exhibitPrompt"), value: t("clip.exhibitDefault") });
   const clockNote = range.clock === "proxy" ? t("clip.clockProxy") : range.clock ? "" : t("clip.clockUnknown");
@@ -1341,7 +1351,7 @@ async function exportClip(btn, burn) {
   if (!ans) return;
   const tin = parseClipTime(ans.in), tout = parseClipTime(ans.out);
   if (!Number.isFinite(tin) || !Number.isFinite(tout) || tout <= tin) { toast(t("clip.badRange")); return; }
-  const body = { caseBinding: DATA.caseBinding, sha256: record.sha256, id: record.id, path: record.path || "", start: tin.toFixed(3), duration: (tout - tin).toFixed(3) };
+  const body = { caseBinding: DATA.caseBinding, sha256: record.sha256, id: record.id, path: record.path || "", ...clipTimes(tin, tout) };
   if (range.clock === "proxy") body.from_proxy = "true";
   if (burn) { body.burn_in = "true"; body.exhibit = (ans.exhibit || "").trim(); }
   await withBusy(btn, async () => {
@@ -1355,7 +1365,7 @@ async function exportClip(btn, burn) {
       title: t("clip.summaryTitle"),
       message: [
         `${t("clip.src")}: ${record.name || record.id}`,
-        `${t("clip.range")}: ${tin.toFixed(3)}s – ${tout.toFixed(3)}s (${(tout - tin).toFixed(3)}s)`,
+        `${t("clip.range")}: ${body.start}s – ${clipSeconds(Math.ceil(tout * 1e6))}s (${body.duration}s)`,
         `${t("clip.out.path")}: ${full || "-"}`,
         job.size_bytes ? `${t("clip.size")}: ${fmtClipBytes(job.size_bytes)} (${Number(job.size_bytes).toLocaleString()} B)` : "",
         `SHA-256: ${sha || t("clip.noSha")}`,

@@ -493,7 +493,7 @@ fn stored_pictures(video: &Path, from: Option<f64>, to: Option<f64>) -> Option<V
             "packet=pts_time,dts_time,duration_time,size,flags",
         ]);
     if from.is_some() || to.is_some() {
-        let time = |time: Option<f64>| time.map_or(String::new(), |time| format!("{time:.3}"));
+        let time = |time: Option<f64>| time.map_or(String::new(), |time| format!("{time:.6}"));
         command.args(["-read_intervals", &format!("{}%{}", time(from), time(to))]);
     }
     let output =
@@ -781,11 +781,11 @@ fn ffmpeg_export_args(
     ];
     let (start, end) = clock.range(options);
     if let Some(start) = start {
-        // IN arrives in whole milliseconds, up to 0.5 ms after the frame it
+        // Older IN points arrive in whole milliseconds, up to 0.5 ms after the frame it
         // was set on (0.066733 → 0.067), and ffmpeg keeps only frames at or
         // after `-ss`.
         args.push("-ss".to_string());
-        args.push(format!("{:.4}", (start - 0.0005).max(0.0)));
+        args.push(format!("{:.6}", (start - 0.0005).max(0.0)));
     }
     let mut video_filters = Vec::new();
     if let Some(end) = end {
@@ -793,9 +793,9 @@ fn ffmpeg_export_args(
         // moves the end of the clip whenever that is not exactly IN.
         // `settb`: trim rounds the end to the source's ticks, which in AVI
         // are whole pictures.
-        video_filters.push(format!("settb=1/90000,trim=end={end:.4}"));
+        video_filters.push(format!("settb=1/90000,trim=end={end:.6}"));
         args.push("-af".to_string());
-        args.push(format!("atrim=end={end:.4}"));
+        args.push(format!("atrim=end={end:.6}"));
     }
     args.extend([
         "-map".to_string(),
@@ -1241,7 +1241,7 @@ fn optional_count(value: Option<usize>) -> String {
 fn optional_f64(value: Option<f64>) -> String {
     value
         .filter(|value| value.is_finite())
-        .map(|value| format!("{value:.3}"))
+        .map(|value| format!("{value:.6}"))
         .unwrap_or_else(|| "null".to_string())
 }
 

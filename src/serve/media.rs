@@ -226,7 +226,7 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
         Err(_) => String::new(),
     };
     let key = format!(
-        "{source_version}:{}\u{1f}{selector}\u{1f}{start:.3}\u{1f}{duration:.3}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}\u{1f}{from_proxy}",
+        "{source_version}:{}\u{1f}{selector}\u{1f}{start:.6}\u{1f}{duration:.6}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}\u{1f}{from_proxy}",
         case_dir.display(),
         exhibit.as_deref().unwrap_or_default()
     );
@@ -310,9 +310,9 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
         "--format".into(),
         "mp4".into(),
         "--start".into(),
-        format!("{start:.3}"),
+        format!("{start:.6}"),
         "--duration".into(),
-        format!("{duration:.3}"),
+        format!("{duration:.6}"),
         "--output".into(),
         job.output.to_string_lossy().to_string(),
     ];
