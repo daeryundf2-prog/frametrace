@@ -1376,7 +1376,7 @@ fn run_join_job(state: &SharedState, exe: &Path, id: &str, args: &[String], case
 }
 
 /// `POST /api/telemetry`: return the telemetry artifact for a record,
-/// extracting it lazily via `extract-telemetry` when absent. Same
+/// freshly extracted and checked against its audit entry. Same
 /// selector/path confinement rules as export-clip.
 pub(crate) fn api_telemetry(request: &Request, state: &SharedState) -> String {
     let (_lease, case_dir) = match super::state::begin_write(state, Some(request)) {
@@ -1404,7 +1404,7 @@ pub(crate) fn api_telemetry(request: &Request, state: &SharedState) -> String {
     // DATA.telemetry[sanitized-id], so a path selector must never leak
     // into the filename.
     let artifact = crate::telemetry::artifact_path(&case_dir, &id);
-    if !artifact.is_file() {
+    {
         let source = match crate::video_export::resolve_video_source(&case_dir, &selector) {
             Ok(p) => p,
             Err(err) => return serde_json::json!({"ok": false, "error": err}).to_string(),
@@ -1419,13 +1419,16 @@ pub(crate) fn api_telemetry(request: &Request, state: &SharedState) -> String {
             return format!("{{\"ok\":false,\"error\":{}}}", json_string(&err));
         }
     }
-    match std::fs::read_to_string(&artifact) {
-        Ok(text) => format!("{{\"ok\":true,\"report\":{}}}", text),
-        Err(err) => format!(
-            "{{\"ok\":false,\"error\":{}}}",
-            json_string(&format!("텔레메트리 결과를 읽지 못했습니다: {err}"))
-        ),
+    let reports = crate::telemetry::checked_reports(&case_dir, Some(&artifact));
+    let report = &reports[crate::util::sanitize_filename(&id)];
+    if report.is_null() || report["trust"] == "unauth" {
+        return api_err(
+            report["trust_note"]
+                .as_str()
+                .unwrap_or("추출 결과를 확인할 수 없습니다."),
+        );
     }
+    serde_json::json!({"ok":true,"report":report}).to_string()
 }
 
 /// `POST /api/transcode-queue`: batch-transcode every browser-unplayable /

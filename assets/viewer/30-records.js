@@ -1569,6 +1569,11 @@ records.forEach(record => {
     ? report : null;
   if (historical && record.dfl) record.warnings = [...(record.warnings || []), "입력 해시가 없는 과거 합성 영상 검사입니다. 현재 파일은 다시 검사하십시오."];
   record.telemetry = DATA.telemetry?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
+  const tele = record.telemetry;
+  if (tele && ((tele.source_path && normalizePath(tele.source_path) !== normalizePath(record.path)) ||
+      (tele.source_sha256 && /^[0-9a-f]{64}$/i.test(record.sha256) && tele.source_sha256.toLowerCase() !== record.sha256.toLowerCase()))) {
+    record.telemetry = { ...tele, trust: "unauth", trust_note: "현재 영상과 추출 원본이 다릅니다. 다시 추출하십시오." };
+  }
   recordAnomalies(record);
 });
 // A joined record's recording time is its first segment's (§1.8).

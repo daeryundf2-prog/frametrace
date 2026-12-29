@@ -819,11 +819,14 @@ pub fn save_extract(
     report: &TelemetryReport,
 ) -> Result<(), String> {
     let source_sha256 = crate::audit::digest_file(source)?;
-    let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
-    if let Some(dir) = artifact.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if report.selector.starts_with("vid_")
+        && crate::audit::indexed_source_hash(case_dir, &report.selector, source).is_some_and(
+            |expected| expected.len() == 64 && !expected.eq_ignore_ascii_case(&source_sha256),
+        )
+    {
+        return Err("현재 원본의 해시가 색인과 다릅니다. 기존 추출물을 보존했습니다.".into());
     }
-    crate::util::write_text_atomic(artifact, &text).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
     let name = artifact
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -842,9 +845,43 @@ pub fn save_extract(
         "truncated": report.truncated,
     })
     .to_string();
-    crate::audit::append_chained_jsonl(&case_dir.join(TELEMETRY_LOG_REL), &line).inspect_err(|_| {
-        let _ = fs::remove_file(artifact);
+    publish_extract(artifact, &text, || {
+        crate::audit::append_chained_jsonl(&case_dir.join(TELEMETRY_LOG_REL), &line)
     })
+}
+
+// Only the artifact is replaceable. Audit rows are always appended via
+// the lane writer, never restored from an old snapshot.
+fn publish_extract(
+    artifact: &Path,
+    text: &str,
+    log: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(dir) = artifact.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // Preserve an earlier extract even if publishing its replacement or
+    // appending the audit event fails.
+    let previous = match fs::read(artifact) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    crate::util::write_text_atomic(artifact, text).map_err(|e| e.to_string())?;
+    if let Err(error) = log() {
+        let restored = match previous {
+            Some(bytes) => crate::util::write_bytes_atomic(artifact, &bytes),
+            None => fs::remove_file(artifact),
+        };
+        if let Err(restore) = restored {
+            return Err(format!(
+                "{error} ({} 복원 실패: {restore})",
+                artifact.display()
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Artifact path for a selector, whether or not it exists yet.
@@ -863,16 +900,30 @@ pub fn artifact_path(case_dir: &Path, selector: &str) -> PathBuf {
 /// `trust: "unauth"` and a `trust_note` saying why (not logged, changed
 /// after logging, or the entry not usable here).
 pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
+    checked_reports(case_dir, None)
+}
+
+pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_json::Value {
     let dir = case_dir.join("artifacts/telemetry");
     let mut map = serde_json::Map::new();
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(_) => return serde_json::Value::Object(map),
     };
+    let index = crate::scan::index_values(case_dir);
+    let indexed: std::collections::HashMap<_, _> = index
+        .as_ref()
+        .ok()
+        .into_iter()
+        .flat_map(|(rows, _)| rows)
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect();
     let lane = crate::audit::read_lane_rows(&case_dir.join(TELEMETRY_LOG_REL));
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        if only.is_some_and(|selected| selected != path)
+            || path.extension().and_then(|e| e.to_str()) != Some("json")
+        {
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else {
@@ -936,6 +987,32 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+        if json["trust"] != "unauth" {
+            let source = json["source_path"].as_str().map(Path::new);
+            let expected = json["source_sha256"].as_str();
+            let current = indexed.get(stem.as_str());
+            if index.is_err()
+                || (stem.starts_with("vid_") && current.is_none())
+                || current.is_some_and(|row| {
+                    row["index_status"] == "stale"
+                        || crate::model::record_os_path(row)
+                            .as_deref()
+                            .map(crate::scan::source_key)
+                            != source.map(crate::scan::source_key)
+                        || row["sha256"].as_str().is_some_and(|digest| {
+                            !expected.is_some_and(|h| digest.eq_ignore_ascii_case(h))
+                        })
+                })
+                || !source.zip(expected).is_some_and(|(path, hash)| {
+                    crate::audit::digest_file(path)
+                        .is_ok_and(|actual| actual.eq_ignore_ascii_case(hash))
+                })
+            {
+                json["trust"] = "unauth".into();
+                json["trust_note"] =
+                    "현재 원본 경로 또는 해시를 확인할 수 없습니다. 다시 추출하십시오.".into();
+            }
+        }
         map.insert(stem, json);
     }
     serde_json::Value::Object(map)
@@ -995,6 +1072,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn failed_audit_append_preserves_the_previous_extract() {
+        let dir = scratch("telemetry-rollback");
+        let path = dir.join("sample.json");
+        let fail = || Err("log unavailable".to_string());
+        assert!(publish_extract(&path, "new", fail).is_err());
+        assert!(!path.exists());
+        fs::write(&path, b"previous").unwrap();
+        assert!(publish_extract(&path, "new", fail).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        publish_extract(&path, "new", || Ok(())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Hunt 1228 P2-2: the free-box scan read only the first 4 MiB once it
