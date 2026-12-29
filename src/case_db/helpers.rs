@@ -13,10 +13,6 @@ pub(crate) fn bool_to_i64(value: bool) -> i64 {
     i64::from(value)
 }
 
-pub(crate) fn u32_to_i64(value: u32) -> i64 {
-    i64::from(value)
-}
-
 pub(crate) fn u64_to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }

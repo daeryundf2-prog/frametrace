@@ -270,7 +270,7 @@ pub(super) fn record_is_unchanged(
     if options.hash_files && existing.record.sha256.is_none() {
         return false;
     }
-    if options.use_ffprobe && existing.record.probe.error.as_deref() == Some("ffprobe skipped") {
+    if options.use_ffprobe && !has_probe(&existing.record) {
         return false;
     }
     true
@@ -317,7 +317,7 @@ fn has_hash_failure(record: &VideoRecord) -> bool {
 }
 
 fn has_probe(record: &VideoRecord) -> bool {
-    record.probe.error.as_deref() != Some("ffprobe skipped")
+    record.probe.ok || record.probe.raw_json.is_some()
 }
 
 /// True when `donor` knows something `existing` does not (a hash or a
