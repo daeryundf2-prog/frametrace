@@ -30,6 +30,7 @@ This first implementation is the local core prototype:
 - Rescanning keeps merge provenance, conflict history and earlier file versions in the case index.
 - If a previously unhashed recording changes modification time, its marks stay on the earlier version.
 - An incomplete DAV reports the channels already observed. A damaged multi-camera walk cannot fall back to an interleaved export.
+- Carving checks the source bytes of completed artifacts before resuming. A mismatch restarts automatic scanning and stops a forced resume.
 
 ## Tech Stack Direction
 

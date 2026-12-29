@@ -7,11 +7,26 @@ pub(super) fn carve_fingerprint(
     metadata: &std::fs::Metadata,
     options: &CarveOptions,
 ) -> String {
+    fingerprint_for_time(source_path, metadata, options, false)
+}
+
+pub(super) fn fingerprint_for_time(
+    source_path: &Path,
+    metadata: &std::fs::Metadata,
+    options: &CarveOptions,
+    legacy: bool,
+) -> String {
     let modified_unix = metadata
         .modified()
         .ok()
         .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs());
+        .map(|duration| {
+            if legacy {
+                duration.as_secs() as u128
+            } else {
+                duration.as_nanos()
+            }
+        });
     checkpoint::fingerprint(&[
         "carve-file",
         &source_path.to_string_lossy(),
@@ -33,6 +48,24 @@ pub(super) fn carve_fingerprint(
             .map(|value| value.to_string())
             .unwrap_or_default(),
     ])
+}
+
+pub(super) fn replay_matches(path: &Path, prior: &CarveCheckpointState) -> Result<bool, String> {
+    if prior.carved.is_empty() {
+        return Ok(true);
+    }
+    let mut source = File::open(path).map_err(|e| e.to_string())?;
+    for artifact in prior.carved.values() {
+        source
+            .seek(SeekFrom::Start(artifact.offset))
+            .map_err(|e| e.to_string())?;
+        let actual = crate::sha256::digest_reader((&mut source).take(artifact.size_bytes))
+            .map_err(|e| e.to_string())?;
+        if !actual.eq_ignore_ascii_case(&artifact.sha256) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Decoded prior-run carve progress: the latest signature-scan position

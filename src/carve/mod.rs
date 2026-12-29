@@ -491,13 +491,29 @@ pub fn carve_file(
     // checkpoint from a different image or different --max-*/window
     // values never silently skips work.
     let fingerprint = carve_fingerprint(&source_path, &metadata, options);
-    let mut checkpoint = RunCheckpoint::begin(
+    let legacy = resume::fingerprint_for_time(&source_path, &metadata, options, true);
+    let mut checkpoint = RunCheckpoint::begin_compatible(
         &case_dir.join("db/carve-progress.jsonl"),
         "carve-file",
         &fingerprint,
+        Some(&legacy),
         resume,
     )?;
-    let prior = load_carve_checkpoint(&checkpoint)?;
+    let mut prior = load_carve_checkpoint(&checkpoint)?;
+    if !replay_matches(&source_path, &prior)? {
+        if matches!(resume, ResumeMode::Force) {
+            return Err("carve checkpoint source bytes changed; rerun without --resume".into());
+        }
+        eprintln!("warning: source bytes changed, restarting signature scan");
+        drop(checkpoint);
+        checkpoint = RunCheckpoint::begin(
+            &case_dir.join("db/carve-progress.jsonl"),
+            "carve-file",
+            &fingerprint,
+            ResumeMode::Disabled,
+        )?;
+        prior = CarveCheckpointState::default();
+    }
     // A checkpointed offset inside the window resumes there; anything at
     // or before the window start begins at the window start.
     let resume_offset = prior.scan_offset.max(scan_start);
