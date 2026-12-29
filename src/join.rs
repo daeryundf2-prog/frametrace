@@ -1511,8 +1511,6 @@ pub struct Issue {
 
 #[derive(Debug, Clone)]
 pub struct JoinPlan {
-    /// Live digests taken at approval, including for unhashed indexes.
-    approved_hashes: Vec<String>,
     pub plan_id: String,
     pub order_basis: OrderBasis,
     pub tolerance_seconds: f64,
@@ -1960,22 +1958,15 @@ pub fn plan_with_tools(
         }
     }
     let mut result = build_plan(inputs.into_iter().flatten().collect(), tolerance);
-    // A plan is an approval of this case and these bytes. Coarse timestamps
-    // and identical probe output are common on camera media.
+    // A plan is an approval of this case and these files: their size, time
+    // (to the nanosecond) and indexed digest. The join reads and hashes
+    // every byte once and refuses one that differs from its index; hashing
+    // here as well would make the check wait for hours of footage.
     let case = crate::util::canonicalize_display(case_dir).map_err(|e| e.to_string())?;
-    for segment in &result.segments {
-        result
-            .approved_hashes
-            .push(crate::audit::digest_file(&segment.source_path)?);
-    }
     result.plan_id = crate::sha256::digest_bytes(
-        serde_json::to_string(&(
-            crate::scan::source_key(&case),
-            &result.plan_id,
-            &result.approved_hashes,
-        ))
-        .map_err(|e| e.to_string())?
-        .as_bytes(),
+        serde_json::json!([crate::scan::source_key(&case), result.plan_id])
+            .to_string()
+            .as_bytes(),
     );
     Ok(result)
 }
@@ -2630,7 +2621,6 @@ pub fn build_plan(inputs: Vec<SegmentInput>, tolerance: f64) -> JoinPlan {
         .unwrap_or(Container::Mkv);
 
     let mut plan = JoinPlan {
-        approved_hashes: Vec::new(),
         plan_id: String::new(),
         order_basis,
         tolerance_seconds: tolerance,
@@ -3936,13 +3926,6 @@ fn run_inner(
         write_progress(&temps.progress, "hash", index as u64, n);
         stat_matches(segment)?;
         let hash = audit::digest_file(&segment.source_path)?;
-        if plan
-            .approved_hashes
-            .get(index)
-            .is_some_and(|expected| expected != &hash)
-        {
-            return Err(PLAN_CHANGED_MESSAGE.to_string());
-        }
         if segment
             .sha256_indexed
             .as_deref()

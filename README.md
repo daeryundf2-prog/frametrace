@@ -26,7 +26,7 @@ This first implementation is the local core prototype:
 - After switching cases, reload any older viewer before exporting, joining or requesting media. A failed annotation refresh retains the pending review until the same case can be read.
 - The workstation hashes the current clip source before reusing an export. A changed indexed digest requires a new review.
 - Single and batch exports use microsecond range values. OUT is exclusive and includes the picture marked by the examiner.
-- Join approval covers the case and the bytes of each source. A changed source requires a new check. Both the movie and manifest must verify for reuse.
+- Join approval covers the case and each source as checked (size, exact time, indexed SHA-256). A changed source requires a new check, and a source that differs from its indexed SHA-256 is not joined. Both the movie and manifest must verify for reuse.
 - Rescanning keeps merge provenance, conflict history and earlier file versions in the case index.
 - If a previously unhashed recording changes modification time, its marks stay on the earlier version.
 - An incomplete DAV reports the channels already observed. A damaged multi-camera walk cannot fall back to an interleaved export.
