@@ -360,7 +360,7 @@ fn unit_bytes(fsstat: &str, unit_name: &str) -> u64 {
 /// Unit name from the `blkls -l` header (`class|host|image|first_time|unit`).
 fn parse_blkls_list(text: impl BufRead) -> (String, UnitRuns) {
     let mut unit = String::new();
-    let mut addresses = Vec::new();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
     let mut header_next = false;
     for line in text.lines().map_while(Result::ok) {
         let line = line.trim();
@@ -377,11 +377,24 @@ fn parse_blkls_list(text: impl BufRead) -> (String, UnitRuns) {
             && let Ok(address) = address.parse::<u64>()
             && flag == "f"
         {
-            addresses.push(address);
+            match runs.last_mut() {
+                Some((start, count)) if start.checked_add(*count) == Some(address) => *count += 1,
+                _ => runs.push((address, 1)),
+            }
         }
     }
-    addresses.sort_unstable();
-    (unit, UnitRuns::from_sorted(addresses))
+    runs.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (at, len) in runs {
+        if let Some((start, count)) = merged.last_mut()
+            && at - *start <= *count
+        {
+            *count = (*count).max(at - *start + len);
+        } else {
+            merged.push((at, len));
+        }
+    }
+    (unit, UnitRuns { runs: merged })
 }
 
 /// Unit addresses `istat` lists for an entry (FAT/exFAT `Sectors:`;
@@ -3480,6 +3493,8 @@ mod tests {
         let list = "class|host|image|first_time|unit\nblkls|unknown||1793000274|Sector\naddr|alloc\n368|f\n369|f\n370|f\n409|f\n";
         let (unit, runs) = parse_blkls_list(std::io::Cursor::new(list));
         assert_eq!(unit, "Sector");
+        let (_, mixed) = parse_blkls_list(std::io::Cursor::new("3|f\n4|f\n1|f\n2|f\n3|f\n"));
+        assert_eq!(mixed.runs, [(1, 4)]);
         assert_eq!(runs.runs, [(368, 3), (409, 1)]);
         let istat = "Directory Entry: 525\nNot Allocated\nSize: 3016\nName: _T0003~1.AVI\n\nSectors:\n368 369 370 371\n372 373 0 0\n";
         assert_eq!(parse_istat_units(istat), [368, 369, 370, 371, 372, 373]);
