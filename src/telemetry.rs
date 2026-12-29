@@ -228,14 +228,10 @@ fn rmc_unix(time: &str, date: &str) -> Option<f64> {
     );
     let (day, mon, mut yr) = (d / 10000, (d / 100) % 100, d % 100);
     yr += if yr < 80 { 2000 } else { 1900 };
-    // days-from-civil (Howard Hinnant) — no external date crate needed.
-    let y = if mon <= 2 { yr - 1 } else { yr };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (mon + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
+    let days = crate::rectime::days_from_civil(yr, mon as u32, day as u32);
+    if crate::rectime::civil_from_days(days) != (yr, mon as u32, day as u32) {
+        return None;
+    }
     if hour > 23 || min > 59 || sec >= 60.0 || !(1..=31).contains(&day) || !(1..=12).contains(&mon)
     {
         return None;
@@ -1021,6 +1017,13 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rmc_validates_the_calendar() {
+        assert!(rmc_unix("120000", "290225").is_none());
+        assert!(rmc_unix("120000", "290224").is_some());
+        assert!(rmc_unix("120000", "010325").is_some());
+    }
 
     #[test]
     fn parses_rmc_sentence() {
