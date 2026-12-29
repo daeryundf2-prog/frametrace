@@ -1939,7 +1939,7 @@ document.getElementById("btnDownloadCsv").addEventListener("click", () => {
   if (!selected.length) { toast(t("toast.selectFirst")); return; }
   const header = ["id", "kind", "name", "status", "mark", "examiner_note", "tags", "sha256", "size_bytes",
     "recorded_time", "channel", "rec_type", "inode", "original_path", "source_path",
-    "warnings", "note", "anomalies", "audio_state", "audio_max_db", "audio_mean_db", "audio_trust", "status_trust"];
+    "warnings", "note", "anomalies", "audio_state", "audio_max_db", "audio_mean_db", "audio_trust", "status_trust", "hash_status"];
   const rows = selected.map(record => [
     record.id,
     KIND_LABELS[record.kind] || record.kind,
@@ -1960,7 +1960,8 @@ document.getElementById("btnDownloadCsv").addEventListener("click", () => {
     record.note && record.note !== "-" ? record.note : "",
     (record.anomalies || []).map(item => item.kind).join("; "),
     ...Object.values(audioExportFields(record)),
-    record.statusTrust || ""
+    record.statusTrust || "",
+    record.hashStatus || ""
   ].map(csvCell).join(","));
   downloadText(
     `frametrace-selection-${manifest.case_id || "case"}.csv`,
@@ -1982,7 +1983,12 @@ document.getElementById("btnSummary").addEventListener("click", () => {
   const rowHtml = items.map(record => {
     const mark = state.marks[record.id]?.status;
     const memo = (state.notes[record.id] || "").trim();
-    const warn = [...(record.warnings || []), ...(record.anomalies || []).map(item => item.kind)].join("; ");
+    const warnings = [...(record.warnings || []), ...(record.anomalies || []).map(item => item.kind)];
+    if (record.hashStatus && record.hashStatus !== "complete") {
+      const key = { skipped: "report.hashSkipped", error: "report.hashFailed", "changed-during-hash": "report.hashChanged" }[record.hashStatus];
+      warnings.push(key ? t(key) + " (" + record.hashStatus + ")" : "SHA-256 (" + record.hashStatus + ")");
+    }
+    const warn = warnings.join("; ");
     return `<tr><td>${e(record.id)}</td><td>${e(record.name)}</td><td>${e(KIND_LABELS[record.kind] || record.kind)}</td>` +
       `<td>${e(record.status)}</td><td>${e(mark ? markLabel(mark) : (memo ? t("mark.noted") : ""))}</td>` +
       `<td>${e((state.tags[record.id] || []).join(", "))}</td>` +

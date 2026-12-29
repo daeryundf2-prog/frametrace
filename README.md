@@ -36,6 +36,7 @@ This first implementation is the local core prototype:
 - Image listings reserve paths by image, partition offset and inode before extraction. An image whose file moved keeps its records when it lists the same files.
 - Headerless AVI recovery prefers a header from the same partition. Timing borrowed from a reference is an estimate.
 - Incident search uses the picture stream and labels uncertain durations as estimates. Historical rows stay available for review. The client summary leaves out only files proven to hold no picture (sound only); recordings not probed yet or unreadable to ffprobe are counted.
+- The selection CSV lists the index hash state in `hash_status` separately from `sha256`. The printable summary reports skipped, failed and interrupted hashing in the warnings column.
 - The viewer checks telemetry against the source path, digest and extraction log. Requesting a fresh extraction reads the source again.
 - The recording date in a filename takes priority over dates in its parent folders. Both are the device clock and are shown without a time zone.
 - Join manifests store measured boundaries in `output_offset_seconds` and `output_end_seconds`. Unavailable measurements are null. The corresponding `planned_output_*` fields preserve the plan.
