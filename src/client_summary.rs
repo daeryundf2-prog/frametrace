@@ -140,7 +140,11 @@ fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize, usi
             no_video += 1;
             continue;
         }
-        let Some(source) = row["source_path"].as_str() else {
+        let Some(source) = row["listed_source"]["card_path"]
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .or_else(|| row["source_path"].as_str())
+        else {
             continue;
         };
         if let Some(start) = name_time(source) {

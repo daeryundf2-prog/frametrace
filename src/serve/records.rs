@@ -725,7 +725,11 @@ fn review_media(case_dir: &Path, index: Option<&serde_json::Value>) -> ReviewMed
         .flatten()
         .filter_map(|row| Some((row["id"].as_str()?, row)))
         .collect();
+    let read_outs = crate::read_out::ReadOuts::load(case_dir);
     for stem in cached_thumb_stems(case_dir).iter() {
+        if read_outs.foreign(stem) {
+            continue;
+        }
         if let Some(row) = by_id.get(stem.as_str())
             && !crate::video_export::indexed_thumbnail(
                 row,
@@ -778,6 +782,9 @@ fn records_meta(
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
             scan.insert("videos".to_string(), serde_json::Value::Array(Vec::new()));
+            // The pages of rows are cached by the index alone.
+            let read_outs = crate::read_out::ReadOuts::load(case_dir);
+            scan.insert("read_outs".to_string(), read_outs.to_json());
             serde_json::Value::Object(scan)
         }
         Some(other) => other.clone(),

@@ -32,3 +32,49 @@ for(let i=0;i<30;i++){
 }
 `,{assert,baseline:process.argv.includes("--baseline")});
 console.log("30 viewer identity controls passed");
+
+// Camera pairing uses the card name, including when two extractions have
+// distinct collision suffixes or a previous index has only listing metadata.
+const camera = rows.slice(rows.indexOf("const BLACKVUE_SUFFIX"), rows.indexOf("function channelLabel"));
+const fields = rows.slice(rows.indexOf("      name: video.listed_source"), rows.indexOf("      path: rawName"));
+vm.runInNewContext(`
+${camera}
+${fn(rows, "ofListedVolume")}
+${fn(rows, "originalPathFor")}
+${fn(rows, "pairKeyOf")}
+const listingOrigin = { image_path: "B.img", image_paths: ["first/B.img", "B.img"], partition_offset: 0 };
+const listedNames = new Map([["4", "20260131_235959_NF.MP4"]]);
+const make = (image, partition, channel) => {
+  const name = "20260131_235959_N" + channel;
+  const video = { relative_path: name + "~__src" + channel.repeat(16) + ".MP4",
+    listed_source: { card_path: name + ".MP4", image_path: image, partition_offset: partition } };
+  return {kind: "video", ${fields} };
+};
+const front = make("B.img", 0, "F"), rear = make("B.img", 0, "R");
+assert.equal(channelCodeOf(front), "F");
+assert.equal(channelCodeOf(rear), "R");
+assert.equal(pairKeyOf(front), pairKeyOf(rear));
+assert.notEqual(pairKeyOf(front), pairKeyOf(make("A.img", 0, "R")));
+assert.notEqual(pairKeyOf(front), pairKeyOf(make("B.img", 1, "R")));
+const legacy = {...front, originalPath:"", inode:4};
+assert.equal(originalPathFor(legacy), front.originalPath);
+assert.equal(originalPathFor({...legacy, imagePath:"first/B.img"}), front.originalPath); // before a move
+assert.equal(originalPathFor({...legacy, imagePath:"A.img"}), "");
+// Two cards saved at one path in turn.
+listingOrigin.volume_keys = ["v2:b"];
+assert.equal(originalPathFor({...legacy, volumeKey:"v2:b", imagePath:"moved.img"}), front.originalPath);
+assert.equal(originalPathFor({...legacy, volumeKey:"v2:a"}), "");
+assert.notEqual(pairKeyOf({...front, volumeKey:"v2:a"}), pairKeyOf({...rear, volumeKey:"v2:b"}));
+`, {assert});
+
+// A recovered file is played by its path: the separator is the system's.
+const absolute = (caseDir, path) => vm.runInNewContext(`
+const BS = String.fromCharCode(92), DATA = { caseDir: ${JSON.stringify(caseDir)} };
+${rows.slice(rows.indexOf("const caseDirPath ="), rows.indexOf("function fileUrl("))}
+absolutizeArtifactPath(${JSON.stringify(path)})`);
+assert.equal(absolute("/사건/a", "artifacts/Recovery/x y.mp4"), "/사건/a/artifacts/Recovery/x y.mp4");
+assert.equal(absolute("/사건/a", "a/artifacts/x.mp4"), "/사건/a/artifacts/x.mp4");
+assert.equal(absolute("/사건/a", "/사건/a/artifacts/x.mp4"), "/사건/a/artifacts/x.mp4");
+assert.equal(absolute("C:\\c\\a", "artifacts/Recovery/x.mp4"), "C:\\c\\a\\artifacts\\Recovery\\x.mp4");
+assert.equal(absolute("//host/share/a", "artifacts/x.mp4"), "//host/share/a\\artifacts\\x.mp4");
+assert.equal(absolute("C:\\c\\a", "/media/x.mp4"), "C:\\c\\a\\\\media\\x.mp4");

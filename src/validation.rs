@@ -207,18 +207,49 @@ fn match_line(line: &str, selector: &str) -> Option<PathBuf> {
     matches.then(|| output_path.map(PathBuf::from)).flatten()
 }
 
-/// ffprobe read the file and found no picture track in it. A file that was
-/// never probed (a card image's listing) or that ffprobe cannot read (many
-/// CCTV formats) may well be a video: neither is proof of anything.
+/// A stream type is independent of whether the codec is recognized.
+/// An empty, missing or incomplete inventory cannot establish absence.
+fn picture_track(probe: &serde_json::Value) -> Option<bool> {
+    let streams = probe["streams"].as_array()?;
+    let mut complete = !streams.is_empty();
+    for track in streams {
+        match track["codec_type"].as_str() {
+            Some("video") => {
+                let cover = &track["disposition"]["attached_pic"];
+                if cover != 1 && cover != true && cover != "1" {
+                    return Some(true);
+                }
+            }
+            Some("audio" | "subtitle" | "data" | "attachment") => {}
+            _ => complete = false,
+        }
+    }
+    complete.then_some(false)
+}
+
 pub(crate) fn proven_without_video(row: &serde_json::Value) -> bool {
-    row["ffprobe_ok"] == true
-        && (row["format_name"] == "bin"
-            || row["video_codec"].as_str().is_none_or(str::is_empty)
-            || row["ffprobe"]["streams"].as_array().is_some_and(|tracks| {
-                !tracks.iter().any(|track| {
-                    track["codec_type"] == "video" && track["disposition"]["attached_pic"] != 1
-                })
-            }))
+    if row["ffprobe_ok"] != true {
+        return false;
+    }
+    if let Some(present) = picture_track(&row["ffprobe"]) {
+        return !present;
+    }
+    // Legacy flat audio records have neither a probe nor a video field.
+    // A nullable codec field on a modern video record is not that contract.
+    row.get("ffprobe").is_none()
+        && row.get("video_codec").is_none()
+        && row["audio_codec"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+        && row["source_path"]
+            .as_str()
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(_, ext)| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "wav" | "flac" | "mp3" | "aac"
+                )
+            })
 }
 
 pub(crate) fn validation_status(probe: &ProbeSummary) -> (&'static str, &'static str) {
@@ -226,12 +257,6 @@ pub(crate) fn validation_status(probe: &ProbeSummary) -> (&'static str, &'static
         return (
             "validation-failed",
             "ffprobe could not parse the file; keep as candidate until manual/vendor-player validation.",
-        );
-    }
-    if probe.video_codec.is_none() {
-        return (
-            "validation-failed",
-            "ffprobe parsed the container but found no video stream.",
         );
     }
     // The catch-all "bin" demuxer accepts any byte blob and reports it as a
@@ -242,6 +267,28 @@ pub(crate) fn validation_status(probe: &ProbeSummary) -> (&'static str, &'static
         return (
             "validation-failed",
             "ffprobe only matched the generic binary demuxer (bin/bintext), which guesses any byte blob; keep as candidate until manual/vendor-player validation.",
+        );
+    }
+    let picture = probe
+        .raw_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .as_ref()
+        .and_then(picture_track);
+    if picture == Some(false) {
+        return (
+            "validation-failed",
+            "ffprobe found no video stream other than possible cover art.",
+        );
+    }
+    if probe.video_codec.as_deref().is_none_or(str::is_empty) {
+        return (
+            "validation-failed",
+            if picture == Some(true) {
+                "A video stream is present but the codec is unknown. Keep for playback review."
+            } else {
+                "Video stream information is incomplete. Keep for playback review."
+            },
         );
     }
     (
@@ -435,6 +482,39 @@ mod tests {
     };
     use crate::model::ProbeSummary;
     use std::fs;
+
+    #[test]
+    fn unknown_codec_or_incomplete_inventory_is_not_proof_of_absence() {
+        use serde_json::json;
+        let audio = json!({"codec_type":"audio"});
+        let picture = json!({"codec_type":"video","codec_tag_string":"QZ99"});
+        let cover = json!({"codec_type":"video","disposition":{"attached_pic":1}});
+        let absent = |streams| {
+            super::proven_without_video(&json!({
+                "ffprobe_ok":true, "video_codec":null, "audio_codec":"aac",
+                "ffprobe":{"streams":streams}
+            }))
+        };
+        for tracks in [
+            json!([picture]),
+            json!([audio, picture]),
+            json!([cover, picture]),
+            json!([audio, {}]),
+            json!([]),
+            json!(null),
+        ] {
+            assert!(!absent(tracks));
+        }
+        assert!(absent(json!([cover, audio])));
+        let mut probe = ProbeSummary::skipped();
+        probe.ok = true;
+        probe.raw_json = Some(json!({"streams":[picture]}).to_string());
+        assert!(
+            validation_status(&probe)
+                .1
+                .contains("video stream is present")
+        );
+    }
 
     #[test]
     fn classifies_successful_video_probe_as_ffprobe_confirmed() {

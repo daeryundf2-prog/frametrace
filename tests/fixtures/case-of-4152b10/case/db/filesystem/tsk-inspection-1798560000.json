@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "image_path": "@ROOT@/card.img",
+  "inspected_unix": 1798560592,
+  "partition_offset": 0,
+  "partition_count": 1,
+  "entry_count": 1,
+  "deleted_count": 0,
+  "video_candidate_count": 1,
+  "fls_completed": true,
+  "warnings": [],
+  "mmls_log_path": "@ROOT@/case/evidence/logs/fat-listing-1798560592.txt",
+  "fls_log_path": "@ROOT@/case/evidence/logs/fat-listing-1798560592.txt",
+  "entries_jsonl_path": "@ROOT@/case/db/filesystem/tsk-files-1798560000.jsonl",
+  "partitions": [
+    {
+      "slot": "000",
+      "start": 0,
+      "end": 71125,
+      "length": 71126,
+      "description": "FAT32 (FAT32)",
+      "allocated": true
+    }
+  ],
+  "reader": "fat-native"
+}

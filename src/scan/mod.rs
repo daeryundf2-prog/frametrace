@@ -370,11 +370,21 @@ pub fn index_listed_videos(
     let mut total_bytes = 0u64;
     for file in listed {
         total_bytes = total_bytes.saturating_add(file.size_bytes);
+        let card_path = file.origin["card_path"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .unwrap_or(&file.relative_path);
         if let Some(record) = existing.get(&source_key(&file.path))
             && record.size_bytes == file.size_bytes
             && file.path.is_file()
         {
-            records.push(record.clone());
+            let mut record = record.clone();
+            record.source_profile = detector::detect_source_profile(
+                card_path,
+                &record.extension,
+                record.probe.format_name.as_deref(),
+            );
+            records.push(record);
             continue;
         }
         if existing.get(&source_key(&file.path)).is_some_and(|old| {
@@ -390,7 +400,7 @@ pub fn index_listed_videos(
             .to_ascii_lowercase();
         let probe = ProbeSummary::skipped();
         let confidence = classify_confidence(&extension, &probe);
-        let source_profile = detector::detect_source_profile(&file.relative_path, &extension, None);
+        let source_profile = detector::detect_source_profile(card_path, &extension, None);
         records.push(VideoRecord {
             id: id_registry.id_for(&file.path),
             source_path: file.path.clone(),

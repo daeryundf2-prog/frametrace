@@ -71,6 +71,7 @@ function renderDetails() {
     // Both edit the record shown before.
     ftRoot.querySelector(".tag-editor-wrap")?.remove();
     document.getElementById("noteRow").innerHTML = "";
+    document.getElementById("confirmRow").hidden = true;
     return;
   }
   els.mediaTitle.textContent = record.originalName || record.name || record.id;
@@ -198,7 +199,7 @@ function renderDetails() {
     [t("detail.origPath"), record.originalPath ? `<code>${escapeHtml(record.originalPath)}</code>` : "-"],
     [t("detail.path"), `<code>${escapeHtml(record.path)}</code>`],
     [t("detail.codec"), escapeHtml(record.codec)],
-    ["SHA-256", `<code>${escapeHtml(record.sha256 !== "-" ? record.sha256 : record.hashStatus || "-")}</code>`],
+    ["SHA-256", `<code>${escapeHtml(record.sha256 !== "-" ? record.sha256 : record.unconfirmed ? t("report.hashUnconfirmed") : record.hashStatus || "-")}</code>`],
     [t("detail.offset"), record.offset != null ? String(record.offset) : "-"]
   ].map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${v}</dd>`).join("");
   // tag editor for the selected evidence
@@ -218,8 +219,15 @@ function renderDetails() {
   // Tags sit in the 요약 tab, the default one; the note is always in reach,
   // right under the video.
   const metaEl = els.summaryList;
+  // Above the note, in reach without opening the details.
+  const confirmRow = document.getElementById("confirmRow");
+  const canConfirm = ftHosted && FTViewer._listens("request-confirm");
+  confirmRow.hidden = !record.unconfirmed;
+  confirmRow.innerHTML = record.unconfirmed ? `<span>${escapeHtml(record.note)}</span>
+    ${canConfirm ? `<button type="button" class="quiet" id="btnConfirmReadOuts" title="${escapeHtml(record.stale ? t("rec.reindex.title") : tf("rec.confirm.title", { n: records.filter(r => r.unconfirmed).length }))}">${escapeHtml(t(record.stale ? "rec.reindex" : "rec.confirm"))}</button>` : ""}` : "";
   metaEl.insertAdjacentHTML("afterend", `<div class="tag-editor-wrap">${tagEditorHtml}
   </div>`);
+  document.getElementById("btnConfirmReadOuts")?.addEventListener("click", () => FTViewer._emit("request-confirm", { reindex: !!record.stale }));
   // The field stays the same element while its record does: a render during
   // typing would take the caret and a half-composed syllable, and the next
   // key would be a shortcut.
@@ -305,7 +313,7 @@ function renderDetails() {
     ...related.map(item => `<div class="validation-item">
     <strong>${escapeHtml(item.validation_status || "-")}</strong>${logTrustTagHtml(item)}
     <div class="muted">${escapeHtml(item.validation_note || item.ffprobe_error || "-")}</div>${logTrustNoteHtml(item)}
-    <code>${escapeHtml(item.target_sha256 || "-")}</code>
+    <code>${escapeHtml(record.unconfirmed ? t("report.hashUnconfirmed") : item.target_sha256 || "-")}</code>
   </div>`),
     ...anomalyRelated
   ].join("") || `<div class="validation-item">${t("validation.none")}</div>`);

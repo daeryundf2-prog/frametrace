@@ -4,6 +4,7 @@ pub mod audio_level;
 pub mod audit;
 pub mod audit_key;
 pub mod card_recovery;
+pub(crate) mod card_volume;
 pub mod carve;
 pub mod case_compare;
 pub mod case_db;
@@ -33,10 +34,13 @@ pub mod lazy_extract;
 mod media_receipt;
 pub mod model;
 pub mod native_image;
+#[cfg(test)]
+mod old_case_tests;
 pub mod package;
 pub mod paste_path;
 pub mod place_history;
 pub mod qa;
+pub(crate) mod read_out;
 pub mod recovery_scan;
 pub mod rectime;
 pub mod redact;
@@ -60,6 +64,7 @@ pub mod validation;
 pub mod video_export;
 pub mod video_repair;
 pub mod volume;
+pub(crate) mod volume_identity;
 
 /// Runs `f` on a dedicated worker thread with a large stack and returns its
 /// exit code.

@@ -149,6 +149,25 @@ await test('server job: stage + elapsed from st.job, done -> viewer refresh', as
   assert.match(env.$('jobElapsed').textContent, /^경과 1:3\d$/);
 });
 
+await test('confirming nothing is not reported as done, and a changed image is indexed again', async () => {
+  const env = makeEnv({ routes: Object.fromEntries(['', '?reindex=1'].map((q) => ['POST /api/confirm-read-outs' + q, () => ({ json: { ok: true, job: { kind: 'confirm-read-outs', started_unix: 1_700_000_100 } } })])) });
+  await openReview(env);
+  const run = async (kind, line) => {
+    env.ev(`runCaseJob('${kind}')`);
+    await env.advance(1300);
+    env.status = { ...env.status, busy: false, phase: 'review-ready', logs: [line, '리뷰 생성'],
+      job: sjob({ kind: 'confirm-read-outs', state: 'done', finished_unix: 1_700_000_190 }) };
+    await env.advance(1300 + 5100);
+  };
+  await run('confirm', '이미지와 견주어 확인: 0건, 이미지에서 다시 꺼냄: 0건, 확인 못 함: 6건');
+  assert.doesNotMatch(env.$('jobTitle').textContent, /완료/);
+  assert.match(env.$('jobDetail').textContent, /확인된 것이 없습니다 — 6건/);
+  env.status = { ...env.status, job: null, logs: [] };
+  await run('reindex', '이미지와 견주어 확인: 6건, 이미지에서 다시 꺼냄: 0건, 확인 못 함: 0건');
+  assert.ok(env.calls.some((c) => c.url === '/api/confirm-read-outs?reindex=1'));
+  assert.match(env.$('jobTitle').textContent, /완료/);
+});
+
 await test('server job: cancelled read from state (no keyword needed), not shown as failed', async () => {
   const env = makeEnv({ routes: carveRoutes() });
   await openReview(env);

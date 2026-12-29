@@ -11,3 +11,5 @@ tools/licenses/** -text
 # choke on CRLF ($'\r'); keep them LF on every checkout (index is LF).
 *.sh text eol=lf
 scripts/**/*.mjs text eol=lf
+# A case as an older version wrote it.
+tests/fixtures/case-of-4152b10/** -text

@@ -29,13 +29,14 @@ This first implementation is the local core prototype:
 - Join approval covers the case and each source as checked (size, exact time, indexed SHA-256). A changed source requires a new check, and a source that differs from its indexed SHA-256 is not joined. Both the movie and manifest must verify for reuse.
 - Rescanning keeps merge provenance, conflict history and earlier file versions in the case index.
 - If a previously unhashed recording changes modification time, its marks stay on the earlier version.
-- An incomplete DAV reports the channels already observed. A damaged multi-camera recording is exported as one file per camera, up to the damage.
+- An incomplete DAV reports the channels already observed. When native export fails, a single observed channel can still yield the intact video before the damage. Multiple cameras are exported separately. Incomplete input counts stay unknown.
 - Carving checks the source bytes of completed artifacts before resuming. A mismatch restarts automatic scanning and stops a forced resume.
 - Video repair walks successive MP4 media payloads and OpenDML AVI movie lists. A new multi-section repair keeps the earlier single-section copy.
 - Case packages include frame captures, telemetry and screening results, and the transcode queue log. Missing or changed logged captures produce warnings.
-- Image listings reserve paths by image, partition offset and inode before extraction. An image whose file moved keeps its records when it lists the same files.
+- Image listings reserve paths by card volume and inode before extraction. A volume is recognised by its content, so a moved or copied image keeps its records and marks. Another card with the same file names, or a later image of the same card, gets its own.
 - Headerless AVI recovery prefers a header from the same partition. Timing borrowed from a reference is an estimate.
 - Incident search uses the picture stream and labels uncertain durations as estimates. Historical rows stay available for review. The client summary leaves out only files proven to hold no picture (sound only); recordings not probed yet or unreadable to ffprobe are counted.
+- The selection CSV lists the index hash state in `hash_status` separately from `sha256`. The printable summary reports skipped, failed and interrupted hashing in the warnings column.
 - The viewer checks telemetry against the source path, digest and extraction log. Requesting a fresh extraction reads the source again.
 - The recording date in a filename takes priority over dates in its parent folders. Both are the device clock and are shown without a time zone.
 - Join manifests store measured boundaries in `output_offset_seconds` and `output_end_seconds`. Unavailable measurements are null. The corresponding `planned_output_*` fields preserve the plan.

@@ -1557,6 +1557,51 @@ pub(crate) struct FileIdentity {
     changed: Option<i128>,
 }
 
+impl FileIdentity {
+    /// To compare with later, also after a restart. Without the number of the
+    /// volume, which a drive may get anew each time it is connected.
+    pub(crate) fn stamp(&self) -> String {
+        let number = |n: Option<i128>| n.map_or_else(|| "-".into(), |n| n.to_string());
+        format!(
+            "{}:{}:{}:{}",
+            self.len,
+            number(self.modified_nanos.and_then(|n| n.try_into().ok())),
+            number(self.file_id.map(|id| id.1.into())),
+            number(self.changed.filter(|time| *time != 0))
+        )
+    }
+
+    /// The last time anything of the file changed, in Unix seconds.
+    pub(crate) fn changed_unix(&self) -> Option<u64> {
+        let modified = self.modified_nanos.and_then(|nanos| nanos.try_into().ok());
+        let latest = modified.max(self.changed)?;
+        u64::try_from(latest / 1_000_000_000).ok()
+    }
+
+    /// Whether the time of change is one the file system keeps, so that every
+    /// write shows. FAT counts in 2 s and exFAT in 10 ms, and what is given
+    /// for them is the modification time, which a program can set.
+    pub(crate) fn shows_every_change(&self) -> bool {
+        self.changed.is_some_and(|changed| {
+            changed % 10_000_000 != 0
+                || self
+                    .modified_nanos
+                    .is_some_and(|modified| changed > modified as i128)
+        })
+    }
+
+    /// What is left where the system keeps neither a file number nor the
+    /// time of change.
+    #[cfg(test)]
+    pub(crate) fn without_change_time(self) -> Self {
+        Self {
+            file_id: None,
+            changed: None,
+            ..self
+        }
+    }
+}
+
 /// R7-S2: [`FileIdentity`] of an open file (`None` when its metadata
 /// cannot be read).
 pub(crate) fn file_identity(file: &std::fs::File) -> Option<FileIdentity> {
@@ -1618,7 +1663,8 @@ fn windows_file_identity(file: &std::fs::File) -> (Option<(u64, u64)>, Option<i1
         )
     }
     .ok()
-    .map(|()| i128::from(basic.ChangeTime));
+    // 100 ns since 1601, as Unix nanoseconds; 0 where there is none.
+    .map(|()| (i128::from(basic.ChangeTime) - 116_444_736_000_000_000).max(0) * 100);
     (id, changed)
 }
 
@@ -2278,10 +2324,15 @@ pub(crate) fn serve_media(
     // first request for it copies that one file out of the image (only
     // listed files of the bound case qualify ??never an arbitrary path).
     let case_dir = state_lock(state).case_dir.clone();
-    if let Some(case_dir) = case_dir.as_deref()
-        && let Err(err) = crate::lazy_extract::ensure_materialized(case_dir, &candidate)
-    {
-        return write_simple(stream, 502, extract_failure(&err).as_bytes());
+    if let Some(case_dir) = case_dir.as_deref() {
+        let read_out = !candidate.is_file();
+        match crate::lazy_extract::ensure_materialized(case_dir, &candidate) {
+            Ok(true) if read_out => {
+                crate::read_out::compare_in_background(case_dir, &candidate);
+            }
+            Ok(_) => {}
+            Err(err) => return write_simple(stream, 502, extract_failure(&err).as_bytes()),
+        }
     }
     let canonical = match candidate.canonicalize() {
         Ok(path) => path,
@@ -2442,8 +2493,8 @@ fn make_thumb(
     source: &Path,
     thumb: &Path,
 ) -> Result<(), String> {
-    if !source.is_file() {
-        crate::lazy_extract::ensure_materialized(case_dir, source)?;
+    if !source.is_file() && crate::lazy_extract::ensure_materialized(case_dir, source)? {
+        crate::read_out::compare_in_background(case_dir, source);
     }
     let canonical = source
         .canonicalize()

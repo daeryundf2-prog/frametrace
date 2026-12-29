@@ -79,7 +79,14 @@ pub fn read_index_rows(case_dir: &Path) -> Result<IndexRows, String> {
             ));
         }
     };
-    Ok(parse_index_rows(&text))
+    let mut out = parse_index_rows(&text);
+    if text.contains("\"listed_source\"") {
+        let read_outs = crate::read_out::ReadOuts::load(case_dir);
+        for row in &mut out.rows {
+            row.sha256 = read_outs.hash_of(&row.id, row.sha256.take());
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn parse_index_rows(text: &str) -> IndexRows {

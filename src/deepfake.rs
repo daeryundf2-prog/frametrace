@@ -429,6 +429,11 @@ fn checked_targets(case_dir: &Path) -> Result<(Vec<ScreenTarget>, usize), String
             true
         }
     });
+    let read_outs = crate::read_out::ReadOuts::load(case_dir);
+    index_rows.retain(|row| {
+        let id = row["id"].as_str().unwrap_or_default();
+        !read_outs.foreign(id)
+    });
     collect_jsonl_targets(&index_rows, "id", "source_path", "index", &mut out);
     // R9 P3: lane rows through the one reader — only entries usable here
     // name a target to screen.
@@ -996,6 +1001,11 @@ mod tests {
         .unwrap();
         assert!(report_matches_target(&artifact, &target));
         fs::write(&target.path, "other").unwrap();
+        // Two writes can fall into one tick of the clock.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+        let file = fs::File::options().write(true).open(&target.path).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
         assert!(!report_matches_target(&artifact, &target));
         std::fs::remove_dir_all(dir).unwrap();
     }

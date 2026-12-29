@@ -29,6 +29,7 @@
 use crate::lazy_extract::path_key;
 use crate::tool_policy::resolve_tool_binary;
 use crate::util::{json_escape, now_unix, write_text};
+use crate::volume_identity::{stored, volume_key};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -98,6 +99,12 @@ pub struct RecoveryCandidate {
     pub preview_path: String,
     pub note: String,
     pub image_path: String,
+    /// The volume that was searched ([`crate::volume_identity`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_key: Option<String>,
+    /// [`crate::card_volume::image_stamp`] of the image that was searched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_stamp: Option<String>,
     /// Partition offset in 512-byte sectors (TSK `-o`).
     pub partition_offset: u64,
     pub unit_bytes: u64,
@@ -954,6 +961,8 @@ fn add_region_candidates(
                 )
             },
             image_path: target.image.clone(),
+            volume_key: None,
+            image_stamp: None,
             partition_offset: target.offset,
             unit_bytes: unit,
             stream: region.stream.to_string(),
@@ -1025,6 +1034,8 @@ fn add_region_candidates(
                 owner_note(run.start)
             ),
             image_path: target.image.clone(),
+            volume_key: None,
+            image_stamp: None,
             partition_offset: target.offset,
             unit_bytes: unit,
             stream: region.stream.to_string(),
@@ -1358,6 +1369,10 @@ pub fn scan_deleted_with(
     progress: Option<&ScanProgress<'_>>,
     backend: Backend,
 ) -> Result<ScanSummary, String> {
+    // The finds are named by the listing: it must be this image's.
+    if let Ok(target) = newest_inspection(case_dir) {
+        crate::card_volume::require_inspected(case_dir, Path::new(&target.image), target.offset)?;
+    }
     match backend {
         Backend::SleuthKit => scan_deleted_tsk(case_dir, progress),
         Backend::Native => scan_deleted_native(case_dir, progress),
@@ -1373,46 +1388,26 @@ pub(crate) fn write_candidates(
     write_run(case_dir, &scanned_unix.to_string(), candidates)
 }
 
-// A location is not an identity. Sample the decoded volume, so a raw
-// image and its E01 copy have the same namespace after a move.
-fn volume_key(reader: &mut (impl Read + std::io::Seek), base: u64) -> Option<String> {
-    use std::io::SeekFrom;
-    let end = reader.seek(SeekFrom::End(0)).ok()?;
-    let len = end.checked_sub(base)?;
-    if len == 0 {
-        return None;
+/// The volume of an image, whatever its path or container. Read once per
+/// image file: playback asks for it again and again.
+pub(crate) fn image_key(path: &Path, offset: u64) -> Option<String> {
+    type Seen = HashMap<(PathBuf, u64), (String, String)>;
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<Seen>> =
+        std::sync::LazyLock::new(Default::default);
+    let seen = || SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let stamp = crate::card_volume::image_stamp(path);
+    let at = (path.to_owned(), offset);
+    if let Some((before, key)) = seen().get(&at)
+        && stamp.as_ref() == Some(before)
+    {
+        return Some(key.clone());
     }
-    let mut sample = len.to_le_bytes().to_vec();
-    for (pos, count) in [
-        (base, 4 * 1024 * 1024),
-        (base + len / 2, 65536),
-        (base + len.saturating_sub(65536), 65536),
-    ] {
-        reader.seek(SeekFrom::Start(pos)).ok()?;
-        reader.take(count).read_to_end(&mut sample).ok()?;
+    let mut reader = crate::ewf::open_image(path).ok()?;
+    let key = volume_key(&mut reader, offset.checked_mul(512)?)?;
+    if let Some(stamp) = stamp {
+        seen().insert(at, (stamp, key.clone()));
     }
-    Some(crate::sha256::digest_bytes(&sample))
-}
-
-fn image_key(path: &str, offset: u64) -> Option<String> {
-    let mut reader = crate::ewf::open_image(Path::new(path)).ok()?;
-    volume_key(&mut reader, offset.checked_mul(512)?)
-}
-
-/// The same finds at the same places: the image of an earlier scan whose
-/// recorded location no longer exists.
-fn same_finds(previous: &[RecoveryCandidate], rows: &[RecoveryCandidate], origin: &str) -> bool {
-    let keys = |rows: &[RecoveryCandidate]| {
-        let mut keys: Vec<_> = rows
-            .iter()
-            .map(|r| (r.id.clone(), r.name.clone(), r.size_bytes, r.image_offset))
-            .collect();
-        keys.sort();
-        keys
-    };
-    !previous.is_empty()
-        && previous.iter().all(|row| row.image_path == origin)
-        && keys(previous) == keys(rows)
+    Some(key)
 }
 
 fn scope_candidates(
@@ -1423,6 +1418,13 @@ fn scope_candidates(
     let Some(first) = rows.first() else {
         return Ok(());
     };
+    let stamp = crate::card_volume::image_stamp(Path::new(&first.image_path));
+    let card = crate::card_volume::CardVolume::load(
+        case_dir,
+        Path::new(&first.image_path),
+        first.partition_offset,
+        key.clone(),
+    )?;
     let dir = case_dir.join("db/filesystem");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let origin = dir.join("recovery-origin.json");
@@ -1441,36 +1443,25 @@ fn scope_candidates(
         .ok_or("invalid recovery origin")?
         .to_owned();
     let same_path = path == first.image_path;
-    if original.get(2).is_none_or(serde_json::Value::is_null) {
+    if stored(original[2].as_str()).is_none() {
         let known = if same_path && offset == first.partition_offset {
             key.clone()
         } else {
-            image_key(&path, offset).or_else(|| {
-                (offset == first.partition_offset
-                    && crate::lazy_extract::same_listing(
-                        case_dir,
-                        &path,
-                        &first.image_path,
-                        offset,
-                    )
-                    && checked_candidates(case_dir)
-                        .is_ok_and(|previous| same_finds(&previous, rows, &path)))
-                .then(|| key.clone())
-                .flatten()
+            image_key(Path::new(&path), offset).or_else(|| {
+                (offset == first.partition_offset && card.has_image(&path))
+                    .then(|| key.clone())
+                    .flatten()
             })
         };
         original = serde_json::json!([path, offset, known]);
         crate::util::write_text_atomic(&origin, &original.to_string())
             .map_err(|e| e.to_string())?;
     }
-    if offset == first.partition_offset
+    let original_volume = offset == first.partition_offset
         && match (original[2].as_str(), key.as_deref()) {
             (Some(a), Some(b)) => a == b,
             _ => same_path,
-        }
-    {
-        return Ok(());
-    }
+        };
     let source = crate::sha256::digest_bytes(
         format!(
             "{}:{}",
@@ -1480,8 +1471,21 @@ fn scope_candidates(
         .as_bytes(),
     );
     for row in rows {
+        row.volume_key.clone_from(&key);
+        row.image_stamp.clone_from(&stamp);
         let scope = &source[..24];
-        row.id = format!("{}:{scope}", row.id);
+        // The preview directory belongs to the recovery run. A directory
+        // entry's record id belongs to the inspection, even on the first scan.
+        if row.source == "deleted-entry"
+            && let Some(inode) = &row.inode
+        {
+            row.id = card.record_id(inode);
+        } else if !original_volume {
+            row.id = format!("{}:{scope}", row.id);
+        }
+        if original_volume {
+            continue;
+        }
         row.preview_path = row.preview_path.replacen(
             "artifacts/Recovery/",
             &format!("artifacts/Recovery/{scope}/"),
@@ -1874,6 +1878,8 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             preview_path,
             note,
             image_path: image.to_string(),
+            volume_key: None,
+            image_stamp: None,
             partition_offset,
             unit_bytes: unit,
             stream: default_stream(),
@@ -2065,11 +2071,9 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
     // in recover_from_card. Their display label includes the current slot.
     if !image.starts_with(crate::card_recovery::CARD_PREFIX) {
         let base = volume.base();
-        scope_candidates(
-            case_dir,
-            &mut candidates,
-            volume_key(volume.reader_mut(), base),
-        )?;
+        let key = crate::card_volume::present(case_dir, Path::new(image), partition_offset).key;
+        let key = key.or_else(|| volume_key(volume.reader_mut(), base));
+        scope_candidates(case_dir, &mut candidates, key)?;
     }
     Ok((candidates, scan))
 }
@@ -2497,6 +2501,8 @@ fn scan_deleted_tsk(
             preview_path,
             note: notes.join(" · "),
             image_path: target.image.clone(),
+            volume_key: None,
+            image_stamp: None,
             partition_offset: target.offset,
             unit_bytes: unit,
             stream: default_stream(),
@@ -2640,7 +2646,7 @@ fn scan_deleted_tsk(
     scope_candidates(
         case_dir,
         &mut candidates,
-        image_key(&target.image, target.offset),
+        crate::card_volume::present(case_dir, Path::new(&target.image), target.offset).key,
     )?;
     for row in &mut candidates {
         row.map_run = Some(run.clone());
@@ -2795,8 +2801,67 @@ fn read_candidates(
     Ok(rows)
 }
 
+/// `(image, partition offset, inode, id)` of the deleted entries an older
+/// version gave an id of its own (`fls:<inode>:<24 hex>`), in any search.
+pub(crate) fn searched_ids(case_dir: &Path) -> Vec<(String, u64, String, String)> {
+    let Ok(entries) = fs::read_dir(case_dir.join("db/filesystem")) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("recovery-candidates-"))
+        })
+        .collect();
+    paths.sort();
+    let mut found = Vec::new();
+    for text in paths
+        .iter()
+        .filter_map(|path| fs::read_to_string(path).ok())
+    {
+        for line in text.lines().filter(|line| line.contains("deleted-entry")) {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+            if let (Some(image), Some(offset), Some(inode), Some(id)) = (
+                row["image_path"].as_str(),
+                row["partition_offset"].as_u64(),
+                row["inode"].as_str(),
+                row["id"].as_str(),
+            ) && id
+                .strip_prefix(&format!("fls:{inode}:"))
+                .is_some_and(|tag| tag.len() == 24 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                found.push((image.into(), offset, inode.into(), id.into()));
+            }
+        }
+    }
+    found
+}
+
 pub(crate) fn viewer_candidates(case_dir: &Path) -> Vec<serde_json::Value> {
-    let (rows, warning) = readable_candidates(case_dir);
+    let (mut rows, warning) = readable_candidates(case_dir);
+    // Reopening a pre-fix case must also display the listing's marks before
+    // another scan. Keep the on-disk scan and its preview receipts intact.
+    if let Some(first) = rows.iter().find(|r| r.source == "deleted-entry")
+        && let Ok(volume) = crate::card_volume::CardVolume::load(
+            case_dir,
+            Path::new(&first.image_path),
+            first.partition_offset,
+            stored(first.volume_key.as_deref()),
+        )
+    {
+        for row in &mut rows {
+            if row.source == "deleted-entry"
+                && row.partition_offset == volume.offset
+                && volume.holds(&row.image_path, row.volume_key.as_deref())
+                && let Some(inode) = &row.inode
+            {
+                row.id = volume.record_id(inode);
+            }
+        }
+    }
     let mut entries: Vec<_> = rows
         .into_iter()
         .map(|r| serde_json::to_value(r).expect("candidate"))
@@ -2854,8 +2919,12 @@ pub(crate) fn verify_preview(
             })
             .map(|entry| &entry.value)
     };
-    let matches = |entry: &serde_json::Value| {
-        (entry["image_path"] == row.image_path
+    let same_volume = |entry: &serde_json::Value| {
+        let read = stored(entry["volume_key"].as_str());
+        if let (Some(read), Some(searched)) = (read, stored(row.volume_key.as_deref())) {
+            return read == searched;
+        }
+        entry["image_path"] == row.image_path
             || entry["image_path"].as_str().is_some_and(|old| {
                 if old.starts_with(crate::card_recovery::CARD_PREFIX) {
                     return false;
@@ -2870,9 +2939,12 @@ pub(crate) fn verify_preview(
                 origin[0] == old
                     && origin[1] == row.partition_offset
                     && origin[2].is_string()
-                    && image_key(&row.image_path, row.partition_offset).as_deref()
+                    && image_key(Path::new(&row.image_path), row.partition_offset).as_deref()
                         == origin[2].as_str()
-            }))
+            })
+    };
+    let matches = |entry: &serde_json::Value| {
+        same_volume(entry)
             && entry["partition_offset"] == row.partition_offset
             && (entry["id"] == row.id
                 || entry["candidate_id"] == row.id
@@ -2884,17 +2956,76 @@ pub(crate) fn verify_preview(
     };
     if let Some(entry) = logged(target)
         && entry["sha256"] == crate::media_receipt::review_digest(target)?
-        && (matches(entry)
-            || (entry["event"] == "repair-video"
-                && logged(&target.with_extension("raw"))
-                    .is_some_and(|raw| matches(raw) && raw["sha256"] == entry["source_sha256"])))
+        && let Some(read) = [Some(entry), logged(&target.with_extension("raw"))]
+            .into_iter()
+            .flatten()
+            .find(|read| {
+                matches(read)
+                    && (*read == entry
+                        || entry["event"] == "repair-video"
+                            && read["sha256"] == entry["source_sha256"])
+            })
     {
-        return Ok(());
+        return compare_with_image(case_dir, row, read, target);
     }
     Err(format!(
         "{}: recovery source or output hash unverified",
         target.display()
     ))
+}
+
+/// The image of this scan may be another file than the one `read` was read
+/// from. Equal digests of the volume leave a difference in places they do
+/// not cover, such as sectors only one of the two could read.
+fn compare_with_image(
+    case_dir: &Path,
+    row: &RecoveryCandidate,
+    read: &serde_json::Value,
+    target: &Path,
+) -> Result<(), String> {
+    // Playback asks for every byte range; a file is compared once.
+    static COMPARED: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, [String; 2]>>> =
+        std::sync::LazyLock::new(Default::default);
+    let compared = || COMPARED.lock().unwrap_or_else(|e| e.into_inner());
+    let image = Path::new(&row.image_path);
+    // Not at hand (or a card): the record above is what there is.
+    let (Some(now), Some(file)) = (
+        crate::card_volume::image_stamp(image),
+        crate::media_receipt::stamp(target),
+    ) else {
+        return Ok(());
+    };
+    let stamps = [now, file];
+    if read["image_stamp"] == stamps[0] || compared().get(target) == Some(&stamps) {
+        return Ok(());
+    }
+    if crate::card_volume::settled(case_dir, image, row.partition_offset).is_some_and(|key| {
+        row.volume_key
+            .as_ref()
+            .is_some_and(|searched| *searched != key)
+    }) {
+        // Another image was saved over the one searched.
+        return Ok(());
+    }
+    let digest = crate::tsk::recorded_digest(image, read);
+    match digest {
+        Ok(digest) if read["sha256"] == digest => {
+            compared().insert(target.to_owned(), stamps);
+            Ok(())
+        }
+        Ok(_) => Err(format!(
+            "{}: differs from what {} holds at this place; move the file away to read it again",
+            target.display(),
+            image.display()
+        )),
+        Err(err) => {
+            eprintln!(
+                "warning: {}: not compared with the image: {err}",
+                target.display()
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Makes `path` exist when it is the preview path of a candidate of the
@@ -2933,6 +3064,14 @@ pub fn ensure_candidate(case_dir: &Path, path: &Path) -> Result<bool, String> {
     if target.is_file() {
         verify_preview(case_dir, candidate, &target)?;
         return Ok(true);
+    }
+    if candidate.volume_key.is_some() {
+        let image = Path::new(&candidate.image_path);
+        crate::card_volume::require_same(
+            image,
+            candidate.volume_key.as_deref(),
+            &crate::card_volume::present(case_dir, image, candidate.partition_offset),
+        )?;
     }
     let read = match candidate.source.as_str() {
         "deleted-entry" => read_deleted_entry(case_dir, candidate, &target),
@@ -3041,10 +3180,11 @@ pub(crate) fn publish_fat_entry(
     crate::tsk::append_tsk_audit(
         case_dir,
         &format!(
-            "{{\"schema_version\":1,\"event\":\"recover-fat-entry\",\"backend\":\"fat-native\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",\"partition_offset\":{},\"card_path\":\"{}\",\"byte_runs\":[{}],\"declared_size\":{},\"size_bytes\":{written},\"unreadable_bytes\":{unreadable},\"total_units\":{},\"overwritten_units\":{},\"grade\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\"}}",
+            "{{\"schema_version\":1,\"event\":\"recover-fat-entry\",\"backend\":\"fat-native\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",{},\"partition_offset\":{},\"card_path\":\"{}\",\"byte_runs\":[{}],\"declared_size\":{},\"size_bytes\":{written},\"unreadable_bytes\":{unreadable},\"total_units\":{},\"overwritten_units\":{},\"grade\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\"}}",
             now_unix()?,
             json_escape(&candidate.id),
             json_escape(&candidate.image_path),
+            source_fields(candidate),
             candidate.partition_offset,
             json_escape(candidate.card_path.as_deref().unwrap_or_default()),
             runs.join(","),
@@ -3063,7 +3203,15 @@ fn read_deleted_entry(
     target: &Path,
 ) -> Result<(), String> {
     let context = crate::tsk::RecoverContext::new(Path::new(&candidate.image_path), "icat")?;
-    let options = crate::tsk::TskRecoverOptions {
+    let options = deleted_entry_options(candidate, target);
+    crate::tsk::recover_candidate(case_dir, &context, &options, true, Some(candidate)).map(|_| ())
+}
+
+fn deleted_entry_options(
+    candidate: &RecoveryCandidate,
+    target: &Path,
+) -> crate::tsk::TskRecoverOptions {
+    crate::tsk::TskRecoverOptions {
         partition_offset: candidate.partition_offset,
         inode: candidate.inode.clone().unwrap_or_default(),
         output_path: Some(target.to_path_buf()),
@@ -3073,8 +3221,17 @@ fn read_deleted_entry(
         icat_bin: "icat".to_string(),
         timeout_secs: None,
         extract: false,
-    };
-    crate::tsk::recover_candidate(case_dir, &context, &options, true, Some(candidate)).map(|_| ())
+    }
+}
+
+/// What a read-out record says about the image it was read from.
+fn source_fields(candidate: &RecoveryCandidate) -> String {
+    let stamp = crate::card_volume::image_stamp(Path::new(&candidate.image_path));
+    format!(
+        "\"volume_key\":{},\"image_stamp\":{}",
+        crate::audit::optional_string(candidate.volume_key.as_deref()),
+        crate::audit::optional_string(stamp.as_deref())
+    )
 }
 
 /// Writes at most `limit` bytes after skipping `skip` (an unallocated
@@ -3445,10 +3602,11 @@ fn publish_region(
     crate::tsk::append_tsk_audit(
         case_dir,
         &format!(
-            "{{\"schema_version\":1,\"event\":\"recover-unallocated\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",\"partition_offset\":{},\"unit_bytes\":{},\"stream_offset\":{},\"image_offset\":{},\"unit_runs\":[{}],\"read_bytes\":{available},\"unreadable_bytes\":{unreadable},\"size_bytes\":{extent},\"signature\":\"{}\",\"boundary_note\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\",\"blkcat_version\":{}}}",
+            "{{\"schema_version\":1,\"event\":\"recover-unallocated\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",{},\"partition_offset\":{},\"unit_bytes\":{},\"stream_offset\":{},\"image_offset\":{},\"unit_runs\":[{}],\"read_bytes\":{available},\"unreadable_bytes\":{unreadable},\"size_bytes\":{extent},\"signature\":\"{}\",\"boundary_note\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\",\"blkcat_version\":{}}}",
             now_unix()?,
             json_escape(&candidate.id),
             json_escape(&candidate.image_path),
+            source_fields(candidate),
             candidate.partition_offset,
             span.unit,
             candidate.stream_offset.unwrap_or(0),

@@ -248,7 +248,8 @@ pub(crate) struct RawReimport {
 /// A background case job (UX-06) run under the busy lease.
 #[derive(Clone, Debug)]
 pub(crate) struct CaseJob {
-    /// Stable machine key: `recover-deleted` | `carve` | `audio-measure`.
+    /// Stable machine key: `recover-deleted` | `carve` | `audio-measure` |
+    /// `confirm-read-outs`.
     pub(crate) kind: &'static str,
     pub(crate) started_unix: u64,
     pub(crate) finished_unix: Option<u64>,

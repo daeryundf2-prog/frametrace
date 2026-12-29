@@ -541,6 +541,7 @@ fn recover_batch_output_choice_proves_the_source_before_skipping() {
         partition_offset: offset,
         inode: inode.to_string(),
         size_bytes: fs::metadata(path).unwrap().len(),
+        audit: serde_json::Value::Null,
     };
 
     // (a) case-insensitive host: /DCIM/Clip.MP4 (inode 10) is on disk; the

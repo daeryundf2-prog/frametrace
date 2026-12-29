@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "case_id": "FT-1798560592-68ab9539517911603ed15edc06bbe94d",
+  "title": "Untitled FrameTrace case",
+  "created_unix": 1798560592,
+  "tool_name": "frametrace",
+  "tool_version": "0.5.0",
+  "platform": "macos",
+  "operator": null,
+  "host": null,
+  "device_id": null,
+  "device_serial": null,
+  "write_protect": null,
+  "acquisition_tool": null,
+  "evidence_hash": null,
+  "notes": null
+}

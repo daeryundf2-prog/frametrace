@@ -599,6 +599,7 @@ fn matching_proxy_names(
                 Some((Path::new(v["output_path"].as_str()?).file_name()?, v))
             })
             .collect();
+        let read_outs = crate::read_out::ReadOuts::load(case_dir);
         let mut unverified = false;
         names.retain(|name| {
             let Some(event) = logs.get(std::ffi::OsStr::new(name)) else {
@@ -614,7 +615,13 @@ fn matching_proxy_names(
             };
             let source = Path::new(path);
             let row = hashes.get(source);
-            let expected = row.and_then(|r| r.sha256);
+            let expected = match read_outs.at(source) {
+                Some(crate::read_out::ReadOut::Foreign(_)) => return false,
+                Some(crate::read_out::ReadOut::Confirmed(sha256)) => Some(sha256.as_str()),
+                // Made of the file there now, or not: its own hash says.
+                Some(_) => None,
+                None => row.and_then(|r| r.sha256),
+            };
             if let Some(sha) = event["source_sha256"].as_str() {
                 if !sources.source_matches(source, expected, sha, event["source_stamp"].as_str()) {
                     return false;

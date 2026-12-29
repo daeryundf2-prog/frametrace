@@ -56,3 +56,84 @@ for (let i = 0; i < 30; i++) {
 }
 assert.equal(inspectionWarnings.length, 60);
 console.log("30 reopened case record checks passed");
+
+const sourceKey = "b".repeat(64);
+const scopedId = "fls:" + sourceKey + ":4";
+const origin = { image_path: "second.img", partition_offset: 2048 };
+const listing = [
+  { kind: "listing-origin", source_key: sourceKey, ...origin },
+  { inode: "4", record_id: scopedId, path: "clip.mp4", deleted: true, video_candidate: true }
+];
+const candidate = {
+  kind: "recovery-candidate", source: "deleted-entry", id: scopedId, inode: "4",
+  ...origin, card_path: "clip.mp4", preview_path: "artifacts/Recovery/Filesystem/4_clip.mp4"
+};
+for (const flsEntries of [listing, [...listing, candidate]]) {
+  const view = { ...ctx, scan: { videos: [] }, filesystemLog: [], validationLog: [],
+    DATA: { flsEntries, annotations: { marks: [
+      { record_id: "fls:4", status: "reviewed", note: "first" },
+      { record_id: scopedId, status: "important", note: "second" }
+    ] } }
+  };
+  vm.runInNewContext(script + "\nthis.result = {records, state};", view);
+  const candidates = view.result.records.filter(r => r.kind === "candidate");
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].id, scopedId);
+  assert.equal(view.result.state.notes[candidates[0].id], "second");
+  assert.equal(view.result.state.notes["fls:4"], "first");
+}
+
+// The file at the path of an image's video states facts only when it is shown
+// to be that video.
+{
+  const sha = "a".repeat(64), path = "/case/artifacts/extracted/clip.mp4";
+  const listed = { image_path: "second.img", partition_offset: 2048, inode: "4", card_path: "clip.mp4" };
+  const row = { id: "vid_1", source_path: path, hash_status: "skipped", size_bytes: 5, listed_source: listed };
+  const show = (read_outs, video = row) => {
+    const view = { ...ctx, scan: { videos: [video], read_outs },
+      filesystemLog: [{ event: "extract-inode", output_path: path, sha256: sha, trust: "sc" }],
+      validationLog: [{ target_path: path, target_sha256: sha, trust: "sc", validation_status: "ffprobe-confirmed", duration_seconds: 4 }],
+      DATA: { flsEntries: [], annotations: {}, audioLevels: { vid_1: { r: "sound" } }, deepfake: { vid_1: { frametrace_target_path: path, frametrace_target_sha256: sha } } } };
+    vm.runInNewContext(script + "\nthis.result = {recordById};", view);
+    return view.result.recordById.get("vid_1");
+  };
+  const own = show({ vid_1: { sha256: sha } });
+  assert.equal(own.sha256, sha);
+  assert.equal(own.duration, 4);
+  for (const video of [row, { ...row, sha256: sha, duration_seconds: 4, video_codec: "h264", ffprobe_ok: true }]) {
+    const other = show({ vid_1: { unconfirmed: "another image", foreign: true } }, video);
+    assert.equal(other.sha256, "-");
+    assert.equal(other.hashStatus, "unconfirmed");
+    assert.equal(other.duration, null);
+    assert.equal(other.validation, null);
+    assert.equal(other.dfl, null);
+    assert.equal(other.status, "candidate-unvalidated");
+    assert.match(other.note, /another image/);
+  }
+  // Read out by an older version: shown as before, without the hash.
+  const older = show({ vid_1: { unconfirmed: "older" } });
+  assert.equal(older.sha256, "-");
+  assert.equal(older.hashStatus, "unconfirmed");
+  assert.equal(older.duration, 4);
+  assert.equal(older.status, "ffprobe-confirmed");
+  assert.match(older.note, /older/);
+  assert.equal(older.stale, false);
+  assert.equal(show({ vid_1: { unconfirmed: "changed", stale: true } }).stale, true);
+  // Deleted finds and recovered inodes follow the same rule.
+  const find = { kind: "recovery-candidate", source: "deleted-entry", id: "fls:7", inode: "7", image_path: "second.img", partition_offset: 2048, card_path: "gone.mp4", name: "gone.mp4", preview_path: "artifacts/Recovery/Filesystem/7_gone.mp4" };
+  const gone = "/case/artifacts/Recovery/Filesystem/7_gone.mp4", loose = "/case/artifacts/recovered/filesystem/inode_8.bin";
+  const finds = read_outs => {
+    const view = { ...ctx, scan: { videos: [], read_outs }, validationLog: [],
+      filesystemLog: [[gone, "7", "fls:7"], [loose, "8", null]].map(([output_path, inode, candidate_id]) => ({ event: "recover-inode", output_path, inode, candidate_id, image_path: "second.img", partition_offset: 2048, sha256: sha, trust: "sc" })),
+      DATA: { caseDir: "/case", flsEntries: [find], annotations: {} } };
+    vm.runInNewContext(script + "\nthis.result = {recordById};", view);
+    return ["fls:7", "inode:2048:8"].map(id => view.result.recordById.get(id));
+  };
+  const says = { unconfirmed: "no image" };
+  for (const record of finds({ "fls:7": says, ["path:" + loose]: says })) {
+    assert.equal(record.sha256, "-");
+    assert.match(record.note, /no image/);
+  }
+  for (const record of finds({ "fls:7": { sha256: sha }, ["path:" + loose]: { sha256: sha } })) assert.equal(record.sha256, sha);
+  console.log("image read-out checks passed");
+}

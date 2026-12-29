@@ -139,7 +139,7 @@ function pairKeyOf(record) {
     .replace(/front|rear|interior|inside|전방|후방|후면|실내|내부/g, "")
     .replace(/[_\-. ][frib](?=$|[_\-. ])/g, "")
     .replace(/^[ _\-.]+|[ _\-.]+$/g, "");
-  return base ? JSON.stringify([record.imagePath || "", record.offset ?? "", dir, base]) : "";
+  return base ? JSON.stringify([record.volumeKey || record.imagePath || "", record.partitionOffset ?? record.offset ?? "", dir, base]) : "";
 }
 
 // PERF-06: pair key and channel code are derived from immutable record
@@ -226,10 +226,16 @@ function originalNameFor(record) {
   return record.name || "";
 }
 
+// The listed volume under any path it was inspected at (a moved image), but
+// not another card's image that was at that path before (its key differs).
+function ofListedVolume(image, offset, key) {
+  if (!image || !listingOrigin || offset !== listingOrigin.partition_offset) return false;
+  if (key && listingOrigin.volume_keys?.length) return listingOrigin.volume_keys.includes(key);
+  return (listingOrigin.image_paths || [listingOrigin.image_path]).includes(image);
+}
 function originalPathFor(record) {
   if (record.originalPath) return record.originalPath;
-  if (record.kind !== "filesystem" || !listingOrigin?.image_path ||
-      record.imagePath !== listingOrigin.image_path || record.offset !== listingOrigin.partition_offset) return "";
+  if (!["filesystem", "video"].includes(record.kind) || !ofListedVolume(record.imagePath, record.offset, record.volumeKey)) return "";
   return listedNames.get(String(record.inode)) || "";
 }
 
@@ -294,7 +300,17 @@ function normalizePath(value) {
 // file:/// URL or a 404 against the server's cwd.
 const caseDirPath = String(DATA.caseDir || "").replace(/[\\\/]+$/, "");
 const caseDirName = caseDirPath.split(/[\\\/]/).filter(Boolean).pop() || "";
+// A case opened on macOS or Linux: BS is a character of a name there.
+const caseDirPosix = caseDirPath.startsWith("/") && !caseDirPath.startsWith("//");
 function absolutizeArtifactPath(path) {
+  if (caseDirPosix || !caseDirPath && String(path || "").startsWith("/")) {
+    const text = String(path || "");
+    if (!text || /^(?:\/|[A-Za-z]:[\\\/]|\\\\)/.test(text)) return text;
+    if (caseDirName && (text === caseDirName || text.startsWith(caseDirName + "/"))) {
+      return caseDirPath.slice(0, caseDirPath.length - caseDirName.length) + text;
+    }
+    return caseDirPath + "/" + text;
+  }
   const norm = String(path || "").split("/").join(BS);
   if (!norm) return norm;
   // Already absolute: "C:\…", "\\?\C:\…", or UNC "\\host\share".
@@ -909,8 +925,12 @@ function rawProbe(video) {
 function pictureSpan(video) {
   const probe = rawProbe(video);
   const streams = Array.isArray(probe?.streams) ? probe.streams : [];
-  const track = streams.find(s => s?.codec_type === "video" && !s.disposition?.attached_pic);
-  if (!track) return video.ffprobe_ok && (streams.length || (video.audio_codec && !video.video_codec)) ? false : null;
+  const tracks = streams.filter(s => s?.codec_type === "video" && !Number(s.disposition?.attached_pic));
+  if (!tracks.length) return video.ffprobe_ok && streams.length ? false : null;
+  const spans = tracks.map(track => trackSpan(probe, track));
+  return spans.length === 1 ? spans[0] : spans;
+}
+function trackSpan(probe, track) {
   const offset = track.start_time != null && probe.format?.start_time != null
     ? Number(track.start_time) - Number(probe.format.start_time) : NaN;
   const start = Number.isFinite(offset) ? offset : 0;
@@ -919,7 +939,7 @@ function pictureSpan(video) {
   const tag = /^(\d+):(\d\d):(\d\d(?:\.\d+)?)$/.exec(track.tags?.DURATION || "");
   const end = [start + Number(track.duration),
     tag ? tag[1] * 3600 + tag[2] * 60 + Number(tag[3]) - Number(probe.format?.start_time || 0) : NaN,
-    streams.length === 1 ? Number(probe.format?.duration) : NaN].find(at => Number.isFinite(at) && at > start) ?? null;
+    probe.streams.length === 1 ? Number(probe.format?.duration) : NaN].find(at => Number.isFinite(at) && at > start) ?? null;
   return { start: Math.max(0, start), end, guessed: !Number.isFinite(offset) || end === null };
 }
 function streamRate(video, key) {
@@ -1068,7 +1088,7 @@ const audioLevelsError = DATA.audioLevelsError ? String(DATA.audioLevelsError) :
 function audioInfoFor(record) {
   const codec = String(record.audioCodec || "").toLowerCase();
   const hasTrack = !!codec && codec !== "none" && codec !== "-";
-  const level = Object.prototype.hasOwnProperty.call(audioLevels, record.id) ? audioLevels[record.id] : null;
+  const level = !record.foreign && Object.prototype.hasOwnProperty.call(audioLevels, record.id) ? audioLevels[record.id] : null;
   const r = level && typeof level === "object" ? String(level.r || "") : "";
   // R8 (track I P1/P2): `sc: true` = measured on a PC without audit keys —
   // the level is shown, labelled "자기 일관성만(인증 아님)"; `pc: "<key id>"`
@@ -1220,7 +1240,9 @@ function recoveryRecord(row) {
   const path = absolutizeArtifactPath(row.preview_path);
   const key = normalizePath(path);
   const read = recoveryReadByKey.get(recoveryKey(key)) || null;
-  const validation = boundValidation(path, read?.sha256);
+  const checked = read && scan.read_outs?.[row.id];
+  const unconfirmed = checked && !checked.sha256 ? checked.unconfirmed || "-" : "";
+  const validation = checked?.foreign ? null : boundValidation(path, read?.sha256);
   const st = recordStatusOf(read, validation, untrustedValidationsByPath.get(key), "candidate-unvalidated");
   const entry = isDeletedEntry(row);
   return {
@@ -1237,13 +1259,20 @@ function recoveryRecord(row) {
     statusTrust: st.trust,
     statusNewer: !!st.newer,
     statusNote: st.note || "",
-    sha256: validation?.target_sha256 || read?.sha256 || "-",
+    sha256: unconfirmed ? "-" : checked?.sha256 || validation?.target_sha256 || read?.sha256 || "-",
+    hashStatus: unconfirmed ? "unconfirmed" : "",
+    unconfirmed,
+    foreign: !!checked?.foreign,
+    stale: !!checked?.stale,
     duration: validation?.duration_seconds ?? null,
     codec: validation?.video_codec || "-",
     container: "",
     probeOk: undefined,
     size: read && Number.isFinite(read.size_bytes) ? read.size_bytes : row.size_bytes,
-    note: [row.note || "-"].concat(read && read.event === "repair-video" && Array.isArray(read.notes) ? read.notes : []).join(" · "),
+    note: (unconfirmed ? [t("rec.unconfirmed") + " — " + unconfirmed] : []).concat(row.note || "-").concat(read && read.event === "repair-video" && Array.isArray(read.notes) ? read.notes : []).join(" · "),
+    imagePath: row.image_path,
+    volumeKey: row.volume_key || undefined,
+    partitionOffset: row.partition_offset,
     offset: row.image_offset,
     inode: row.inode || undefined,
     originalPath: entry ? row.card_path || "" : "",
@@ -1296,20 +1325,31 @@ function repairedRecord(item) {
   };
 }
 const repairLog = filesystemLog.filter(item => item && item.event === "repair-video" && item.output_path && !recoveryPreviewKeys.has(recoveryKey(item.output_path)));
-const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null && listingOrigin?.image_path && row.image_path === listingOrigin.image_path && row.partition_offset === listingOrigin.partition_offset).map(row => String(row.inode)));
+const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null && ofListedVolume(row.image_path, row.partition_offset, row.volume_key)).map(row => String(row.inode)));
 
 const records = [
   ...videos.map(video => {
     // A display spelling of a non-Unicode name may name a different file.
     const rawName = !!video.source_path_raw_hex;
-    const knownHash = video.sha256 || (!rawName && extractedShaByKey.get(normalizePath(video.source_path)));
-    const validation = rawName ? null : boundValidation(video.source_path, knownHash, video);
-    const needsCheck = !validation && validationsByPath.has(normalizePath(video.source_path));
-    const st = recordStatusOf(null, validation, untrustedValidationsByPath.get(normalizePath(video.source_path)), !needsCheck && video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
+    // The file at an image video's path counts only when it is that video.
+    const read = scan.read_outs?.[video.id];
+    // One that is not confirmed is shown, without a hash.
+    const unconfirmed = read && !read.sha256 ? read.unconfirmed || "-" : "";
+    const foreign = !!read?.foreign;
+    if (unconfirmed) video = { ...video, sha256: null, hash_status: "unconfirmed" };
+    if (foreign) video = { ...video, ffprobe: null, ffprobe_ok: null, duration_seconds: null, video_codec: null, audio_codec: null };
+    const knownHash = read?.sha256 || video.sha256 || (!rawName && !video.listed_source && !unconfirmed && extractedShaByKey.get(normalizePath(video.source_path)));
+    const validation = rawName || foreign ? null : boundValidation(video.source_path, knownHash, video);
+    const needsCheck = !foreign && !validation && validationsByPath.has(normalizePath(video.source_path));
+    const st = recordStatusOf(null, validation, foreign ? null : untrustedValidationsByPath.get(normalizePath(video.source_path)), !needsCheck && video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
     return {
       id: video.id,
       kind: "video",
-      name: video.relative_path || video.id,
+      name: video.listed_source?.card_path || video.relative_path || video.id,
+      originalPath: video.listed_source?.card_path || "",
+      imagePath: video.listed_source?.image_path,
+      volumeKey: video.listed_source?.volume_key || undefined,
+      offset: video.listed_source?.partition_offset,
       path: rawName ? "" : video.source_path,
       fileUrl: rawName ? "" : video.file_url,
       rawName,
@@ -1320,7 +1360,7 @@ const records = [
       statusNewer: !!st.newer,
       statusNote: st.note || "",
       sha256: knownHash || "-",
-      hashStatus: video.hash_status,
+      hashStatus: read?.sha256 ? "complete" : video.hash_status,
       duration: validation?.duration_seconds ?? video.duration_seconds,
       codec: validation?.video_codec || video.video_codec || "-",
       audioCodec: validation?.ffprobe_ok ? validation.audio_codec || "" : video.audio_codec || "",
@@ -1328,17 +1368,20 @@ const records = [
       container: video.format_name || "",
       probeOk: validation?.ffprobe_ok ?? video.ffprobe_ok,
       size: video.size_bytes,
-      note: needsCheck ? "현재 파일과 검증 해시가 일치하지 않습니다. 재검증 필요" : validation?.validation_note || video.source_profile?.recommended_action || "-",
+      unconfirmed,
+      foreign,
+      stale: !!read?.stale,
+      note: unconfirmed ? t("rec.unconfirmed") + " — " + unconfirmed : needsCheck ? "현재 파일과 검증 해시가 일치하지 않습니다. 재검증 필요" : validation?.validation_note || video.source_profile?.recommended_action || "-",
       indexStatus: video.index_status || "active",
       modifiedUnix: video.modified_unix,
-      inode: video.inode,
+      inode: video.listed_source?.inode ?? video.inode,
       fps: videoFps(video),
       pictureSpan: pictureSpan(video),
       sourceStart: Number(rawProbe(video)?.format?.start_time),
       tickRate: streamRate(video, "r_frame_rate"),
       serverProxy: serverProxyOf(video),
       validation,
-      validationFlags: validationFlagsByPath.get(normalizePath(video.source_path)) || []
+      validationFlags: validationFlagsByPath.get(normalizePath(foreign ? "" : video.source_path)) || []
     };
   }),
   ...carveLog.map(item => {
@@ -1385,7 +1428,10 @@ const records = [
     .map(entry => {
       const inode = entry.inode != null ? String(entry.inode) : "";
       return {
-        id: `fls:${listingOrigin?.source_key ? listingOrigin.source_key + ":" : ""}${inode || entry.raw_line || "unknown"}`,
+        imagePath: listingOrigin?.image_path,
+        volumeKey: listingOrigin?.volume_keys?.[0],
+        partitionOffset: listingOrigin?.partition_offset,
+        id: entry.record_id || `fls:${listingOrigin?.source_key ? listingOrigin.source_key + ":" : ""}${inode || entry.raw_line || "unknown"}`,
         kind: "candidate",
         name: entry.path || entry.raw_line || `inode ${inode}`,
         path: "",
@@ -1408,8 +1454,9 @@ const records = [
       };
     }),
   ...recoveredFilesystemLog.map(item => {
-
-    const validation = boundValidation(item.output_path, item.sha256);
+    const checked = scan.read_outs?.["path:" + item.output_path];
+    const unconfirmed = checked && !checked.sha256 ? checked.unconfirmed || "-" : "";
+    const validation = checked?.foreign ? null : boundValidation(item.output_path, item.sha256);
     const st = recordStatusOf(item, validation, untrustedValidationsByPath.get(normalizePath(item.output_path)), item.validation_status || "candidate-unvalidated");
     return {
       id: item.candidate_id || `inode:${item.partition_offset ?? 0}:${item.inode || item.output_path}`,
@@ -1423,18 +1470,23 @@ const records = [
       statusTrust: st.trust,
       statusNewer: !!st.newer,
       statusNote: st.note || "",
-      sha256: validation?.target_sha256 || item.sha256 || "-",
+      sha256: unconfirmed ? "-" : checked?.sha256 || validation?.target_sha256 || item.sha256 || "-",
+      hashStatus: unconfirmed ? "unconfirmed" : "",
+      unconfirmed,
+      foreign: !!checked?.foreign,
+    stale: !!checked?.stale,
       duration: validation?.duration_seconds,
       codec: validation?.video_codec || "-",
       ext: extOfPath(item.output_path),
       container: "",
       probeOk: undefined,
       size: item.size_bytes,
-      note: validation?.validation_note || "Recovered inode output; validate before final reporting.",
+      note: unconfirmed ? t("rec.unconfirmed") + " — " + unconfirmed : validation?.validation_note || "Recovered inode output; validate before final reporting.",
       offset: item.partition_offset,
       inode: item.inode,
       originalPath: item.original_path || item.card_path || "",
       imagePath: item.image_path,
+      volumeKey: item.volume_key || undefined,
       warnings: Array.isArray(item.warnings) ? item.warnings : [],
       indexStatus: "active",
       serverProxy: serverProxyOf(item),
@@ -1581,7 +1633,7 @@ records.forEach(record => {
   record.thumb = DATA.thumbs?.[record.id] || null;
   // Artifact filenames sanitize record ids (inode:<off>:<ino> →
   // inode_<off>_<ino>) — mirror the same mapping for the lookup.
-  const report = DATA.deepfake?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
+  const report = record.foreign ? null : DATA.deepfake?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
   const historical = report?.frametrace_legacy === true && report.frametrace_target_sha256 == null;
   record.dfl = report && report.frametrace_target_path === record.path &&
     (historical || (/^[0-9a-f]{64}$/i.test(report.frametrace_target_sha256 || "") &&

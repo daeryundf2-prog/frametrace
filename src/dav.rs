@@ -408,8 +408,8 @@ pub fn refuse_mixed_channels(source: &Path, purpose: &str) -> Result<(), String>
 /// so memory stays bounded by one 64 KiB copy buffer regardless of the
 /// file's frame count. A walk error mid-file fails the extraction and
 /// removes the partial ES output — it is never returned as a short
-/// "successful" stream. A named `channel` is the split of a multi-camera
-/// recording, whose damage the caller reports: it keeps the frames before.
+/// "successful" stream. A named channel keeps intact frames up to the
+/// damage, which the caller reports separately.
 pub fn extract_video_es(
     dav_path: &Path,
     es_output: &Path,
@@ -501,6 +501,19 @@ pub fn remux_dav_to_mp4(
     channel: Option<u16>,
     timeout_secs: Option<u64>,
 ) -> Result<&'static str, String> {
+    remux_with_fallback(dav_path, mp4_output, channel, None, timeout_secs)
+}
+
+/// A split forces ES. A damaged single-camera recording can still keep
+/// audio via the native demuxer, with the observed channel pinned only if
+/// the fallback is needed. The caller reports the incomplete walk.
+pub(crate) fn remux_with_fallback(
+    dav_path: &Path,
+    mp4_output: &Path,
+    channel: Option<u16>,
+    fallback: Option<u16>,
+    timeout_secs: Option<u64>,
+) -> Result<&'static str, String> {
     if channel.is_some() {
         remux_through_es(dav_path, mp4_output, channel, timeout_secs)?;
         return Ok("es-extract-remux");
@@ -525,7 +538,7 @@ pub fn remux_dav_to_mp4(
     let native_err = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let _ = std::fs::remove_file(mp4_output);
 
-    remux_through_es(dav_path, mp4_output, None, timeout_secs).map_err(|err| {
+    remux_through_es(dav_path, mp4_output, fallback, timeout_secs).map_err(|err| {
         format!("ffmpeg native demux failed ({native_err}); ES remux also failed: {err}")
     })?;
     Ok("es-extract-remux")

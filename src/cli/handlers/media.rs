@@ -36,15 +36,20 @@ fn export_dav_inner(
     output: Option<PathBuf>,
     timeout_secs: Option<u64>,
 ) -> Result<(), String> {
-    export_dav_with(case_dir, dav_file, output, &|dav, mp4, channel| {
-        crate::dav::remux_dav_to_mp4(dav, mp4, channel, timeout_secs)
-    })
+    export_dav_with(
+        case_dir,
+        dav_file,
+        output,
+        &|dav, mp4, channel, fallback| {
+            crate::dav::remux_with_fallback(dav, mp4, channel, fallback, timeout_secs)
+        },
+    )
 }
 
 /// The DAV remux step `export_dav_with` runs (ffmpeg in production,
-/// injected by tests): source, output, and the one channel to keep
-/// (`None` = the whole single-camera file).
-type DavRemux<'a> = &'a dyn Fn(&Path, &Path, Option<u16>) -> Result<&'static str, String>;
+/// injected by tests): source, output, split channel and fallback channel.
+type DavRemux<'a> =
+    &'a dyn Fn(&Path, &Path, Option<u16>, Option<u16>) -> Result<&'static str, String>;
 
 /// `x.mp4` → `x-ch1.mp4`.
 fn channel_output_path(path: &Path, channel: u16) -> PathBuf {
@@ -112,6 +117,11 @@ fn export_dav_with(
     } else {
         Vec::new()
     };
+    let fallback = if split.is_empty() && frame_count_error.is_some() {
+        seen.first_video_channel
+    } else {
+        None
+    };
     let summary = frame_count_error.is_none().then_some(seen);
     let targets: Vec<(Option<u16>, PathBuf)> = if split.is_empty() {
         let path = output.unwrap_or_else(|| {
@@ -166,13 +176,25 @@ fn export_dav_with(
     // removes what this export already wrote.
     let mut made: Vec<(Option<u16>, PathBuf, &'static str, String)> = Vec::new();
     for (channel, path) in targets {
-        let produced = remux(dav_file, &path, channel)
+        let produced = remux(dav_file, &path, channel, fallback)
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&path);
             })
             .and_then(|method| Ok((method, audit::digest_file(&path)?)));
         match produced {
-            Ok((method, sha256)) => made.push((channel, path, method, sha256)),
+            Ok((method, sha256)) => {
+                let exported = if method == "es-extract-remux" {
+                    channel.or(fallback)
+                } else {
+                    channel
+                };
+                if fallback.is_some() && exported.is_some() {
+                    print_result_warning(
+                        "녹화가 손상되어 손상 지점 앞의 영상만 담았습니다. 소리는 포함되지 않습니다.",
+                    );
+                }
+                made.push((exported, path, method, sha256));
+            }
             Err(err) => {
                 let _ = std::fs::remove_file(&path);
                 for (_, done, _, _) in &made {
@@ -232,7 +254,7 @@ fn decoded_frames(output: &Path) -> Option<u64> {
 }
 
 /// Logs (and prints) one MP4 of an export-dav run. `split_channel`: the
-/// file holds that channel alone of a multi-camera recording.
+/// file holds this channel alone, up to any reported damage.
 #[allow(clippy::too_many_arguments)]
 fn log_dav_export(
     case_dir: &Path,
@@ -260,6 +282,7 @@ fn log_dav_export(
         "decoded video frames in the first output video stream"
     };
     let channel_note = match (split_channel, method, summary) {
+        (Some(_), _, None) => "observed channel up to damage, audio not carried",
         (Some(_), _, _) => {
             "one MP4 per DHAV channel, only this channel exported, audio not carried"
         }
@@ -707,6 +730,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&case);
     }
 
+    #[test]
+    fn partial_header_preserves_the_observed_channel_and_its_timing() {
+        let case = crate::util::unique_dir(&std::env::temp_dir().join("dav-prefix"));
+        std::fs::create_dir_all(case.join("artifacts/clips")).unwrap();
+        let dav = case.join("cut.dav");
+        let out = case.join("artifacts/clips/cut.mp4");
+        let mut bytes = Vec::new();
+        for i in 0..4 {
+            bytes.extend(dhav_frame(7, i, 0, i as u16 * 100, b"frame"));
+        }
+        bytes.extend_from_slice(b"DHA");
+        std::fs::write(&dav, bytes).unwrap();
+        export_dav_with(&case, &dav, Some(out), &|input, path, split, fallback| {
+            assert_eq!((split, fallback), (None, Some(7)));
+            let (_, count, channel) = crate::dav::extract_video_es(input, path, fallback)?;
+            assert_eq!((count, channel), (4, Some(7)));
+            Ok("es-extract-remux")
+        })
+        .unwrap();
+        let log =
+            crate::audit::read_lane_rows(&case.join("artifacts/clips/export-log.jsonl")).unwrap();
+        let row = &log.usable().next_back().unwrap().value;
+        assert_eq!(row["channel"], 7);
+        assert_eq!(row["es_frame_rate"]["fps"], 10.0);
+        assert!(row["video_frames"].is_null());
+        assert!(row["frame_count_error"].is_string());
+        std::fs::remove_dir_all(case).unwrap();
+    }
+
     /// R5-P4: a DAV whose frames cannot all be walked is still exported by
     /// ffmpeg's demuxer; the counts are logged as unknown (null) with the
     /// reason — never as 0, and never as a refused export.
@@ -723,7 +775,11 @@ mod tests {
             crate::dav::summarize_frames(&dav).is_err(),
             "fixture must break the walk"
         );
-        let remux = |_: &Path, mp4: &Path, _: Option<u16>| -> Result<&'static str, String> {
+        let remux = |_: &Path,
+                     mp4: &Path,
+                     _: Option<u16>,
+                     _: Option<u16>|
+         -> Result<&'static str, String> {
             std::fs::write(mp4, b"mp4 bytes").map_err(|e| e.to_string())?;
             Ok("ffmpeg-dhav-demux")
         };
