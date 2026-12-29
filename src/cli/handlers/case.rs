@@ -371,6 +371,7 @@ pub fn make_review(case_dir: &Path, redact_paths: bool, build_proxies: bool) -> 
             format!("failed to read {}: {err}", index_path.display())
         }
     })?;
+    crate::read_out::settle(case_dir, false);
     let manifest_path = case_dir.join("case.json");
     let manifest_json = read_to_string(&manifest_path)
         .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
@@ -803,6 +804,7 @@ pub fn make_report(
             format!("failed to read {}: {err}", index_path.display())
         }
     })?;
+    crate::read_out::settle(case_dir, true);
     let anomaly_scan = crate::anomaly::scan_case(case_dir, rehash)?;
     println!(
         "anomaly scan: {} candidate finding(s) (hash mode: {})",
@@ -1726,11 +1728,8 @@ fn build_unplayable_proxies(
         let event = item.get("event").and_then(|v| v.as_str());
         // Merge review M2: an `extract-inode` output is a live file the
         // scan indexed — the indexed queue above already covers it.
-        let is_recover = !matches!(
-            event,
-            Some(crate::tsk::EXTRACT_EVENT | crate::read_out::CONFIRM_EVENT)
-        ) && (event == Some(crate::tsk::RECOVER_EVENT)
-            || item.get("output_path").is_some());
+        let is_recover = event != Some(crate::tsk::EXTRACT_EVENT)
+            && (event == Some(crate::tsk::RECOVER_EVENT) || item.get("output_path").is_some());
         let Some(path) = item.get("output_path").and_then(|v| v.as_str()) else {
             continue;
         };

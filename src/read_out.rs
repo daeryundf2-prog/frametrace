@@ -1,43 +1,56 @@
-//! Whether the file at an image video's path was read out of that video's
-//! own image.
+//! Which hash a file read out of an image has on the pages, in the report,
+//! in a sign-off and in the lists: the one way for it.
 //!
-//! An index row of a video that lives in an image names a path; anything can
-//! lie there, also what an earlier build read out of another image of the
-//! card. Hash, length, codec, pictures and checks of the file belong to the
-//! row only when its read-out record names the row's volume and file, and
-//! the image, when it is at hand, holds the same bytes. Every reader that
-//! would join the two by path asks here.
+//! What was read out lies at a path; what it is said to be is a file of an
+//! image: this image, this name, size and inode. Every earlier rule inferred
+//! the second from the first (same path, same card digest, an extraction
+//! record, an earlier verdict on the images) and was wrong when two cards
+//! were nearly the same. So nothing is inferred here:
 //!
-//! A record of an older version does not name the volume. Such a file is
-//! shown and played as before; only its hash and what a report says of it
-//! wait until [`confirm`] has compared it with the image.
+//! **A hash is stated only when the bytes the image holds for this name,
+//! size and inode were read and equal the bytes of the file, and neither
+//! the image, since it was indexed, nor the file has changed. No image, no
+//! hash.**
+//!
+//! [`compare`] does that and logs a `compare-read-out` entry; [`ReadOuts`]
+//! only looks for one that fits. A report compares what has none first
+//! ([`settle`]); where the file system does not show every change it
+//! compares again.
+//!
+//! What is not confirmed is still shown and played, with its reason. Only
+//! what was made of a file known to be another one is left out.
 
-use crate::card_volume::Identified;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ReadOut {
-    /// SHA-256 of the row's own bytes.
+    /// SHA-256 of what the image holds and of the file, which are equal.
     Confirmed(String),
-    /// Why the file, or its record, is not shown to be the row's.
+    /// The file is not the one that was compared any more; SHA-256 of what
+    /// the image holds.
+    Changed(String),
+    /// Why nothing can be said.
     Unconfirmed(String),
-    /// Why the file is known not to be the row's.
+    /// Why the file is not what the image holds.
     Foreign(String),
 }
+
+const CHANGED: &str = "이미지와 견준 뒤 꺼낸 파일이 바뀜";
 
 impl ReadOut {
     pub(crate) fn sha256(&self) -> Option<&str> {
         match self {
             Self::Confirmed(sha256) => Some(sha256),
-            Self::Unconfirmed(_) | Self::Foreign(_) => None,
+            _ => None,
         }
     }
 
     fn why(&self) -> Option<&str> {
         match self {
             Self::Confirmed(_) => None,
+            Self::Changed(_) => Some(CHANGED),
             Self::Unconfirmed(why) | Self::Foreign(why) => Some(why),
         }
     }
@@ -46,22 +59,420 @@ impl ReadOut {
 /// `hash_status` of such a row on the pages.
 const UNCONFIRMED: &str = "unconfirmed";
 
-/// The videos of images whose file was read out, by index id and by path. A
-/// row without an answer lives in no image or was not read out yet.
+/// Audit event of one comparison.
+const COMPARE_EVENT: &str = "compare-read-out";
+const EQUAL: &str = "equal";
+const DIFFERS: &str = "differs";
+/// Not equal, and the image may be the wrong one as well as the file.
+const REPLACED: &str = "image-replaced";
+/// The image has no such file now.
+const NOT_LISTED: &str = "not-listed";
+
+/// A file of the case and what it is said to be.
+struct Claim {
+    ids: Vec<String>,
+    image: String,
+    offset: u64,
+    path: PathBuf,
+    /// The image file the record was made from.
+    made_of: MadeOf,
+    what: What,
+}
+
+enum MadeOf {
+    /// Its stamp when it was listed or searched.
+    Stamp(String),
+    /// By a version without stamps, which the image is older than, or not.
+    Older { changed: bool },
+    /// The read-out itself is the record.
+    ReadOut,
+}
+
+enum What {
+    /// A listed file of the image: a row of the index.
+    Live {
+        inode: String,
+        /// The name the image gives it; rows of older versions only have the
+        /// path it was read out to.
+        name: Option<String>,
+        relative: String,
+        size: Option<u64>,
+        volume: Option<String>,
+        own_sha256: Option<String>,
+    },
+    /// A deleted or free-space find, as its read-out recorded it.
+    Find {
+        record: serde_json::Value,
+        /// The playable file made of the read-out.
+        rebuilt: Option<serde_json::Value>,
+    },
+}
+
+impl Claim {
+    /// What is compared, apart from the image: an entry of another subject
+    /// says nothing about this claim.
+    fn subject(&self) -> serde_json::Value {
+        match &self.what {
+            What::Live {
+                inode,
+                name,
+                relative,
+                size,
+                ..
+            } => serde_json::json!({
+                "inode": inode, "size": size, "name": name.as_ref().unwrap_or(relative),
+            }),
+            What::Find { record, rebuilt } => {
+                let mut subject = serde_json::json!({
+                    "event": record["event"], "name": find_name(record),
+                    "read_sha256": record["sha256"],
+                });
+                for place in ["inode", "byte_runs", "unit_runs", "stream_offset"] {
+                    if !record[place].is_null() {
+                        subject[place] = record[place].clone();
+                    }
+                }
+                if let Some(rebuilt) = rebuilt {
+                    subject["rebuilt_sha256"] = rebuilt["sha256"].clone();
+                }
+                subject
+            }
+        }
+    }
+
+    /// Why the image is not the one the record was made from.
+    fn stale(&self, stamp: &str) -> Option<String> {
+        let changed = match &self.made_of {
+            MadeOf::Stamp(made_of) => made_of != stamp,
+            MadeOf::Older { changed } => *changed,
+            MadeOf::ReadOut => false,
+        };
+        changed.then(|| {
+            format!(
+                "색인한 뒤 이미지가 바뀜({}) — 이미지를 다시 검사하고 색인하세요",
+                self.image
+            )
+        })
+    }
+
+    fn native(&self) -> bool {
+        match &self.what {
+            What::Live { inode, .. } => crate::native_image::is_native_inode(inode),
+            What::Find { record, .. } => {
+                record["event"] == "recover-fat-entry"
+                    || record["inode"]
+                        .as_str()
+                        .is_some_and(crate::native_image::is_native_inode)
+            }
+        }
+    }
+}
+
+fn find_name(record: &serde_json::Value) -> Option<&str> {
+    // The name of a free-space find is a guess about who wrote there.
+    if record["event"] == "recover-unallocated" {
+        return None;
+    }
+    ["original_path", "card_path"]
+        .iter()
+        .find_map(|field| record[*field].as_str())
+        .filter(|name| !name.is_empty())
+}
+
+fn key(path: &Path) -> String {
+    crate::lazy_extract::path_key(&crate::util::strip_windows_extended_prefix(path))
+}
+
+fn image_name(image: &str) -> String {
+    crate::scan::source_key(Path::new(image))
+}
+
+type Records = HashMap<String, serde_json::Value>;
+
+/// The lane as this module needs it: the last read-out of each path, and the
+/// comparisons.
+struct Lane {
+    reads: Records,
+    /// By the path of the file, oldest first.
+    compared: HashMap<String, Vec<serde_json::Value>>,
+}
+
+impl Lane {
+    fn load(root: &Path) -> Self {
+        let mut lane = Self {
+            reads: HashMap::new(),
+            compared: HashMap::new(),
+        };
+        let Ok(rows) =
+            crate::audit::read_lane_rows_cached(&root.join("evidence/logs/tsk-audit.jsonl"))
+        else {
+            return lane;
+        };
+        for row in rows.usable().map(|row| &row.value) {
+            match row["event"].as_str() {
+                Some(COMPARE_EVENT) => {
+                    if let Some(path) = row["file_path"].as_str() {
+                        let at = lane.compared.entry(key(Path::new(path))).or_default();
+                        at.push(row.clone());
+                    }
+                }
+                Some(
+                    "extract-inode"
+                    | "recover-inode"
+                    | "recover-fat-entry"
+                    | "recover-unallocated"
+                    | "repair-video",
+                ) => {
+                    if let Some(path) = row["output_path"].as_str() {
+                        let path = crate::util::resolve_case_artifact_path(root, path);
+                        lane.reads.insert(key(&path), row.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        lane
+    }
+
+    /// The comparisons of this file with this image.
+    fn compared<'a>(
+        &'a self,
+        claim: &'a Claim,
+    ) -> impl DoubleEndedIterator<Item = &'a serde_json::Value> {
+        let name = image_name(&claim.image);
+        self.compared
+            .get(&key(&claim.path))
+            .into_iter()
+            .flatten()
+            .filter(move |entry| {
+                entry["partition_offset"] == claim.offset
+                    && entry["image_path"].as_str().map(image_name).as_deref() == Some(&name)
+            })
+    }
+}
+
+/// Everything in the case that is said to be a file of an image.
+fn claims(root: &Path, lane: &Lane) -> Vec<Claim> {
+    let mut claims = Vec::new();
+    let mut taken = HashSet::new();
+    let mut older = HashMap::new();
+    let mut made_of = |stamp: &serde_json::Value, image: &str, offset: u64| {
+        if let Some(stamp) = stamp.as_str() {
+            return MadeOf::Stamp(stamp.to_owned());
+        }
+        let changed = *older.entry((image.to_owned(), offset)).or_insert_with(|| {
+            crate::card_volume::changed_since_old_inspection(root, Path::new(image), offset)
+        });
+        MadeOf::Older { changed }
+    };
+    let (rows, _) = crate::scan::index_values(root).unwrap_or_default();
+    for row in &rows {
+        let owner = &row["listed_source"];
+        let (Some(id), Some(path)) = (row["id"].as_str(), crate::model::record_os_path(row)) else {
+            continue;
+        };
+        if !owner.is_object() {
+            continue;
+        }
+        taken.insert(key(&path));
+        let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+        let image = text(&owner["image_path"]).unwrap_or_default();
+        let offset = owner["partition_offset"].as_u64().unwrap_or(0);
+        claims.push(Claim {
+            ids: vec![id.to_owned()],
+            made_of: made_of(&owner["image_stamp"], &image, offset),
+            image,
+            offset,
+            path,
+            what: What::Live {
+                inode: text(&owner["inode"]).unwrap_or_default(),
+                name: text(&owner["card_path"]).filter(|name| !name.is_empty()),
+                relative: text(&row["relative_path"]).unwrap_or_default(),
+                size: row["size_bytes"].as_u64().filter(|size| *size > 0),
+                volume: crate::volume_identity::stored(owner["volume_key"].as_str()),
+                own_sha256: text(&row["sha256"]),
+            },
+        });
+    }
+    let find = |path: &Path| {
+        let last = lane.reads.get(&key(path))?;
+        if last["event"] != "repair-video" {
+            return Some((last.clone(), None));
+        }
+        let raw = lane.reads.get(&key(&path.with_extension("raw")))?;
+        (raw["sha256"].is_string() && raw["sha256"] == last["source_sha256"])
+            .then(|| (raw.clone(), Some(last.clone())))
+    };
+    let candidates = crate::recovery_scan::viewer_candidates(root);
+    for row in &candidates {
+        let (Some(id), Some(image), Some(preview)) = (
+            row["id"].as_str(),
+            row["image_path"].as_str(),
+            row["preview_path"].as_str(),
+        ) else {
+            continue;
+        };
+        let path = root.join(preview);
+        // A card was read while it was plugged in; it is no image.
+        if image.starts_with(crate::card_recovery::CARD_PREFIX) || !taken.insert(key(&path)) {
+            continue;
+        }
+        let Some((record, rebuilt)) = find(&path) else {
+            continue;
+        };
+        let mut ids = vec![id.to_owned()];
+        ids.extend(
+            ["id", "candidate_id"]
+                .iter()
+                .filter_map(|field| record[*field].as_str())
+                .filter(|other| *other != id)
+                .map(str::to_owned),
+        );
+        claims.push(Claim {
+            ids,
+            image: image.to_owned(),
+            offset: row["partition_offset"].as_u64().unwrap_or(0),
+            path,
+            made_of: made_of(
+                &row["image_stamp"],
+                image,
+                row["partition_offset"].as_u64().unwrap_or(0),
+            ),
+            what: What::Find { record, rebuilt },
+        });
+    }
+    let mut others: Vec<_> = lane.reads.iter().collect();
+    others.sort_by_key(|(at, _)| *at);
+    for (at, record) in others {
+        let (Some(image), Some(path)) = (
+            record["image_path"].as_str(),
+            record["output_path"].as_str(),
+        ) else {
+            continue;
+        };
+        if matches!(
+            record["event"].as_str(),
+            Some("extract-inode" | "repair-video")
+        ) || image.starts_with(crate::card_recovery::CARD_PREFIX)
+            || taken.contains(at)
+        {
+            continue;
+        }
+        claims.push(Claim {
+            ids: (record["event"] == "recover-inode")
+                .then(|| crate::tsk::recovered_record_id(record))
+                .into_iter()
+                .collect(),
+            image: image.to_owned(),
+            offset: record["partition_offset"].as_u64().unwrap_or(0),
+            path: crate::util::resolve_case_artifact_path(root, path),
+            made_of: MadeOf::ReadOut,
+            what: What::Find {
+                record: record.clone(),
+                rebuilt: None,
+            },
+        });
+    }
+    claims
+}
+
+/// The state of a claim, and whether a comparison has answered it for the
+/// image and the file as they are.
+fn state_of(claim: &Claim, lane: &Lane, image: Option<&str>) -> Option<(ReadOut, bool)> {
+    let file = crate::card_volume::file_stamp(&claim.path).map(|(stamp, _)| stamp);
+    let unconfirmed = |why: String| Some((ReadOut::Unconfirmed(why), false));
+    if file.is_none() {
+        // Not read out yet, or gone.
+        return match &claim.what {
+            What::Live {
+                own_sha256: None, ..
+            } => None,
+            _ => unconfirmed("꺼낸 파일이 없음".into()),
+        };
+    }
+    let Some(image) = image else {
+        return unconfirmed(format!("이미지가 제자리에 없음({})", claim.image));
+    };
+    if let Some(why) = claim.stale(image) {
+        return Some((ReadOut::Unconfirmed(why), true));
+    }
+    let (subject, path) = (claim.subject(), key(&claim.path));
+    let entry = lane
+        .compared(claim)
+        .rev()
+        .find(|entry| entry["image_stamp"] == image && entry["subject"] == subject);
+    let same_file = entry.is_some_and(|entry| entry["file_stamp"].as_str() == file.as_deref());
+    if let Some(entry) = entry {
+        let sha256 = entry["sha256"].as_str().map(str::to_owned);
+        match (entry["result"].as_str(), sha256) {
+            (Some(EQUAL), Some(sha256)) => {
+                let own = match &claim.what {
+                    What::Live { own_sha256, .. } => own_sha256.as_ref(),
+                    What::Find { .. } => None,
+                };
+                let same = same_file && own.is_none_or(|own| own.eq_ignore_ascii_case(&sha256));
+                return Some(if same {
+                    (ReadOut::Confirmed(sha256), true)
+                } else {
+                    (ReadOut::Changed(sha256), same_file)
+                });
+            }
+            (Some(result), _) if same_file => {
+                let why = entry["why"].as_str().unwrap_or("-").to_owned();
+                return Some(match result {
+                    DIFFERS => (ReadOut::Foreign(why), true),
+                    _ => (ReadOut::Unconfirmed(why), true),
+                });
+            }
+            _ => {}
+        }
+    }
+    // Not compared yet. What its extraction wrote down can still show that
+    // the file is another one's.
+    if let What::Live {
+        inode,
+        name,
+        volume: Some(volume),
+        ..
+    } = &claim.what
+        && let Some(record) = lane.reads.get(&path)
+        && let Some(read) = crate::volume_identity::stored(record["volume_key"].as_str())
+        && (read != *volume
+            || record["partition_offset"] != claim.offset
+            || record["inode"] != inode.as_str()
+                && record["original_path"].as_str() != name.as_deref())
+    {
+        let why = format!(
+            "이 자리의 파일은 다른 이미지에서 꺼낸 것({})",
+            record["image_path"].as_str().unwrap_or("-")
+        );
+        return Some((ReadOut::Foreign(why), false));
+    }
+    unconfirmed("이미지의 원본과 아직 견주지 않음".into())
+}
+
+/// The files read out of images, by record id and by path. A record without
+/// an answer is of no image or was not read out yet.
 #[derive(Default)]
 pub(crate) struct ReadOuts {
-    by_id: HashMap<String, ReadOut>,
-    ids: HashMap<String, String>,
+    states: Vec<ReadOut>,
+    ids: HashMap<String, usize>,
+    paths: HashMap<String, usize>,
+    /// Case paths of finds as the lane spells them, for the pages.
+    spelled: Vec<(String, usize)>,
+    /// Hashes that were confirmed for a record at any time.
+    proven: HashSet<(String, String)>,
     images: Vec<String>,
+    files: Vec<PathBuf>,
 }
 
 impl ReadOuts {
-    pub(crate) fn of(&self, id: &str) -> Option<&ReadOut> {
-        self.by_id.get(id)
+    fn of(&self, id: &str) -> Option<&ReadOut> {
+        self.ids.get(id).map(|at| &self.states[*at])
     }
 
     pub(crate) fn at(&self, path: &Path) -> Option<&ReadOut> {
-        self.of(self.ids.get(&key(path))?)
+        self.paths.get(&key(path)).map(|at| &self.states[*at])
     }
 
     #[cfg(test)]
@@ -69,9 +480,34 @@ impl ReadOuts {
         self.of(id)?.sha256()
     }
 
-    /// Whether what was made of the file at the row's path is another's.
+    /// Whether what was made of the file at the record's path is another's.
     pub(crate) fn foreign(&self, id: &str) -> bool {
         matches!(self.of(id), Some(ReadOut::Foreign(_)))
+    }
+
+    /// The hash of a record, given the one the record itself has.
+    pub(crate) fn hash_of(&self, id: &str, own: Option<String>) -> Option<String> {
+        match self.of(id) {
+            Some(state) => state.sha256().map(str::to_owned),
+            None => own,
+        }
+    }
+
+    /// What the file of a record should hash to: also when it does not any
+    /// more, which a re-hash is to find.
+    pub(crate) fn expected(&self, id: &str, own: Option<String>) -> Option<String> {
+        match self.of(id) {
+            Some(ReadOut::Confirmed(sha256) | ReadOut::Changed(sha256)) => Some(sha256.clone()),
+            Some(_) => None,
+            None => own,
+        }
+    }
+
+    /// Whether this hash was confirmed for the record once. It says nothing
+    /// about the image now: a sealed package is checked without it.
+    pub(crate) fn was_confirmed(&self, id: &str, sha256: &str) -> bool {
+        self.proven
+            .contains(&(id.to_owned(), sha256.to_ascii_lowercase()))
     }
 
     /// The index as the pages show it: rows with the hash of their own file,
@@ -109,229 +545,460 @@ impl ReadOuts {
         index["read_outs"] = self.to_json();
     }
 
-    /// `{id: {"sha256": …} | {"unconfirmed": <why>, "foreign": …}}` for the
-    /// pages.
+    /// `{<id> or "path:<output path>": {"sha256": …} | {"unconfirmed": <why>,
+    /// "foreign": …}}` for the pages.
     pub(crate) fn to_json(&self) -> serde_json::Value {
-        self.by_id
+        let json = |state: &ReadOut| match state {
+            ReadOut::Confirmed(sha256) => serde_json::json!({ "sha256": sha256 }),
+            ReadOut::Foreign(why) => serde_json::json!({ "unconfirmed": why, "foreign": true }),
+            other => serde_json::json!({ "unconfirmed": other.why() }),
+        };
+        let ids = self.ids.iter().map(|(id, at)| (id.clone(), *at));
+        let paths = self
+            .spelled
             .iter()
-            .map(|(id, state)| {
-                let state = match state {
-                    ReadOut::Confirmed(sha256) => serde_json::json!({ "sha256": sha256 }),
-                    ReadOut::Unconfirmed(why) => serde_json::json!({ "unconfirmed": why }),
-                    ReadOut::Foreign(why) => {
-                        serde_json::json!({ "unconfirmed": why, "foreign": true })
-                    }
-                };
-                (id.clone(), state)
-            })
+            .map(|(path, at)| (format!("path:{path}"), *at));
+        ids.chain(paths)
+            .map(|(name, at)| (name, json(&self.states[at])))
             .collect::<serde_json::Map<_, _>>()
             .into()
     }
 
-    /// The hash of an index row, given the one the row itself has.
-    pub(crate) fn hash_of(&self, id: &str, own: Option<String>) -> Option<String> {
-        match self.of(id) {
-            Some(state) => state.sha256().map(str::to_owned),
-            None => own,
-        }
-    }
-
-    /// Of a case or a package. Read again only when the index, the audit
-    /// lane or an image file has changed.
+    /// Of a case or a package. Looks up only; read again when the index, the
+    /// lanes, an image or a file has changed.
     pub(crate) fn load(root: &Path) -> Arc<Self> {
-        type Known = HashMap<std::path::PathBuf, (String, Arc<ReadOuts>)>;
+        type Known = HashMap<PathBuf, (String, Arc<ReadOuts>)>;
         static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
         let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-        let state_of = |images: &[String]| {
+        let state_of = |read: &Self| {
             let file = |rel: &str| crate::media_receipt::stamp(&root.join(rel));
-            let images: Vec<_> = images
+            let images: Vec<_> = read
+                .images
                 .iter()
                 .map(|image| crate::card_volume::known_image_stamp(Path::new(image)))
                 .collect();
-            format!(
-                "{:?}{:?}{images:?}",
+            let files: Vec<_> = read
+                .files
+                .iter()
+                .map(|file| crate::card_volume::file_stamp(file))
+                .collect();
+            let scan = crate::recovery_scan::newest_named(root, "recovery-candidates-", ".jsonl");
+            let state = format!(
+                "{:?}{:?}{scan:?}{images:?}{files:?}",
                 file("db/videos.jsonl"),
                 file("evidence/logs/tsk-audit.jsonl")
-            )
+            );
+            crate::sha256::digest_bytes(state.as_bytes())
         };
         let before = known().get(root).cloned();
         if let Some((state, read)) = before
-            && state == state_of(&read.images)
+            && state == state_of(&read)
         {
             return read;
         }
         let read = Arc::new(Self::read(root));
-        let state = state_of(&read.images);
+        let state = state_of(&read);
         known().insert(root.to_owned(), (state, read.clone()));
         read
     }
 
     fn read(root: &Path) -> Self {
+        let lane = Lane::load(root);
         let mut out = Self::default();
-        let Ok((rows, _)) = crate::scan::index_values(root) else {
-            return out;
-        };
-        let rows: Vec<_> = rows
-            .iter()
-            .filter(|row| row["listed_source"].is_object())
-            .collect();
-        if rows.is_empty() {
-            return out;
-        }
-        let records: HashMap<String, serde_json::Value> =
-            crate::cli::handlers::forensic::inode_output_records(root)
-                .into_iter()
-                .map(|record| (key(&record.output_path), record.audit))
-                .collect();
-        let identified = Identified::load(root);
-        for row in rows {
-            let (Some(id), Some(path)) = (row["id"].as_str(), crate::model::record_os_path(row))
-            else {
+        let mut stamps: HashMap<String, Option<String>> = HashMap::new();
+        for claim in claims(root, &lane) {
+            let stamp = stamps.entry(claim.image.clone()).or_insert_with(|| {
+                out.images.push(claim.image.clone());
+                crate::card_volume::known_image_stamp(Path::new(&claim.image))
+            });
+            let Some((state, _)) = state_of(&claim, &lane, stamp.as_deref()) else {
                 continue;
             };
-            let owner = &row["listed_source"];
-            if let Some(image) = owner["image_path"].as_str()
-                && !out.images.iter().any(|known| known == image)
-            {
-                out.images.push(image.to_owned());
+            out.files.push(claim.path.clone());
+            let at = out.states.len();
+            out.states.push(state);
+            out.paths.insert(key(&claim.path), at);
+            if let What::Find { record, rebuilt } = &claim.what {
+                let spelled = [Some(record), rebuilt.as_ref()].into_iter().flatten();
+                out.spelled.extend(
+                    spelled
+                        .filter_map(|record| record["output_path"].as_str())
+                        .map(|path| (path.to_owned(), at)),
+                );
+            } else {
+                let read = lane.reads.get(&key(&claim.path));
+                let logged = read.and_then(|record| record["output_path"].as_str());
+                out.spelled.extend(logged.map(|path| (path.to_owned(), at)));
             }
-            let place = key(&path);
-            let state = match records.get(&place) {
-                Some(record) => match belongs(root, owner, record, &identified) {
-                    Ok(sha256) if row["sha256"].as_str().is_none_or(|own| own == sha256) => {
-                        ReadOut::Confirmed(sha256)
-                    }
-                    Ok(_) => ReadOut::Unconfirmed("이미지에서 꺼낸 뒤 파일이 바뀜".into()),
-                    Err(state) => state,
-                },
-                None if path.is_file() || row["sha256"].is_string() => {
-                    ReadOut::Unconfirmed("이미지에서 꺼낸 기록이 없음".into())
+            out.spelled
+                .push((crate::audit::path_string(&claim.path), at));
+            let subject = claim.subject();
+            let compared = lane.compared.get(&key(&claim.path));
+            for entry in compared.into_iter().flatten() {
+                if entry["result"] == EQUAL
+                    && entry["subject"] == subject
+                    && let Some(sha256) = entry["sha256"].as_str()
+                {
+                    out.proven.extend(
+                        claim
+                            .ids
+                            .iter()
+                            .map(|id| (id.clone(), sha256.to_ascii_lowercase())),
+                    );
                 }
-                None => continue,
-            };
-            out.ids.insert(place, id.to_owned());
-            out.by_id.insert(id.to_owned(), state);
+            }
+            out.ids.extend(claim.ids.into_iter().map(|id| (id, at)));
         }
         out
     }
 }
 
-fn key(path: &Path) -> String {
-    crate::lazy_extract::path_key(&crate::util::strip_windows_extended_prefix(path))
+struct Outcome {
+    result: &'static str,
+    sha256: Option<String>,
+    file_stamp: String,
+    why: String,
 }
 
-/// The hash of a read-out when it is of the listed file.
-fn belongs(
-    root: &Path,
-    owner: &serde_json::Value,
-    record: &serde_json::Value,
-    identified: &Identified,
-) -> Result<String, ReadOut> {
-    let unconfirmed = |why: &str| ReadOut::Unconfirmed(why.to_owned());
-    let volume =
-        |row: &serde_json::Value| crate::volume_identity::stored(row["volume_key"].as_str());
-    let Some(read) = volume(record) else {
-        return Err(unconfirmed(
-            "이전 판의 기록이라 어느 카드에서 꺼냈는지 적혀 있지 않음",
-        ));
-    };
-    let same_volume = match volume(owner) {
-        Some(volume) => volume == read,
-        // The row of an older version names its image only.
-        None => match (record["image_path"].as_str(), owner["image_path"].as_str()) {
-            (Some(a), Some(b)) => {
-                crate::scan::source_key(Path::new(a)) == crate::scan::source_key(Path::new(b))
-            }
-            _ => false,
-        },
-    };
-    let same_file = record["inode"] == owner["inode"]
-        || record["original_path"].is_string() && record["original_path"] == owner["card_path"];
-    if !same_volume || record["partition_offset"] != owner["partition_offset"] || !same_file {
-        return Err(ReadOut::Foreign(format!(
-            "이 자리의 파일은 다른 이미지에서 꺼낸 것({})",
-            record["image_path"].as_str().unwrap_or("-")
-        )));
-    }
-    let volume = read;
-    let sha256 = record["sha256"]
-        .as_str()
-        .ok_or_else(|| unconfirmed("꺼낸 기록에 해시가 없음"))?;
-    let (Some(image), Some(offset)) = (
-        owner["image_path"].as_str().map(Path::new),
-        owner["partition_offset"].as_u64(),
-    ) else {
-        return Err(unconfirmed("색인에 이미지 경로가 없음"));
-    };
-    // Detached: the record is what there is.
-    let Some(now) = crate::card_volume::known_image_stamp(image) else {
-        return Ok(sha256.to_owned());
-    };
-    let then = record["image_stamp"].as_str();
-    let verified = |stamp| identified.verified(offset, &volume, stamp);
-    if then == Some(&now)
-        || verified(then) && verified(Some(&now))
-        || identified.compared(offset, &volume, &now, sha256)
-    {
-        return Ok(sha256.to_owned());
-    }
-    // Another card's image was saved over it: detached as well.
-    if crate::card_volume::settled(root, image, offset).is_some_and(|key| key != volume) {
-        return Ok(sha256.to_owned());
-    }
-    match crate::tsk::recorded_digest(image, record) {
-        Ok(digest) if digest == sha256 => Ok(digest),
-        Ok(_) => Err(ReadOut::Foreign(format!(
-            "꺼낸 파일이 이미지({})의 내용과 다름",
-            image.display()
-        ))),
-        Err(err) => Err(unconfirmed(&format!("이미지와 비교하지 못함: {err}"))),
-    }
-}
-
-/// Audit event of a file that was found to hold what the image holds: the
-/// read-out record its extraction would write today.
-pub(crate) const CONFIRM_EVENT: &str = "confirm-read-out";
-
-/// A file at `path` equal to what `image` (`present`) holds for `inode`.
-/// `record` is what is known about its extraction.
-pub(crate) fn log_confirmed(
+/// Reads what the image holds for the claim, and the file, now.
+fn compare_one(
     case: &Path,
-    record: Option<&serde_json::Value>,
-    owner: &serde_json::Value,
-    present: &crate::card_volume::Present,
-    path: &Path,
-    sha256: &str,
-) -> Result<(), String> {
-    let mut event = record
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({"inode": owner["inode"], "skip_sparse_holes": true}));
-    for field in [
-        "previous_entry_sha256",
-        "entry_sha256",
-        "entry_hmac_sha256",
-        "entry_hmac_key_id",
-    ] {
-        event.as_object_mut().expect("an object").remove(field);
+    claim: &Claim,
+    listing: &Result<Vec<crate::tsk::ListedNow>, String>,
+) -> Result<Outcome, String> {
+    let image = Path::new(&claim.image);
+    let stamp = || {
+        crate::card_volume::file_stamp(&claim.path)
+            .map(|(stamp, _)| stamp)
+            .ok_or("꺼낸 파일이 없음")
+    };
+    let file_stamp = stamp()?;
+    let outcome = |result, sha256, why: String| {
+        Ok(Outcome {
+            result,
+            sha256,
+            file_stamp: file_stamp.clone(),
+            why,
+        })
+    };
+    let not_listed = || {
+        outcome(
+            NOT_LISTED,
+            None,
+            format!(
+                "지금 이미지({})에 이 이름·크기·번호의 파일이 없음 — 이미지를 다시 검사하십시오",
+                image.display()
+            ),
+        )
+    };
+    let compared = |err| format!("이미지와 견주지 못함: {err}");
+    let listed = || listing.as_ref().map_err(|err| compared(err.clone()));
+    let held = match &claim.what {
+        What::Live {
+            inode,
+            name,
+            relative,
+            size,
+            ..
+        } => {
+            let named = |file: &crate::tsk::ListedNow| match name {
+                Some(name) => file.path == *name,
+                None => {
+                    let relative = Path::new(relative);
+                    crate::lazy_extract::extracted_relative_path(&file.path) == relative
+                        || crate::lazy_extract::legacy_extracted_relative_path(&file.path)
+                            == relative
+                }
+            };
+            let Some(file) = listed()?.iter().find(|file| {
+                !file.deleted
+                    && file.inode == *inode
+                    && named(file)
+                    && size.is_none_or(|size| file.size.is_none_or(|now| now == size))
+            }) else {
+                return not_listed();
+            };
+            if crate::native_image::is_native_inode(inode) {
+                crate::tsk::runs_digest(image, &file.runs, u64::MAX)
+            } else {
+                crate::tsk::inode_digest(
+                    image,
+                    &crate::tsk::TskRecoverOptions {
+                        partition_offset: claim.offset,
+                        inode: inode.clone(),
+                        output_path: None,
+                        recover_deleted: false,
+                        include_slack: false,
+                        skip_sparse_holes: true,
+                        icat_bin: "icat".to_owned(),
+                        timeout_secs: None,
+                        extract: true,
+                    },
+                )
+            }
+        }
+        What::Find { record, .. } => {
+            if let Some(name) = find_name(record) {
+                let bare = |name: &str| name.trim_end_matches(" (deleted)").to_owned();
+                let size = record["declared_size"].as_u64();
+                let inode = record["inode"].as_str();
+                if !listed()?.iter().any(|file| {
+                    bare(&file.path) == bare(name)
+                        && inode.is_none_or(|inode| inode == file.inode)
+                        && size.is_none_or(|size| file.size == Some(size))
+                }) {
+                    return not_listed();
+                }
+            }
+            crate::tsk::recorded_digest(image, record)
+        }
     }
-    let size = std::fs::metadata(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    event["schema_version"] = 1.into();
-    event["event"] = CONFIRM_EVENT.into();
-    event["confirmed_unix"] = crate::util::now_unix()?.into();
-    event["image_path"] = owner["image_path"].clone();
-    event["partition_offset"] = owner["partition_offset"].clone();
-    if owner["card_path"].is_string() {
-        event["original_path"] = owner["card_path"].clone();
+    .map_err(compared)?;
+    let file = crate::audit::digest_file(&claim.path)?;
+    if stamp()? != file_stamp {
+        return Err("견주는 동안 꺼낸 파일이 바뀜".into());
     }
-    event["output_path"] = crate::audit::path_string(
-        &crate::util::canonicalize_display(path).unwrap_or_else(|_| path.to_owned()),
+    let equal = match &claim.what {
+        What::Find {
+            record,
+            rebuilt: Some(rebuilt),
+        } => record["sha256"] == held && rebuilt["sha256"] == file,
+        _ => held == file,
+    };
+    if equal {
+        return outcome(EQUAL, Some(file), String::new());
+    }
+    let volume = match &claim.what {
+        What::Live { volume, .. } => volume.clone(),
+        What::Find { record, .. } => crate::volume_identity::stored(record["volume_key"].as_str()),
+    };
+    // Another card's image may have been saved over the one it was read from.
+    if volume.is_none()
+        || crate::card_volume::settled(case, image, claim.offset)
+            .is_some_and(|now| volume.as_ref() != Some(&now))
+    {
+        return outcome(
+            REPLACED,
+            None,
+            format!(
+                "꺼낸 파일이 지금 이미지({})의 내용과 다름 — 이미지를 다시 검사하십시오",
+                image.display()
+            ),
+        );
+    }
+    outcome(
+        DIFFERS,
+        None,
+        format!("꺼낸 파일이 이미지({})의 내용과 다름", image.display()),
     )
-    .into();
-    event["size_bytes"] = size.len().into();
-    event["sha256"] = sha256.into();
-    event["volume_key"] = present.key.clone().into();
-    event["image_stamp"] = present.stamp.clone().into();
-    crate::tsk::append_tsk_audit(case, &event.to_string())
+}
+
+/// Compares `claims` with their images and logs each answer. What could not
+/// be read is returned with the reason.
+fn compare(
+    case: &Path,
+    mut claims: Vec<Claim>,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Vec<(Claim, Result<&'static str, String>)> {
+    let place = |claim: &Claim| (claim.image.clone(), claim.offset, claim.native());
+    claims.sort_by_key(&place);
+    let total = claims.len();
+    let lane = Lane::load(case);
+    let mut done = Vec::with_capacity(total);
+    let mut rest = claims.into_iter().peekable();
+    while let Some(first) = rest.next() {
+        let at = place(&first);
+        let mut group = vec![first];
+        while let Some(next) = rest.next_if(|claim| place(claim) == at) {
+            group.push(next);
+        }
+        let image = Path::new(&at.0);
+        let Some((stamp, _)) = crate::card_volume::image_stamp_now(image) else {
+            done.extend(group.into_iter().map(|claim| {
+                let why = format!("이미지가 제자리에 없음({})", claim.image);
+                (claim, Err(why))
+            }));
+            progress(done.len(), total);
+            continue;
+        };
+        let listing = if at.2 {
+            crate::native_image::list_now(image, at.1)
+        } else {
+            crate::tsk::list_now(image, at.1)
+        };
+        let mut outcomes = Vec::with_capacity(group.len());
+        for claim in &group {
+            progress(done.len() + outcomes.len(), total);
+            outcomes.push(match claim.stale(&stamp) {
+                Some(why) => Err(why),
+                None => compare_one(case, claim, &listing),
+            });
+        }
+        // All of it was read from one and the same image.
+        let still = crate::card_volume::image_stamp_now(image).map(|(stamp, _)| stamp);
+        for (claim, outcome) in group.into_iter().zip(outcomes) {
+            let result = if still.as_ref() == Some(&stamp) {
+                outcome.and_then(|outcome| log(case, &lane, &claim, &stamp, &outcome))
+            } else {
+                Err("견주는 동안 이미지가 바뀜".into())
+            };
+            done.push((claim, result));
+        }
+        progress(done.len(), total);
+    }
+    done
+}
+
+fn log(
+    case: &Path,
+    lane: &Lane,
+    claim: &Claim,
+    image_stamp: &str,
+    outcome: &Outcome,
+) -> Result<&'static str, String> {
+    let mut entry = serde_json::json!({
+        "schema_version": 1,
+        "event": COMPARE_EVENT,
+        "compared_unix": crate::util::now_unix()?,
+        "record_id": claim.ids.first(),
+        "image_path": claim.image,
+        "image_stamp": image_stamp,
+        "partition_offset": claim.offset,
+        "subject": claim.subject(),
+        "file_path": crate::audit::path_string(&claim.path),
+        "file_stamp": outcome.file_stamp,
+        "result": outcome.result,
+        "sha256": outcome.sha256,
+    });
+    if !outcome.why.is_empty() {
+        entry["why"] = outcome.why.as_str().into();
+    }
+    // The same answer again is no news.
+    let known = lane
+        .compared(claim)
+        .rev()
+        .find(|old| old["subject"] == entry["subject"]);
+    if known.is_none_or(|old| {
+        ["image_stamp", "file_stamp", "result", "sha256"]
+            .iter()
+            .any(|field| old[*field] != entry[*field])
+    }) {
+        crate::tsk::append_tsk_audit(case, &entry.to_string())?;
+    }
+    Ok(outcome.result)
+}
+
+/// The claims a comparison has not answered for the image and the file as
+/// they are; with `strict` also those where a change might not show.
+fn open_claims(case: &Path, strict: bool) -> Vec<Claim> {
+    let lane = Lane::load(case);
+    let mut stamps = HashMap::new();
+    claims(case, &lane)
+        .into_iter()
+        .filter(|claim| {
+            let image = Path::new(&claim.image);
+            let stamp: &Option<(String, bool)> = stamps
+                .entry(claim.image.clone())
+                .or_insert_with(|| crate::card_volume::image_stamp_now(image));
+            let Some((stamp, strong)) = stamp else {
+                return false;
+            };
+            let weak = strict
+                && !(*strong
+                    && crate::card_volume::file_stamp(&claim.path)
+                        .is_some_and(|(_, strong)| strong));
+            state_of(claim, &lane, Some(stamp)).is_some_and(|(state, answered)| {
+                claim.path.is_file()
+                    && claim.stale(stamp).is_none()
+                    && (weak || !answered && state.sha256().is_none())
+            })
+        })
+        .collect()
+}
+
+/// Before a page or list states hashes: compares what no comparison has
+/// answered yet. `strict` for a report.
+pub(crate) fn settle(case: &Path, strict: bool) {
+    let open = open_claims(case, strict);
+    if open.is_empty() {
+        return;
+    }
+    let mut job = Progress::new(case);
+    let done = compare(case, open, &mut |done, total| job.show(done, total));
+    job.finish();
+    let equal = done
+        .iter()
+        .filter(|(_, result)| *result == Ok(EQUAL))
+        .count();
+    println!(
+        "read-outs compared with their images: {} ({equal} equal)",
+        done.len()
+    );
+    for (claim, result) in done {
+        if let Err(err) = result {
+            eprintln!("warning: {}: {err}", claim.path.display());
+        }
+    }
+}
+
+/// Off the caller's thread, after `path` was read out: its hash is then
+/// known when the page asks again.
+pub(crate) fn compare_in_background(case: &Path, path: &Path) {
+    let (case, path) = (case.to_owned(), key(path));
+    let _ = std::thread::Builder::new()
+        .name("ft-compare-read-out".into())
+        .spawn(move || {
+            let open: Vec<_> = open_claims(&case, false)
+                .into_iter()
+                .filter(|claim| key(&claim.path) == path)
+                .collect();
+            compare(&case, open, &mut |_, _| {});
+        });
+}
+
+/// A job once it takes a while.
+struct Progress<'a> {
+    case: &'a Path,
+    shown: std::time::Instant,
+    job: Option<Option<String>>,
+    total: usize,
+}
+
+impl<'a> Progress<'a> {
+    fn new(case: &'a Path) -> Self {
+        Self {
+            case,
+            shown: std::time::Instant::now(),
+            job: None,
+            total: 0,
+        }
+    }
+
+    fn show(&mut self, done: usize, total: usize) {
+        use crate::case_db;
+        self.total = total;
+        if self.shown.elapsed() < std::time::Duration::from_secs(2) {
+            return;
+        }
+        self.shown = std::time::Instant::now();
+        println!("comparing read-outs with their images: {done} of {total}");
+        let job = self.job.get_or_insert_with(|| {
+            let total = Some(total as u64);
+            case_db::start_job(self.case, "compare-read-outs", self.case, total, "{}")
+                .ok()
+                .map(|job| job.job_id)
+        });
+        if let Some(job) = job {
+            let _ = case_db::report_job_progress(self.case, job, Some(total as u64), done as u64);
+        }
+    }
+
+    fn finish(self) {
+        if let Some(Some(job)) = self.job {
+            let done = "compare-read-outs completed";
+            let _ = crate::case_db::complete_job(self.case, &job, self.total as u64, done);
+        }
+    }
 }
 
 /// What [`confirm`] did, by record id.
@@ -344,143 +1011,112 @@ pub(crate) struct Confirmation {
     pub left: Vec<(String, String)>,
 }
 
-/// Compares the files that are not confirmed with their images: all of the
-/// case, or those of `ids`.
+/// On request: compares everything that is not confirmed, all of the case or
+/// `ids`, and reads a video again whose file is another's.
 pub(crate) fn confirm(
     case: &Path,
     ids: &[String],
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Confirmation, String> {
-    let read_outs = ReadOuts::load(case);
-    let (rows, _) = crate::scan::index_values(case)?;
-    let open: Vec<_> = rows
-        .iter()
-        .filter_map(|row| {
-            let id = row["id"].as_str()?;
-            read_outs.of(id)?.why()?;
-            (ids.is_empty() || ids.iter().any(|wanted| wanted == id)).then_some((id, row))
-        })
-        .collect();
-    let records: HashMap<String, serde_json::Value> =
-        crate::cli::handlers::forensic::inode_output_records(case)
+    let open = |only: Option<&HashSet<String>>| -> Vec<Claim> {
+        let lane = Lane::load(case);
+        claims(case, &lane)
             .into_iter()
-            .map(|record| (key(&record.output_path), record.audit))
-            .collect();
-    let mut images: HashMap<(String, u64), Image> = HashMap::new();
+            .filter(|claim| {
+                let stamp = crate::card_volume::image_stamp(Path::new(&claim.image));
+                state_of(claim, &lane, stamp.as_deref())
+                    .is_some_and(|(state, _)| state.sha256().is_none())
+                    && (ids.is_empty() || claim.ids.iter().any(|id| ids.contains(id)))
+                    && only.is_none_or(|only| claim.ids.iter().any(|id| only.contains(id)))
+            })
+            .collect()
+    };
     let mut done = Confirmation::default();
-    for (at, (id, row)) in open.iter().enumerate() {
-        progress(at, open.len());
-        let id = (*id).to_owned();
-        match confirm_one(case, row, &records, &mut images) {
-            Ok(false) => done.confirmed.push(id),
-            Ok(true) => done.read_again.push(id),
-            Err(why) => done.left.push((id, why)),
+    let name = |claim: &Claim| {
+        claim
+            .ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| claim.path.display().to_string())
+    };
+    let mut again = HashSet::new();
+    let (missing, present): (Vec<_>, Vec<_>) = open(None)
+        .into_iter()
+        .partition(|claim| !claim.path.is_file());
+    for claim in missing {
+        match crate::lazy_extract::ensure_materialized(case, &claim.path) {
+            Ok(true) => {
+                again.insert(name(&claim));
+            }
+            Ok(false) => done.left.push((name(&claim), "꺼낸 파일이 없음".into())),
+            Err(err) => done.left.push((name(&claim), err)),
         }
     }
-    progress(open.len(), open.len());
+    for (claim, result) in compare(case, present, progress) {
+        let id = name(&claim);
+        match result {
+            Ok(EQUAL) => done.confirmed.push(id),
+            Ok(DIFFERS) if matches!(claim.what, What::Live { .. }) => {
+                match read_again(case, &claim) {
+                    Ok(()) => {
+                        again.insert(id);
+                    }
+                    Err(err) => done.left.push((id, err)),
+                }
+            }
+            Ok(_) => {
+                let lane = Lane::load(case);
+                let stamp = crate::card_volume::image_stamp(Path::new(&claim.image));
+                let state = state_of(&claim, &lane, stamp.as_deref());
+                let why = state.and_then(|(state, _)| state.why().map(str::to_owned));
+                done.left.push((id, why.unwrap_or_default()));
+            }
+            Err(err) => done.left.push((id, err)),
+        }
+    }
+    if !again.is_empty() {
+        for (claim, result) in compare(case, open(Some(&again)), &mut |_, _| {}) {
+            match result {
+                Ok(EQUAL) => done.read_again.push(name(&claim)),
+                Ok(other) => done.left.push((name(&claim), other.to_owned())),
+                Err(err) => done.left.push((name(&claim), err)),
+            }
+        }
+    }
     Ok(done)
 }
 
-struct Image {
-    context: crate::tsk::RecoverContext,
-    present: crate::card_volume::Present,
-}
-
-/// `Ok(true)` when the video had to be read again.
-fn confirm_one(
-    case: &Path,
-    row: &serde_json::Value,
-    records: &HashMap<String, serde_json::Value>,
-    images: &mut HashMap<(String, u64), Image>,
-) -> Result<bool, String> {
-    let owner = &row["listed_source"];
-    let path = crate::model::record_os_path(row).ok_or("색인에 파일 경로가 없음")?;
-    let (Some(image), Some(offset), Some(inode)) = (
-        owner["image_path"].as_str(),
-        owner["partition_offset"].as_u64(),
-        owner["inode"].as_str(),
-    ) else {
-        return Err("색인에 이미지 경로가 없음".into());
-    };
-    if !Path::new(image).is_file() {
-        return Err(format!("이미지가 제자리에 없음({image})"));
-    }
-    let place = (image.to_owned(), offset);
-    if !images.contains_key(&place) {
-        let context = crate::tsk::RecoverContext::new(Path::new(image), "icat")?;
-        let present = context.present(case, offset);
-        images.insert(place.clone(), Image { context, present });
-    }
-    let Image { context, present } = &images[&place];
-    crate::card_volume::require_same(Path::new(image), owner["volume_key"].as_str(), present)
-        .map_err(|_| format!("이미지({image})가 검사한 뒤 바뀜 — 이미지를 다시 검사하십시오"))?;
-    if !path.is_file() {
-        return match crate::lazy_extract::ensure_materialized(case, &path)? {
-            true => Ok(true),
-            false => Err("꺼낸 파일이 없고 새 검사 목록에도 없음".into()),
-        };
-    }
-    let file = crate::media_receipt::review_digest(&path)?;
-    let record = records.get(&key(&path)).filter(|record| {
-        record["partition_offset"] == offset
-            && (record["inode"] == inode
-                || record["original_path"].is_string()
-                    && record["original_path"] == owner["card_path"])
-    });
-    let held = record
-        .ok_or_else(String::new)
-        .and_then(|record| crate::tsk::recorded_digest(Path::new(image), record))
-        .or_else(|_| {
-            let options = crate::tsk::TskRecoverOptions {
-                partition_offset: offset,
-                inode: inode.to_owned(),
-                output_path: None,
-                recover_deleted: false,
-                include_slack: false,
-                skip_sparse_holes: true,
-                icat_bin: "icat".to_owned(),
-                timeout_secs: None,
-                extract: true,
-            };
-            context.digest(case, &options)
-        })
-        .map_err(|err| format!("이미지와 비교하지 못함: {err}"))?;
-    if held == file {
-        log_confirmed(case, record, owner, present, &path, &file)?;
-        return Ok(false);
-    }
-    // Only an image that was inspected with its digest is known to be the
-    // row's: else the file could be right and the image another card's.
-    if owner["volume_key"].is_null() {
-        return Err(format!(
-            "꺼낸 파일이 이미지({image})의 내용과 다름 — 이미지를 다시 검사한 뒤 확인하십시오"
-        ));
-    }
-    let aside =
-        crate::util::unique_available_path(&crate::cli::handlers::forensic::with_name_suffix(
-            &path,
-            &format!("__aside_{}", &file[..8]),
-        ));
+/// Sets the file aside and reads the video out of its image.
+fn read_again(case: &Path, claim: &Claim) -> Result<(), String> {
+    let path = &claim.path;
+    let file = crate::audit::digest_file(path)?;
+    let suffix = format!("__aside_{}", &file[..8]);
+    let aside = crate::util::unique_available_path(
+        &crate::cli::handlers::forensic::with_name_suffix(path, &suffix),
+    );
     let moved = |from: &Path, to: &Path| {
         std::fs::rename(from, to).map_err(|err| format!("{}: {err}", from.display()))
     };
-    moved(&path, &aside)?;
-    match crate::lazy_extract::ensure_materialized(case, &path) {
+    moved(path, &aside)?;
+    match crate::lazy_extract::ensure_materialized(case, path) {
         Ok(true) => {
             let event = serde_json::json!({
-                "schema_version": 1, "event": "set-aside-read-out", "record_id": row["id"],
-                "set_aside_unix": crate::util::now_unix()?, "from": crate::audit::path_string(&path),
+                "schema_version": 1, "event": "set-aside-read-out", "record_id": claim.ids.first(),
+                "set_aside_unix": crate::util::now_unix()?, "from": crate::audit::path_string(path),
                 "aside_path": crate::audit::path_string(&aside), "sha256": file,
                 "reason": "not what the image holds for the record",
             });
-            crate::tsk::append_tsk_audit(case, &event.to_string())?;
-            Ok(true)
+            crate::tsk::append_tsk_audit(case, &event.to_string())
         }
         other => {
-            moved(&aside, &path)?;
+            moved(&aside, path)?;
             Err(other
                 .err()
                 .unwrap_or_else(|| "새 검사 목록에 없음 — 이미지를 다시 검사하십시오".into()))
         }
     }
 }
+
+#[cfg(test)]
+#[path = "read_out_tests.rs"]
+mod tests;

@@ -25,6 +25,7 @@ pub(crate) struct Inspection {
     stamp: Option<String>,
     /// Made by a version that records the digest at all.
     keyed: bool,
+    inspected_unix: Option<u64>,
     pub listing: Option<PathBuf>,
     /// The volume whose deleted entries have ids without a scope.
     unscoped: serde_json::Value,
@@ -64,6 +65,7 @@ pub(crate) fn history(case: &Path) -> Result<Vec<Inspection>, String> {
                 key: volume_identity::stored(row["volume_key"].as_str()).or(known),
                 stamp: row["image_stamp"].as_str().map(str::to_owned),
                 keyed: row.get("volume_key").is_some(),
+                inspected_unix: row["inspected_unix"].as_u64(),
                 listing: crate::lazy_extract::inspection_entries(&summary, &row),
                 unscoped: row["unscoped_ids"].clone(),
                 image,
@@ -372,20 +374,67 @@ pub(crate) fn known_image_stamp(image: &Path) -> Option<String> {
     stamp_read_within(image, std::time::Duration::MAX)
 }
 
+/// [`image_stamp`] read this moment, and whether the system would show every
+/// change of the file by it. Where it would not, the stamp rests on the parts
+/// of the image that were read.
+pub(crate) fn image_stamp_now(image: &Path) -> Option<(String, bool)> {
+    let (_, strong) = file_stamp(image)?;
+    Some((stamp_read_within(image, std::time::Duration::ZERO)?, strong))
+}
+
+/// Whether the image is not the file an index of a version without stamps
+/// was made from, as far as its times tell.
+pub(crate) fn changed_since_old_inspection(case: &Path, image: &Path, offset: u64) -> bool {
+    let path = norm(image);
+    let inspected = history(case)
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .find(|seen| seen.stamp.is_none() && seen.image == path && seen.offset == offset)
+        .and_then(|seen| seen.inspected_unix);
+    let changed = crate::tsk::image_segments(image)
+        .iter()
+        .map(|path| crate::serve::file_identity(&std::fs::File::open(path).ok()?)?.changed_unix())
+        .collect::<Option<Vec<_>>>()
+        .and_then(|times| times.into_iter().max());
+    inspected
+        .zip(changed)
+        .is_none_or(|(inspected, changed)| changed >= inspected)
+}
+
+/// What the system says of a file, for all segments of an E01 set, and
+/// whether every change would show in it. `None` when it is not there.
+pub(crate) fn file_stamp(path: &Path) -> Option<(String, bool)> {
+    if !path.is_file() {
+        return None;
+    }
+    let one = |path: &Path| {
+        let identity = crate::serve::file_identity(&std::fs::File::open(path).ok()?)?;
+        #[cfg(test)]
+        let identity = tests::as_seen_by_the_system(identity);
+        Some((identity.stamp(), identity.shows_every_change()))
+    };
+    let segments = crate::tsk::image_segments(path);
+    if segments.len() < 2 {
+        return one(path);
+    }
+    let stamps: Vec<_> = segments
+        .iter()
+        .map(|path| one(path))
+        .collect::<Option<_>>()?;
+    let strong = stamps.iter().all(|(_, strong)| *strong);
+    let all: Vec<_> = stamps.into_iter().map(|(stamp, _)| stamp).collect();
+    let digest = crate::sha256::digest_bytes(all.join("|").as_bytes());
+    Some((format!("{}*{}", all.len(), &digest[..32]), strong))
+}
+
 fn stamp_read_within(image: &Path, age: std::time::Duration) -> Option<String> {
     use std::sync::{LazyLock, Mutex};
     use std::time::Instant;
     type Read = HashMap<PathBuf, (Instant, String, String)>;
     static READ: LazyLock<Mutex<Read>> = LazyLock::new(Default::default);
-    if !image.is_file() {
-        return None;
-    }
-    let file = std::fs::File::open(image).ok()?;
-    let identity = crate::serve::file_identity(&file)?;
-    #[cfg(test)]
-    let identity = tests::as_seen_by_the_system(identity);
-    let stamp = identity.stamp();
-    if identity.shows_every_change() {
+    let (stamp, strong) = file_stamp(image)?;
+    if strong {
         return Some(stamp);
     }
     let read = || READ.lock().unwrap_or_else(|e| e.into_inner());
@@ -409,7 +458,7 @@ pub(crate) struct Present {
 
 /// What the audit lane says about image files whose volume was determined:
 /// one [`IDENTIFY_EVENT`] each time another file is read.
-pub(crate) struct Identified {
+struct Identified {
     lane: Option<std::sync::Arc<crate::audit::LaneRows>>,
 }
 
@@ -418,11 +467,14 @@ pub(crate) const IDENTIFY_EVENT: &str = "identify-image-volume";
 const FIRST: &str = "first";
 /// All footage equals an image of the volume that was `first` or `same`.
 const SAME: &str = "same";
+/// The file last read at this path, which was the volume, got another time:
+/// there is nothing to compare it with, so nothing was.
+const TOUCHED: &str = "touched";
 /// Taken for the volume without comparing all footage.
 const NOT_COMPARED: &str = "not-compared";
 
 impl Identified {
-    pub(crate) fn load(case: &Path) -> Self {
+    fn load(case: &Path) -> Self {
         let lane = crate::audit::read_lane_rows_cached(&case.join("evidence/logs/tsk-audit.jsonl"));
         Self {
             lane: lane
@@ -451,19 +503,9 @@ impl Identified {
     }
 
     /// Whether the image file with this stamp holds all footage of `key`.
-    pub(crate) fn verified(&self, offset: u64, key: &str, stamp: Option<&str>) -> bool {
+    fn verified(&self, offset: u64, key: &str, stamp: Option<&str>) -> bool {
         self.of(offset, stamp).is_some_and(|row| {
             row["volume_key"] == key && (row["result"] == FIRST || row["result"] == SAME)
-        })
-    }
-
-    /// Whether a read-out with this hash was compared with that image file.
-    pub(crate) fn compared(&self, offset: u64, key: &str, stamp: &str, sha256: &str) -> bool {
-        self.of(offset, Some(stamp)).is_some_and(|row| {
-            row["volume_key"] == key
-                && row["read_outs"]
-                    .as_array()
-                    .is_some_and(|equal| equal.iter().any(|hash| hash == sha256))
         })
     }
 }
@@ -668,7 +710,8 @@ fn at_hand(
     found
 }
 
-/// Whether the image file last read at `path` held all footage of `key`.
+/// Whether the image file last read at `path` was `key` without a doubt
+/// about another image.
 fn was_verified(
     history: &[Inspection],
     identified: &Identified,
@@ -692,7 +735,10 @@ fn was_verified(
             None => return false,
         },
     };
-    last.0 == Some(key) && identified.verified(offset, key, last.1)
+    last.0 == Some(key)
+        && identified
+            .of(offset, last.1)
+            .is_some_and(|row| row["volume_key"] == key && row["result"] != NOT_COMPARED)
 }
 
 struct Found {
@@ -769,15 +815,13 @@ fn tell_apart(
             }
             false
         });
-        // The same file with another time (touched, connected elsewhere):
-        // there is no second image to compare it with.
         if !differs
             && equal.len() == read.len()
             && was_verified(history, identified, offset, key, &path)
         {
             return Found {
                 key: key.clone(),
-                event: serde_json::json!({"result": SAME, "read_outs": equal}),
+                event: serde_json::json!({"result": TOUCHED, "read_outs": equal}),
             };
         }
         if !differs
@@ -856,11 +900,14 @@ pub(crate) fn not_compared(case: &Path) -> Vec<String> {
         let event = identified.of(seen.offset, seen.stamp.as_deref());
         // In full, with an image that has a line of its own if it needs one.
         let compared = event.is_some_and(|row| row["compared_with"].is_string());
-        let verified = event.is_some_and(|row| row["result"] != NOT_COMPARED);
+        let verified = event.is_some_and(|row| row["result"] == FIRST || row["result"] == SAME);
         let other = history.iter().enumerate().find(|(i, other)| {
             volume.members.contains(i)
                 && other.image != seen.image
                 && !compared
+                && identified
+                    .of(other.offset, other.stamp.as_deref())
+                    .is_none_or(|row| row["compared_with"] != seen.image.as_str())
                 && match (&other.stamp, &seen.stamp) {
                     (Some(a), Some(b)) => a != b && !verified,
                     // By an older version: which bytes it saw is not known.
@@ -908,14 +955,21 @@ pub(crate) fn require_inspected(case: &Path, image: &Path, offset: u64) -> Resul
 }
 
 /// `volume_key`, `image_stamp` and `unscoped_ids` of a new inspection
-/// summary. The owner of the ids without a scope is settled once and then
+/// summary. `listed` is the stamp from before the listing. The owner of the ids without a scope is settled once and then
 /// copied on, so it cannot change while marks point at them.
 pub(crate) fn summary_fields(
     case: &Path,
     image: &Path,
     offset: u64,
+    listed: Option<(String, bool)>,
 ) -> Result<serde_json::Value, String> {
     let Present { key, stamp } = identify(case, image, offset, true, true);
+    if stamp != listed.map(|(stamp, _)| stamp) {
+        return Err(format!(
+            "{}: the image changed while it was inspected; inspect it again",
+            image.display()
+        ));
+    }
     let mut unscoped = unscoped_owner(case, &history(case)?);
     if unscoped.is_null() {
         unscoped = owner(&norm(image), offset, key.as_deref());
@@ -945,4 +999,4 @@ fn unscoped_owner(case: &Path, history: &[Inspection]) -> serde_json::Value {
 
 #[cfg(test)]
 #[path = "card_volume_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -619,7 +619,7 @@ fn matching_proxy_names(
                 Some(crate::read_out::ReadOut::Foreign(_)) => return false,
                 Some(crate::read_out::ReadOut::Confirmed(sha256)) => Some(sha256.as_str()),
                 // Made of the file there now, or not: its own hash says.
-                Some(crate::read_out::ReadOut::Unconfirmed(_)) => None,
+                Some(_) => None,
                 None => row.and_then(|r| r.sha256),
             };
             if let Some(sha) = event["source_sha256"].as_str() {

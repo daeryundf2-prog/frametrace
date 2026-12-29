@@ -117,5 +117,21 @@ for (const flsEntries of [listing, [...listing, candidate]]) {
   assert.equal(older.duration, 4);
   assert.equal(older.status, "ffprobe-confirmed");
   assert.match(older.note, /older/);
+  // Deleted finds and recovered inodes follow the same rule.
+  const find = { kind: "recovery-candidate", source: "deleted-entry", id: "fls:7", inode: "7", image_path: "second.img", partition_offset: 2048, card_path: "gone.mp4", name: "gone.mp4", preview_path: "artifacts/Recovery/Filesystem/7_gone.mp4" };
+  const gone = "/case/artifacts/Recovery/Filesystem/7_gone.mp4", loose = "/case/artifacts/recovered/filesystem/inode_8.bin";
+  const finds = read_outs => {
+    const view = { ...ctx, scan: { videos: [], read_outs }, validationLog: [],
+      filesystemLog: [[gone, "7", "fls:7"], [loose, "8", null]].map(([output_path, inode, candidate_id]) => ({ event: "recover-inode", output_path, inode, candidate_id, image_path: "second.img", partition_offset: 2048, sha256: sha, trust: "sc" })),
+      DATA: { caseDir: "/case", flsEntries: [find], annotations: {} } };
+    vm.runInNewContext(script + "\nthis.result = {recordById};", view);
+    return ["fls:7", "inode:2048:8"].map(id => view.result.recordById.get(id));
+  };
+  const says = { unconfirmed: "no image" };
+  for (const record of finds({ "fls:7": says, ["path:" + loose]: says })) {
+    assert.equal(record.sha256, "-");
+    assert.match(record.note, /no image/);
+  }
+  for (const record of finds({ "fls:7": { sha256: sha }, ["path:" + loose]: { sha256: sha } })) assert.equal(record.sha256, sha);
   console.log("image read-out checks passed");
 }

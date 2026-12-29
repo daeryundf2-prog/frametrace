@@ -1326,6 +1326,7 @@ fn run_qa(command: QaCommands) -> Result<(), String> {
             Ok(())
         }
         QaCommands::Anomalies { case_dir } => {
+            crate::read_out::settle(&case_dir, true);
             let result = crate::anomaly::scan_case(&case_dir, true)?;
             // R12-I4: first line, before any finding text.
             if let Some(run_id) = &result.hash_verify_run_id {

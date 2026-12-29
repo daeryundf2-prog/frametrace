@@ -1240,7 +1240,9 @@ function recoveryRecord(row) {
   const path = absolutizeArtifactPath(row.preview_path);
   const key = normalizePath(path);
   const read = recoveryReadByKey.get(recoveryKey(key)) || null;
-  const validation = boundValidation(path, read?.sha256);
+  const checked = read && scan.read_outs?.[row.id];
+  const unconfirmed = checked && !checked.sha256 ? checked.unconfirmed || "-" : "";
+  const validation = checked?.foreign ? null : boundValidation(path, read?.sha256);
   const st = recordStatusOf(read, validation, untrustedValidationsByPath.get(key), "candidate-unvalidated");
   const entry = isDeletedEntry(row);
   return {
@@ -1257,13 +1259,16 @@ function recoveryRecord(row) {
     statusTrust: st.trust,
     statusNewer: !!st.newer,
     statusNote: st.note || "",
-    sha256: validation?.target_sha256 || read?.sha256 || "-",
+    sha256: unconfirmed ? "-" : checked?.sha256 || validation?.target_sha256 || read?.sha256 || "-",
+    hashStatus: unconfirmed ? "unconfirmed" : "",
+    unconfirmed,
+    foreign: !!checked?.foreign,
     duration: validation?.duration_seconds ?? null,
     codec: validation?.video_codec || "-",
     container: "",
     probeOk: undefined,
     size: read && Number.isFinite(read.size_bytes) ? read.size_bytes : row.size_bytes,
-    note: [row.note || "-"].concat(read && read.event === "repair-video" && Array.isArray(read.notes) ? read.notes : []).join(" · "),
+    note: (unconfirmed ? [t("rec.unconfirmed") + " — " + unconfirmed] : []).concat(row.note || "-").concat(read && read.event === "repair-video" && Array.isArray(read.notes) ? read.notes : []).join(" · "),
     imagePath: row.image_path,
     volumeKey: row.volume_key || undefined,
     partitionOffset: row.partition_offset,
@@ -1447,8 +1452,9 @@ const records = [
       };
     }),
   ...recoveredFilesystemLog.map(item => {
-
-    const validation = boundValidation(item.output_path, item.sha256);
+    const checked = scan.read_outs?.["path:" + item.output_path];
+    const unconfirmed = checked && !checked.sha256 ? checked.unconfirmed || "-" : "";
+    const validation = checked?.foreign ? null : boundValidation(item.output_path, item.sha256);
     const st = recordStatusOf(item, validation, untrustedValidationsByPath.get(normalizePath(item.output_path)), item.validation_status || "candidate-unvalidated");
     return {
       id: item.candidate_id || `inode:${item.partition_offset ?? 0}:${item.inode || item.output_path}`,
@@ -1462,14 +1468,17 @@ const records = [
       statusTrust: st.trust,
       statusNewer: !!st.newer,
       statusNote: st.note || "",
-      sha256: validation?.target_sha256 || item.sha256 || "-",
+      sha256: unconfirmed ? "-" : checked?.sha256 || validation?.target_sha256 || item.sha256 || "-",
+      hashStatus: unconfirmed ? "unconfirmed" : "",
+      unconfirmed,
+      foreign: !!checked?.foreign,
       duration: validation?.duration_seconds,
       codec: validation?.video_codec || "-",
       ext: extOfPath(item.output_path),
       container: "",
       probeOk: undefined,
       size: item.size_bytes,
-      note: validation?.validation_note || "Recovered inode output; validate before final reporting.",
+      note: unconfirmed ? t("rec.unconfirmed") + " — " + unconfirmed : validation?.validation_note || "Recovered inode output; validate before final reporting.",
       offset: item.partition_offset,
       inode: item.inode,
       originalPath: item.original_path || item.card_path || "",

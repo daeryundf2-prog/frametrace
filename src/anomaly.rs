@@ -1591,7 +1591,7 @@ pub fn read_indexed_rows(case_dir: &Path) -> Result<Vec<IndexedRow>, String> {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            sha256: read_outs.hash_of(
+            sha256: read_outs.expected(
                 value["id"].as_str().unwrap_or_default(),
                 value["sha256"].as_str().map(str::to_string),
             ),

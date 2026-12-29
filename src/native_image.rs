@@ -121,6 +121,33 @@ fn open_volume(
 }
 
 /// Lists the live files of the image into the case, like inspect-image.
+/// The files of the FAT32 / exFAT volume at `offset` as they are now, live
+/// and deleted. Nothing is written to a case.
+pub(crate) fn list_now(image: &Path, offset: u64) -> Result<Vec<crate::tsk::ListedNow>, String> {
+    let (mut volume, ..) = open_volume(image, Some(offset), &mut Vec::new())?;
+    let scan = volume.list()?;
+    let mut files = Vec::with_capacity(scan.live.len() + scan.entries.len());
+    for (file, deleted) in scan
+        .live
+        .iter()
+        .map(|file| (file, false))
+        .chain(scan.entries.iter().map(|file| (file, true)))
+    {
+        files.push(crate::tsk::ListedNow {
+            inode: format!("{INODE}{}", file.offset),
+            path: file.card_path(),
+            size: Some(file.size),
+            deleted,
+            runs: if deleted {
+                Vec::new()
+            } else {
+                volume.file_runs(file)?
+            },
+        });
+    }
+    Ok(files)
+}
+
 pub(crate) fn inspect(
     case_dir: &Path,
     image: &Path,
@@ -129,6 +156,7 @@ pub(crate) fn inspect(
 ) -> Result<TskInspectResult, String> {
     let image_path = crate::tsk::canonical_image_path(image)?;
     let inspected_unix = now_unix()?;
+    let stamp = crate::card_volume::image_stamp_now(&image_path);
     let mut warnings = Vec::new();
     let (mut volume, partition_offset, partitions) =
         open_volume(&image_path, offset, &mut warnings)?;
@@ -197,7 +225,7 @@ pub(crate) fn inspect(
         mmls_log_path: &log_path,
         fls_log_path: &log_path,
         entries_jsonl_path: &entries_jsonl_path,
-        volume: crate::card_volume::summary_fields(case_dir, &image_path, partition_offset)?,
+        volume: crate::card_volume::summary_fields(case_dir, &image_path, partition_offset, stamp)?,
     });
     let mut summary: serde_json::Value =
         serde_json::from_str(&summary).map_err(|err| err.to_string())?;

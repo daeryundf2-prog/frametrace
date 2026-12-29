@@ -145,22 +145,35 @@ replaced since its inspection until it is inspected again.
 An image file counts as unchanged by its size, file number and time of change.
 FAT and exFAT drives have no time of change; there the volume is read again
 before anything is read out of the image. An image that only got another time is
-the same image, compared by what was read out of it, without a warning.
+taken for the same one without a warning; its entry says `touched`, not `same`.
 
-The hash of a file at the path of an image's video, and what the report says of
-that file, count only when its extraction record names the same volume and
-file, and the image, when it is at hand, holds the same bytes. Otherwise the
-report and the viewer show `확인 안 됨` with the reason. A file read out by a
-version that did not record the volume is still played, with its proxy,
-picture and length. A file known to be another image's gives none of these.
+A hash of a file that was read out of an image is stated by one rule, in the
+viewer, the report, the re-hash, the sign-off and the hash lists: the bytes the
+image named beside it holds for that name, size and inode were read and equal
+the bytes of the file, and neither the image nor the file changed since. Nothing
+else counts, neither the same path, an equal `volume_key` nor the extraction
+record. The rule covers live videos, deleted finds and recovered inodes.
 
-`다시 확인` under the video (`confirm-read-outs <CASE_DIR>`) compares every such
-file with its image at once. One that is equal gets a `confirm-read-out` entry in
-the tsk audit lane and counts from then on; `recover-batch` writes the same entry
-for a file it compared and kept. One that differs is renamed to
-`<name>__aside_<hash>.<ext>` (`set-aside-read-out`) and the video is read out of
-the image again, provided the image was inspected by a version that records the
-volume; else the command asks for a new inspection first.
+`make-review`, `make-report`, `recover-batch` and `qa anomalies --rehash` compare
+what has not been compared (with progress, job `compare-read-outs`), and the
+workstation does so after it read a video out. Each answer is a
+`compare-read-out` entry of the tsk audit lane, bound to the image and the file
+as they were. An index row and a deleted find also keep the stamp of the image
+they were made from (`image_stamp`): after any change of the image file, even of
+its attributes or its name, `색인한 뒤 이미지가 바뀜` is shown until the image is
+inspected and indexed again. For an index of an older version the times of the
+image file decide. On FAT, exFAT and network drives without a time of change a report
+compares again each time. When the image is not at its path, was replaced, or
+gives the name to another file, `확인 안 됨` is shown with the reason. Such a file is
+still played, with its proxy, picture and length. A file that differs from its
+image gives none of these. A card that was read directly is no image: its finds
+keep the hash of the read-out.
+
+`다시 확인` under the video (`confirm-read-outs <CASE_DIR>`) compares all such
+files at once. One that differs is renamed to `<name>__aside_<hash>.<ext>`
+(`set-aside-read-out`) and the video is read out of the image again, provided the
+image was inspected by a version that records the volume; else the command asks
+for a new inspection first.
 
 Inspections of older versions have no such digest. They match by image path,
 or by an identical listing when the image is no longer at that path.

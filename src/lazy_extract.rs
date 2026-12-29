@@ -433,6 +433,7 @@ impl ListedFile {
         let mut origin = listed_origin(&listing.image_path, listing.partition_offset, &self.inode);
         origin["card_path"] = self.card_path.as_str().into();
         origin["volume_key"] = listing.volume_key.clone().into();
+        origin["image_stamp"] = listing.image_stamp.clone().into();
         origin
     }
 }
@@ -442,6 +443,8 @@ pub struct AllocatedListing {
     pub image_path: PathBuf,
     pub partition_offset: u64,
     pub volume_key: Option<String>,
+    /// [`crate::card_volume::image_stamp`] of the image that was listed.
+    pub image_stamp: Option<String>,
     pub files: Vec<ListedFile>,
 }
 
@@ -554,6 +557,7 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
         image_path,
         partition_offset,
         volume_key,
+        image_stamp: summary["image_stamp"].as_str().map(str::to_owned),
         files,
     }))
 }
@@ -914,7 +918,13 @@ mod tests {
         fs::write(&b, vec![2; 4096]).unwrap();
         // `prefix`: how a reader spells inodes.
         let inspect = |run: u8, image: &Path, prefix: &str| {
-            let mut summary = crate::card_volume::summary_fields(&case, image, 0).unwrap();
+            let mut summary = crate::card_volume::summary_fields(
+                &case,
+                image,
+                0,
+                crate::card_volume::image_stamp_now(image),
+            )
+            .unwrap();
             summary["image_path"] = image.to_string_lossy().into();
             summary["partition_offset"] = 0.into();
             fs::write(

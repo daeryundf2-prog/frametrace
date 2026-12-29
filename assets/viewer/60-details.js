@@ -313,7 +313,7 @@ function renderDetails() {
     ...related.map(item => `<div class="validation-item">
     <strong>${escapeHtml(item.validation_status || "-")}</strong>${logTrustTagHtml(item)}
     <div class="muted">${escapeHtml(item.validation_note || item.ffprobe_error || "-")}</div>${logTrustNoteHtml(item)}
-    <code>${escapeHtml(item.target_sha256 || "-")}</code>
+    <code>${escapeHtml(record.unconfirmed ? t("report.hashUnconfirmed") : item.target_sha256 || "-")}</code>
   </div>`),
     ...anomalyRelated
   ].join("") || `<div class="validation-item">${t("validation.none")}</div>`);

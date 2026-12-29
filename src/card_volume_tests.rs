@@ -8,7 +8,7 @@ use crate::lazy_extract::{ensure_materialized, extracted_root};
 use std::fs;
 
 thread_local! {
-    static NO_CHANGE_TIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static NO_CHANGE_TIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) fn as_seen_by_the_system(
@@ -21,8 +21,8 @@ pub(super) fn as_seen_by_the_system(
     }
 }
 
-struct Desk {
-    case: PathBuf,
+pub(crate) struct Desk {
+    pub(crate) case: PathBuf,
 }
 
 impl Drop for Desk {
@@ -32,7 +32,7 @@ impl Drop for Desk {
 }
 
 impl Desk {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let root = crate::util::unique_dir(&std::env::temp_dir().join(format!("ft-again-{name}")));
         let case = crate::util::canonicalize_display(&root)
             .unwrap()
@@ -230,7 +230,9 @@ fn near_twins() -> (Vec<u8>, Vec<u8>) {
     (old, new)
 }
 
+/// As a report re-hashes.
 fn rehashed(desk: &Desk, row: &serde_json::Value) -> String {
+    crate::read_out::settle(&desk.case, true);
     let scan = crate::anomaly::scan_case(&desk.case, true).unwrap();
     let check = scan.checks.iter().find(|check| row["id"] == check.id);
     check.unwrap().status.to_string()
@@ -325,15 +327,18 @@ fn a_read_out_of_an_older_version_is_not_confirmed() {
     assert_eq!(rehashed(&desk, &row), "match");
     let id = row["id"].as_str().unwrap();
     as_an_older_version_wrote(&desk);
-    assert_eq!(rehashed(&desk, &row), "no-recorded-hash");
     let read_outs = crate::read_out::ReadOuts::load(&desk.case);
     // Shown and played as before.
     assert!(read_outs.sha256(id).is_none() && !read_outs.foreign(id));
     assert_eq!(desk.read(&row).unwrap(), video);
 
-    // Compared with the image, by a batch or on request; once is enough.
-    desk.batch(&image).unwrap();
+    // Compared with the image, by a report, a batch or on request; once is
+    // enough.
     assert_eq!(rehashed(&desk, &row), "match");
+    as_an_older_version_wrote(&desk);
+    desk.batch(&image).unwrap();
+    let read_outs = crate::read_out::ReadOuts::load(&desk.case);
+    assert!(read_outs.sha256(id).is_some());
     as_an_older_version_wrote(&desk);
     let confirm = || crate::read_out::confirm(&desk.case, &[], &mut |_, _| {}).unwrap();
     assert_eq!(confirm().confirmed, [id]);
@@ -356,7 +361,7 @@ fn as_an_older_version_wrote(desk: &Desk) {
     let rows = crate::audit::read_lane_rows(&lane).unwrap().usable_values();
     fs::remove_file(&lane).unwrap();
     for mut row in rows {
-        if row["event"] == IDENTIFY_EVENT || row["event"] == crate::read_out::CONFIRM_EVENT {
+        if row["event"] == IDENTIFY_EVENT || row["event"] == "compare-read-out" {
             continue;
         }
         let row = row.as_object_mut().unwrap();
@@ -488,7 +493,9 @@ fn a_copy_over_an_image_is_seen_without_a_time_of_change() {
     assert_ne!(second["id"], first["id"]);
     assert_eq!(desk.read(&second).unwrap(), new);
     assert_eq!(desk.read(&first).unwrap(), old);
-    assert_eq!(rehashed(&desk, &first), "match");
+    assert_eq!(rehashed(&desk, &second), "match");
+    // Its image is gone.
+    assert_eq!(rehashed(&desk, &first), "no-recorded-hash");
     NO_CHANGE_TIME.set(false);
 }
 

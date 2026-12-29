@@ -102,6 +102,9 @@ pub struct RecoveryCandidate {
     /// The volume that was searched ([`crate::volume_identity`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_key: Option<String>,
+    /// [`crate::card_volume::image_stamp`] of the image that was searched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_stamp: Option<String>,
     /// Partition offset in 512-byte sectors (TSK `-o`).
     pub partition_offset: u64,
     pub unit_bytes: u64,
@@ -959,6 +962,7 @@ fn add_region_candidates(
             },
             image_path: target.image.clone(),
             volume_key: None,
+            image_stamp: None,
             partition_offset: target.offset,
             unit_bytes: unit,
             stream: region.stream.to_string(),
@@ -1031,6 +1035,7 @@ fn add_region_candidates(
             ),
             image_path: target.image.clone(),
             volume_key: None,
+            image_stamp: None,
             partition_offset: target.offset,
             unit_bytes: unit,
             stream: region.stream.to_string(),
@@ -1413,6 +1418,7 @@ fn scope_candidates(
     let Some(first) = rows.first() else {
         return Ok(());
     };
+    let stamp = crate::card_volume::image_stamp(Path::new(&first.image_path));
     let card = crate::card_volume::CardVolume::load(
         case_dir,
         Path::new(&first.image_path),
@@ -1466,6 +1472,7 @@ fn scope_candidates(
     );
     for row in rows {
         row.volume_key.clone_from(&key);
+        row.image_stamp.clone_from(&stamp);
         let scope = &source[..24];
         // The preview directory belongs to the recovery run. A directory
         // entry's record id belongs to the inspection, even on the first scan.
@@ -1872,6 +1879,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             note,
             image_path: image.to_string(),
             volume_key: None,
+            image_stamp: None,
             partition_offset,
             unit_bytes: unit,
             stream: default_stream(),
@@ -2494,6 +2502,7 @@ fn scan_deleted_tsk(
             note: notes.join(" · "),
             image_path: target.image.clone(),
             volume_key: None,
+            image_stamp: None,
             partition_offset: target.offset,
             unit_bytes: unit,
             stream: default_stream(),

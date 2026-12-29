@@ -349,6 +349,18 @@ const videos = (Array.isArray(scan.videos) ? scan.videos : []).map(video => {{
   const measured = Object.fromEntries(["duration_seconds", "format_name", "video_codec", "audio_codec", "width", "height", "ffprobe_ok"].filter(key => video[key] == null || key === "ffprobe_ok").map(key => [key, probe?.[key] ?? video[key]]));
   return {{...video, ...(probe && !video.ffprobe_ok ? measured : {{}}), sha256: read.sha256, read_out: true}};
 }});
+// A hash of a file that was read out of an image is stated only as the
+// comparison with the image left it, whatever an older log entry says.
+const statedHash = (path, own) => {{
+  const read = readOuts["path:" + path];
+  if (!read || !own) return own || "-";
+  if (!read.sha256) return `확인 안 됨 — ${{read.unconfirmed || "-"}}`;
+  return read.sha256.toLowerCase() === String(own).toLowerCase() ? own : "확인 안 됨 — 지금 이 자리의 파일이 아님";
+}};
+const unconfirmedAt = path => {{
+  const read = readOuts["path:" + path];
+  return read && !read.sha256 ? read.unconfirmed || "-" : "";
+}};
 const listedIn = video => video.listed_source?.image_path || "";
 const hashText = video => video.sha256 || (video.unconfirmed ? `확인 안 됨 — ${{video.unconfirmed}}` : listedIn(video) ? "아직 이미지에서 꺼내지 않음" : video.hash_status || "-");
 
@@ -625,7 +637,7 @@ const validationRow = (item, withTime) => `<tr>
       <td>${{escapeHtml(item.format_name || "-")}}</td>
       <td>${{escapeHtml(item.video_codec || "-")}} / ${{escapeHtml(item.audio_codec || "-")}}</td>
       <td>${{fmtDuration(item.duration_seconds)}}</td>
-      <td><code>${{escapeHtml(item.target_sha256 || "-")}}</code></td>
+      <td><code>${{escapeHtml(statedHash(item.target_path, item.target_sha256))}}</code></td>
       <td>${{escapeHtml(item.validation_note || item.ffprobe_error || "-")}}</td>
       <td>${{chainCell("validation", item.entry_sha256)}}</td>
     </tr>`;
@@ -850,7 +862,7 @@ document.getElementById("filesystem-recovery").innerHTML = filesystemLog.length 
       <td><code>${{escapeHtml(item.inode || "-")}}</code></td>
       <td>${{escapeHtml(item.validation_status || `${{item.entry_count ?? "-"}} entries`)}}<br><code>${{escapeHtml(item.output_path || item.summary_path || "-")}}</code></td>
       <td>${{Array.isArray(item.warnings) && item.warnings.length ? item.warnings.map(escapeHtml).join("<br>") : "-"}}</td>
-      <td><code>${{escapeHtml(item.sha256 || item.entries_jsonl_path || "-")}}</code></td>
+      <td><code>${{escapeHtml(item.event === "compare-read-out" ? item.result || "-" : item.sha256 ? statedHash(item.output_path || item.from, item.sha256) : item.entries_jsonl_path || "-")}}</code></td>
       <td>${{chainCell("filesystem", item.entry_sha256)}}</td>
     </tr>`).join("")}}
   </tbody>
@@ -950,7 +962,8 @@ function techniqueRows() {{
         where: item.output_path || "-",
         when: null,
         meta: [fmtBytes(item.size_bytes), lost ? `덮어쓰여 빠진 클러스터 ${{lost}}/${{units}}` : "", zeroed ? `매체에서 읽히지 않아 0으로 채운 ${{zeroed}}바이트 포함` : ""].filter(Boolean).join(" · "),
-        hash: item.sha256 || "-"
+        unconfirmed: unconfirmedAt(item.output_path),
+        hash: statedHash(item.output_path, item.sha256)
       }});
       return;
     }}
@@ -964,7 +977,8 @@ function techniqueRows() {{
         where: item.output_path || "-",
         when: null,
         meta: [fmtBytes(item.size_bytes), zeroed ? `읽은 구간 중 ${{zeroed}}바이트는 매체에서 읽히지 않아 0으로 채움` : ""].filter(Boolean).join(" · "),
-        hash: item.sha256 || "-"
+        unconfirmed: unconfirmedAt(item.output_path),
+        hash: statedHash(item.output_path, item.sha256)
       }});
       return;
     }}
@@ -977,7 +991,8 @@ function techniqueRows() {{
       where: item.output_path || "-",
       when: null,
       meta: fmtBytes(item.size_bytes) + (Array.isArray(item.warnings) && item.warnings.length ? ` · 경고: ${{item.warnings.join("; ")}}` : ""),
-      hash: item.sha256 || "-"
+      unconfirmed: unconfirmedAt(item.output_path),
+        hash: statedHash(item.output_path, item.sha256)
     }});
   }});
   const present = new Set(rows.map(row => row.id));
@@ -1144,7 +1159,7 @@ joinLog.forEach(item => chainEvents.push({{
   log: "join"
 }}));
 filesystemLog.forEach(item => chainEvents.push({{
-  ts: item.recovered_unix ?? item.inspected_unix ?? item.scanned_unix ?? item.repaired_unix ?? item.identified_unix ?? item.confirmed_unix ?? item.set_aside_unix,
+  ts: item.recovered_unix ?? item.inspected_unix ?? item.scanned_unix ?? item.repaired_unix ?? item.identified_unix ?? item.compared_unix ?? item.set_aside_unix,
   name: item.event || "filesystem",
   detail: `inode ${{item.inode ?? "-"}} @ ${{item.partition_offset ?? "-"}} → ${{item.output_path || item.summary_path || `${{item.entry_count ?? "-"}} entries`}}`,
   chain: item.entry_sha256 || "-",
@@ -1635,7 +1650,7 @@ mod tests {
         let index = serde_json::json!({
             "source_path": "/case/artifacts/extracted",
             "options": {"hash_files": false, "use_ffprobe": false},
-            "read_outs": {"vid_2": {"sha256": sha}, "vid_4": {"unconfirmed": "다른 이미지에서 꺼낸 것"}},
+            "read_outs": {"vid_2": {"sha256": sha}, "vid_4": {"unconfirmed": "다른 이미지에서 꺼낸 것"}, "path:/case/artifacts/extracted/DCIM/c.mp4": {"unconfirmed": "다른 이미지에서 꺼낸 것"}, "path:/case/r/10.mp4": {"unconfirmed": "견주지 않음"}, "path:/case/r/1.mp4": {"sha256": "d".repeat(64)}},
             "videos": [
                 {"id":"vid_1", "source_path":"/ev/folder/x.mp4", "sha256":"b".repeat(64), "ffprobe_ok":true},
                 {"id":"vid_2", "source_path":out, "sha256":null, "hash_status":"skipped", "ffprobe_ok":false, "ffprobe_error":"ffprobe skipped", "listed_source":listed("DCIM/a.mp4")},
@@ -1701,6 +1716,21 @@ mod tests {
         );
         let techniques = html("techniques");
         assert!(techniques.contains("이미지의 파일 목록 — DCIM/a.mp4 @ /ev/card.E01"));
+        // A log entry does not state a hash the comparison left out.
+        assert!(
+            techniques.contains("확인 안 됨 — 견주지 않음") && techniques.contains(&"d".repeat(64))
+        );
+        for id in [
+            "techniques",
+            "filesystem-recovery",
+            "validation-results",
+            "validation-history",
+        ] {
+            let html = html(id);
+            for hash in ["c", "e"].map(|digit| digit.repeat(64)) {
+                assert!(!html.contains(&hash), "{id}: {hash}");
+            }
+        }
         assert!(techniques.contains("ffprobe-video-stream-confirmed"));
         assert!(
             !html("chain").contains("<td>-</td>"),

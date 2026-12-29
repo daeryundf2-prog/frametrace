@@ -1571,6 +1571,13 @@ impl FileIdentity {
         )
     }
 
+    /// The last time anything of the file changed, in Unix seconds.
+    pub(crate) fn changed_unix(&self) -> Option<u64> {
+        let modified = self.modified_nanos.and_then(|nanos| nanos.try_into().ok());
+        let latest = modified.max(self.changed)?;
+        u64::try_from(latest / 1_000_000_000).ok()
+    }
+
     /// Whether the time of change is one the file system keeps, so that every
     /// write shows. FAT counts in 2 s and exFAT in 10 ms, and what is given
     /// for them is the modification time, which a program can set.
@@ -2317,10 +2324,15 @@ pub(crate) fn serve_media(
     // first request for it copies that one file out of the image (only
     // listed files of the bound case qualify ??never an arbitrary path).
     let case_dir = state_lock(state).case_dir.clone();
-    if let Some(case_dir) = case_dir.as_deref()
-        && let Err(err) = crate::lazy_extract::ensure_materialized(case_dir, &candidate)
-    {
-        return write_simple(stream, 502, extract_failure(&err).as_bytes());
+    if let Some(case_dir) = case_dir.as_deref() {
+        let read_out = !candidate.is_file();
+        match crate::lazy_extract::ensure_materialized(case_dir, &candidate) {
+            Ok(true) if read_out => {
+                crate::read_out::compare_in_background(case_dir, &candidate);
+            }
+            Ok(_) => {}
+            Err(err) => return write_simple(stream, 502, extract_failure(&err).as_bytes()),
+        }
     }
     let canonical = match candidate.canonicalize() {
         Ok(path) => path,
@@ -2481,8 +2493,8 @@ fn make_thumb(
     source: &Path,
     thumb: &Path,
 ) -> Result<(), String> {
-    if !source.is_file() {
-        crate::lazy_extract::ensure_materialized(case_dir, source)?;
+    if !source.is_file() && crate::lazy_extract::ensure_materialized(case_dir, source)? {
+        crate::read_out::compare_in_background(case_dir, source);
     }
     let canonical = source
         .canonicalize()

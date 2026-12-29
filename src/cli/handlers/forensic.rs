@@ -826,23 +826,6 @@ fn run_recover_tasks(
             None => crate::media_receipt::review_digest(output)
                 .and_then(|digest| require_image_content(output, &digest, image)),
         };
-        // What was compared needs no second comparison, and the record of an
-        // older version now says which volume the file is of.
-        let checked = checked.and_then(|Compared(sha256)| match sha256 {
-            Some(sha256) if task.options.extract => crate::read_out::log_confirmed(
-                case_dir,
-                record.map(|record| &record.audit),
-                &serde_json::json!({
-                    "image_path": image_identity,
-                    "partition_offset": task.options.partition_offset,
-                    "inode": task.options.inode,
-                }),
-                &present,
-                output,
-                &sha256,
-            ),
-            _ => Ok(()),
-        });
         match checked {
             Ok(()) => BatchOutcome {
                 selector: task.selector.clone(),
@@ -1051,7 +1034,7 @@ impl InodeOutputRecord {
         image_stamp: Option<&str>,
         image_present: bool,
         image: impl FnOnce() -> Result<String, String>,
-    ) -> Result<Compared, String> {
+    ) -> Result<(), String> {
         let digest = crate::media_receipt::review_digest(path)?;
         if self.audit["sha256"]
             .as_str()
@@ -1064,23 +1047,20 @@ impl InodeOutputRecord {
         }
         let same_image = image_stamp.is_some() && self.audit["image_stamp"].as_str() == image_stamp;
         if same_image || !image_present {
-            return Ok(Compared(None));
+            return Ok(());
         }
         require_image_content(path, &digest, image)
     }
 }
-
-/// SHA-256 of a file that was compared with the image just now.
-pub(crate) struct Compared(Option<String>);
 
 /// `path` (of this digest) must hold the bytes the image gives.
 fn require_image_content(
     path: &Path,
     digest: &str,
     image: impl FnOnce() -> Result<String, String>,
-) -> Result<Compared, String> {
+) -> Result<(), String> {
     match image() {
-        Ok(now) if now == digest => Ok(Compared(Some(now))),
+        Ok(now) if now == digest => Ok(()),
         Ok(_) => Err(format!(
             "{}: differs from what the image holds for it; run confirm-read-outs to read it again",
             path.display()
@@ -1090,7 +1070,7 @@ fn require_image_content(
                 "warning: {}: not compared with the image: {err}",
                 path.display()
             );
-            Ok(Compared(None))
+            Ok(())
         }
     }
 }
@@ -1125,7 +1105,7 @@ pub(crate) fn inode_output_records(case_dir: &Path) -> Vec<InodeOutputRecord> {
         .filter(|row| {
             matches!(
                 row.get("event").and_then(|v| v.as_str()),
-                Some(tsk::RECOVER_EVENT | tsk::EXTRACT_EVENT | crate::read_out::CONFIRM_EVENT)
+                Some(tsk::RECOVER_EVENT | tsk::EXTRACT_EVENT)
             )
         })
         .filter_map(|row| {
@@ -1663,6 +1643,7 @@ pub fn recover_batch(
             outcome.status, outcome.selector, outcome.detail
         );
     }
+    crate::read_out::settle(case_dir, false);
     // L2: one machine-readable summary line after the per-item lines (a long
     // run's head may be cut from the output the server retains).
     println!(

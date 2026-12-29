@@ -199,42 +199,52 @@ pub fn scaled_timeout_for_bytes(bytes: u64) -> u64 {
 }
 
 fn image_size_for_timeout(image: &Path) -> u64 {
-    let own = fs::metadata(image).map(|m| m.len()).unwrap_or(0);
+    image_segments(image)
+        .iter()
+        .map(|path| fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+        .sum::<u64>()
+        .max(fs::metadata(image).map(|m| m.len()).unwrap_or(0))
+}
+
+/// The files of an E01 set by name, in order; another image is itself.
+pub(crate) fn image_segments(image: &Path) -> Vec<PathBuf> {
+    let alone = || vec![image.to_owned()];
     let (Some(stem), Some(ext)) = (
         image.file_stem().and_then(|s| s.to_str()),
         image.extension().and_then(|e| e.to_str()),
     ) else {
-        return own;
+        return alone();
     };
     let lower = ext.to_ascii_lowercase();
     if !matches!(lower.as_str(), "e01" | "ex01" | "s01" | "l01") {
-        return own;
+        return alone();
     }
     let letter = lower.chars().next().unwrap_or('e');
-    let Some(dir) = image.parent() else {
-        return own;
+    let Some(entries) = image.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return alone();
     };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return own;
-    };
-    entries
+    let mut segments: Vec<_> = entries
         .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let same_stem = path.file_stem().and_then(|s| s.to_str()) == Some(stem);
-            let segment_ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase)
-                .is_some_and(|e| {
-                    (3..=4).contains(&e.len())
-                        && e.starts_with(letter)
-                        && e.chars().all(|c| c.is_ascii_alphanumeric())
-                });
-            (same_stem && segment_ext).then(|| entry.metadata().map(|m| m.len()).unwrap_or(0))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_stem().and_then(|s| s.to_str()) == Some(stem)
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .is_some_and(|e| {
+                        (3..=4).contains(&e.len())
+                            && e.starts_with(letter)
+                            && e.chars().all(|c| c.is_ascii_alphanumeric())
+                    })
         })
-        .sum::<u64>()
-        .max(own)
+        .collect();
+    segments.sort();
+    if segments.is_empty() {
+        alone()
+    } else {
+        segments
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +274,7 @@ pub fn inspect_image(
     }
     let image_path = canonical_image_path(image_path)?;
     let inspected_unix = now_unix()?;
+    let stamp = crate::card_volume::image_stamp_now(&image_path);
     let mut warnings = Vec::new();
 
     let mmls_log_path = unique_path(
@@ -398,7 +409,7 @@ pub fn inspect_image(
         mmls_log_path: &mmls_log_path,
         fls_log_path: &fls_log_path,
         entries_jsonl_path: &entries_jsonl_path,
-        volume: crate::card_volume::summary_fields(case_dir, &image_path, partition_offset)?,
+        volume: crate::card_volume::summary_fields(case_dir, &image_path, partition_offset, stamp)?,
     });
     write_text(&summary_path, &summary)
         .map_err(|err| format!("failed to write filesystem inspection summary: {err}"))?;
@@ -520,7 +531,7 @@ impl RecoverContext {
     }
 }
 
-fn runs_digest(image: &Path, runs: &[(u64, u64)], bytes: u64) -> Result<String, String> {
+pub(crate) fn runs_digest(image: &Path, runs: &[(u64, u64)], bytes: u64) -> Result<String, String> {
     let image = crate::ewf::open_image(image)?;
     let reader = crate::ewf::RunReader::new(image, runs.iter().copied(), &|_| {});
     crate::sha256::digest_reader(std::io::Read::take(reader, bytes))
@@ -1013,6 +1024,37 @@ pub(crate) fn canonical_image_path(path: &Path) -> Result<PathBuf, String> {
         return Err(format!("forensic image is not a file: {}", path.display()));
     }
     Ok(path)
+}
+
+/// A file of an image as its file system lists it now.
+pub(crate) struct ListedNow {
+    pub inode: String,
+    pub path: String,
+    pub size: Option<u64>,
+    pub deleted: bool,
+    /// Where its bytes are, from the built-in reader.
+    pub runs: Vec<(u64, u64)>,
+}
+
+/// The files of the volume at `offset` as fls lists them now. Nothing is
+/// written to a case.
+pub(crate) fn list_now(image: &Path, offset: u64) -> Result<Vec<ListedNow>, String> {
+    let output = run_capture("fls", &["fls"], &fls_args(image, offset), None)?;
+    if !output.status_success {
+        return Err(format!("fls: {}", output.stderr.trim()));
+    }
+    Ok(parse_fls_entries(&output.stdout)
+        .into_iter()
+        .filter_map(|entry| {
+            Some(ListedNow {
+                inode: entry.inode?,
+                path: entry.path?,
+                size: entry.size_bytes,
+                deleted: entry.deleted,
+                runs: Vec::new(),
+            })
+        })
+        .collect())
 }
 
 fn run_capture(

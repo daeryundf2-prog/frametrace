@@ -52,8 +52,12 @@ impl OldCase {
             let to = old.case().join(rel);
             fs::create_dir_all(to.parent().unwrap()).unwrap();
             if rel.ends_with(".json") {
-                let mut value = serde_json::from_str(&text).unwrap();
+                let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
                 old.place(&mut value);
+                if value["inspected_unix"].is_u64() {
+                    // After the image was written, which was just now.
+                    value["inspected_unix"] = (crate::util::now_unix().unwrap() + 2).into();
+                }
                 fs::write(to, value.to_string()).unwrap();
                 continue;
             }
@@ -231,11 +235,14 @@ impl OldCase {
 #[test]
 fn a_case_of_an_older_version_shows_what_it_showed() {
     let old = OldCase::open("shows");
-    old.shows_the_video();
     assert_eq!(old.rehash(), "no-recorded-hash");
     assert!(ReadOuts::load(&old.case()).sha256("vid_000001").is_none());
 
-    // The one thing held back returns without moving a file by hand.
+    // The one thing held back returns without moving a file by hand: on
+    // request, or with the next review or report.
+    let other = OldCase::open("shows-first");
+    other.shows_the_video();
+    assert_eq!(other.rehash(), "match");
     let done = confirm(&old.case(), &[], &mut |_, _| {}).unwrap();
     assert_eq!(done.confirmed, ["vid_000001"], "{done:?}");
     assert_eq!(old.rehash(), "match");

@@ -270,12 +270,11 @@ pub fn evidence_hashes(
         if field(&row, "event").as_deref() != Some("recover-inode") {
             continue;
         }
-        if let Some(sha) = field(&row, "sha256") {
-            out.insert(
-                crate::tsk::recovered_record_id(&row),
-                sha.to_ascii_lowercase(),
-            );
-        }
+        let id = crate::tsk::recovered_record_id(&row);
+        match read_outs.hash_of(&id, field(&row, "sha256")) {
+            Some(sha) => out.insert(id, sha.to_ascii_lowercase()),
+            None => out.remove(&id),
+        };
     }
     for row in lane_rows("artifacts/joined/join-log.jsonl")? {
         let row = crate::join::with_record_id(row);
@@ -1556,8 +1555,12 @@ pub fn check_signoff_with(
     // "not verified" — never "changed".
     match evidence_hashes(root) {
         Ok(current) => {
+            let read_outs = crate::read_out::ReadOuts::load(root);
             for (id, sha) in &recorded.evidence {
                 match (sha, current.get(id)) {
+                    // The image need not be at hand to see that the case
+                    // still records the comparison that was signed.
+                    (Some(sha), None) if read_outs.was_confirmed(id, sha) => {}
                     (Some(sha), Some(now)) if now.eq_ignore_ascii_case(sha) => {}
                     (Some(sha), Some(now)) => changes.push(format!(
                         "{id}: 케이스 기록의 대상 파일 해시가 서명 후 바뀜 (서명 시 {sha}, 현재 기록 {now})"
