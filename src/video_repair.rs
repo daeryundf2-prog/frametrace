@@ -50,6 +50,8 @@ pub struct RepairReport {
     pub reference_sha256: Option<String>,
     /// Frames (AVI video chunks) or NAL units (MP4) kept.
     pub units_kept: u64,
+    /// The repair considered all media sections present in the source.
+    pub multi_section_scan: bool,
     /// Source bytes left out (foreign runs skipped, data past the break).
     pub bytes_dropped: u64,
     pub resyncs: u64,
@@ -68,8 +70,17 @@ pub struct RepairReport {
 pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value, String> {
     let data = repair_bytes(source, MAX_SOURCE_BYTES)?;
     let source_sha256 = crate::sha256::digest_bytes(&data);
-    // The same bytes repaired before: hand back that copy, not another one.
-    if let Some(mut previous) = previous_repair(case_dir, &source_sha256) {
+    let avi = data.starts_with(b"RIFF") && data.get(8..12) == Some(b"AVI ");
+    // Earlier repairs only saw the first media section. Preserve the original
+    // copy but do not reuse it for a source with further sections.
+    if let Some(mut previous) = previous_repair(case_dir, &source_sha256)
+        && (previous["multi_section_scan"] == true
+            || if avi {
+                first_riff_end(&data) == data.len()
+            } else {
+                mdat_ranges(&data).len() == 1
+            })
+    {
         previous["reused"] = true.into();
         return Ok(previous);
     }
@@ -82,7 +93,7 @@ pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value,
         .filter(|stem| !stem.is_empty())
         .unwrap_or_else(|| "video".to_string());
 
-    let report = if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"AVI " {
+    let report = if avi {
         let target =
             crate::util::unique_available_path(&out_dir.join(format!("{stem}_repaired.avi")));
         let (bytes, stats) = repair_avi(&data)?;
@@ -105,12 +116,12 @@ pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value,
     } else {
         let target =
             crate::util::unique_available_path(&out_dir.join(format!("{stem}_repaired.mp4")));
-        let (start, end) = mdat_range(&data);
+        let ranges = mdat_ranges(&data);
         repair_mp4(
             case_dir,
             source,
             &data,
-            (start, end),
+            &ranges,
             &source_sha256,
             &target,
             true,
@@ -208,7 +219,7 @@ pub(crate) fn rebuild_frames(
                 case_dir,
                 raw,
                 &data,
-                (0, data.len()),
+                &[(0, data.len())],
                 &source_sha256,
                 target,
                 false,
@@ -293,6 +304,7 @@ fn empty_report(source: &Path, source_sha256: &str) -> RepairReport {
         fps: None,
         reference_path: None,
         reference_sha256: None,
+        multi_section_scan: true,
         units_kept: 0,
         bytes_dropped: 0,
         resyncs: 0,
@@ -467,15 +479,36 @@ pub(crate) fn avi_data_end(buf: &[u8], complete: bool) -> Option<usize> {
     }
 }
 
+fn first_riff_end(data: &[u8]) -> usize {
+    let declared = le32(data, 4).map_or(0, |size| size as usize + 8);
+    if declared >= 12 && data.get(declared..declared + 4) == Some(b"RIFF") {
+        declared
+    } else {
+        data.len()
+    }
+}
+
 /// Rebuilds an AVI from its header list and the intact part of its movi.
 fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
     let mut stats = AviStats::default();
     let declared = le32(data, 4).map(|size| size as usize + 8).unwrap_or(0);
     stats.riff_size_wrong = declared != data.len();
     let mut hdrl: Option<(usize, usize)> = None;
-    let mut movi: Option<(usize, usize)> = None;
+    let mut movi = Vec::new();
+    let mut boundary = first_riff_end(data);
     let mut pos = 12usize;
     while pos + 8 <= data.len() {
+        if pos == boundary
+            && data.get(pos..pos + 4) == Some(b"RIFF")
+            && data.get(pos + 8..pos + 12) == Some(b"AVIX")
+        {
+            boundary = (pos + 8 + le32(data, pos + 4).unwrap_or_default() as usize).min(data.len());
+            pos += 12;
+            continue;
+        }
+        if pos + 8 > boundary {
+            break;
+        }
         let id = &data[pos..pos + 4];
         let Some(size) = le32(data, pos + 4).map(|size| size as usize) else {
             break;
@@ -486,12 +519,12 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
         if id == b"LIST" && data.get(pos + 8..pos + 12) == Some(b"movi") {
             // A recording cut off mid-write leaves the movi size 0 or stale.
             let end = pos + 8 + size;
-            let end = if size >= 4 && end <= data.len() {
-                end
+            let end = if size >= 4 {
+                end.min(boundary)
             } else {
-                data.len()
+                boundary
             };
-            movi = Some((pos + 12, end));
+            movi.push((pos + 12, end));
             pos = end + (size & 1);
             continue;
         }
@@ -507,37 +540,38 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
     }
     let (hdrl_start, hdrl_len) =
         hdrl.ok_or("AVI header list (hdrl) not found — the header is overwritten")?;
-    let (movi_start, movi_end) = movi.ok_or("AVI movi list not found")?;
+    if movi.is_empty() {
+        return Err("AVI movi list not found".into());
+    }
     let video_handler = avi_video_handler(&data[hdrl_start..hdrl_start + hdrl_len]);
     stats.video_handler = video_handler.clone();
 
     // Walk the movi chain; the first chunk that does not parse ends it.
     let mut chunks: Vec<(usize, usize)> = Vec::new();
-    let mut p = movi_start;
-    while p + 8 <= movi_end {
-        let id = &data[p..p + 4];
-        let Some(size) = le32(data, p + 4).map(|size| size as usize) else {
-            break;
-        };
-        if !is_movi_id(id) || p + 8 + size > data.len() {
-            stats.broken_at = Some(p as u64);
-            break;
+    for (movi_start, movi_end) in movi {
+        let mut p = movi_start;
+        while p + 8 <= movi_end {
+            let id = &data[p..p + 4];
+            let Some(size) = le32(data, p + 4).map(|size| size as usize) else {
+                break;
+            };
+            if !is_movi_id(id) || p + 8 + size > movi_end {
+                break;
+            }
+            if id == b"LIST" {
+                // `rec ` groups: descend into them.
+                p += 12;
+                continue;
+            }
+            if id[0].is_ascii_digit() {
+                chunks.push((p, size));
+            }
+            p = next_movi_chunk(data, p, size);
         }
-        if id == b"LIST" {
-            // `rec ` groups: descend into them.
-            p += 12;
-            continue;
+        if p < movi_end {
+            stats.broken_at.get_or_insert(p as u64);
+            stats.bytes_dropped += (movi_end - p) as u64;
         }
-        if id[0].is_ascii_digit() {
-            chunks.push((p, size));
-        }
-        p = next_movi_chunk(data, p, size);
-    }
-    if stats.broken_at.is_none() && p < movi_end {
-        stats.broken_at = Some(p as u64);
-    }
-    if let Some(at) = stats.broken_at {
-        stats.bytes_dropped = (movi_end as u64).saturating_sub(at);
     }
     if chunks.is_empty() {
         return Err("no intact movi chunk — nothing to re-index".to_string());
@@ -1059,15 +1093,22 @@ fn parse_hvcc(config: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {
 
 /// The mdat payload range (the whole file after its leading boxes when
 /// no mdat header survives).
+#[cfg(test)]
 fn mdat_range(data: &[u8]) -> (usize, usize) {
+    mdat_ranges(data)[0]
+}
+
+fn mdat_ranges(data: &[u8]) -> Vec<(usize, usize)> {
     let top = boxes(data, 0, data.len());
-    if let Some((_, start, end)) = top.iter().find(|(k, _, _)| k == b"mdat") {
-        // A cut-off recording's mdat size often still claims the full span.
-        let end = if *end <= start + 8 { data.len() } else { *end };
-        return (*start, end.min(data.len()));
+    let mut ranges: Vec<_> = top
+        .iter()
+        .filter(|(kind, _, _)| kind == b"mdat")
+        .map(|(_, start, end)| (*start, (*end).min(data.len())))
+        .collect();
+    if ranges.is_empty() {
+        ranges.push((top.last().map_or(0, |(_, _, end)| *end), data.len()));
     }
-    let after = top.last().map_or(0, |(_, _, end)| *end);
-    (after, data.len())
+    ranges
 }
 
 fn nal_header_ok(hevc: bool, header: &[u8]) -> bool {
@@ -1453,6 +1494,7 @@ fn walk_nals_from(
             }
             if slice && !started && !key_slice(config.hevc, nal) {
                 walk.leading_dropped += 1;
+                walk.skipped += len as u64;
             } else {
                 started |= slice;
                 walk.annexb.extend_from_slice(&[0, 0, 0, 1]);
@@ -1559,7 +1601,7 @@ fn repair_mp4(
     case_dir: &Path,
     source: &Path,
     data: &[u8],
-    (start, end): (usize, usize),
+    ranges: &[(usize, usize)],
     source_sha256: &str,
     target: &Path,
     own_moov: bool,
@@ -1600,7 +1642,10 @@ fn repair_mp4(
     // The parameter sets inside the stream are its own; another camera's may
     // decode it wrongly. A reference that has the same ones also knows the
     // frame rate, which the stream alone does not tell.
-    if let Some(inband) = (start..end).find_map(|at| inband_config(&data[at..end])) {
+    if let Some(inband) = ranges
+        .iter()
+        .find_map(|&(start, end)| (start..end).find_map(|at| inband_config(&data[at..end])))
+    {
         let same = configs
             .iter()
             .position(|(known, _)| known.parameter_sets == inband.parameter_sets);
@@ -1621,7 +1666,21 @@ fn repair_mp4(
     let mut best: Option<Attempt> = None;
     let mut last_error = String::new();
     for (config, reference) in configs {
-        let walk = walk_nals(data, start, end, &config);
+        let mut walk = NalWalk::default();
+        for &(start, end) in ranges {
+            let fragment = if walk.slices == 0 {
+                walk_nals(data, start, end, &config)
+            } else {
+                walk_nals_from(data, start, end, &config, false)
+            };
+            walk.annexb.extend(fragment.annexb);
+            walk.units += fragment.units;
+            walk.slices += fragment.slices;
+            walk.skipped += fragment.skipped;
+            walk.resyncs += fragment.resyncs;
+            walk.leading_dropped += fragment.leading_dropped;
+            walk.stopped_at = walk.stopped_at.or(fragment.stopped_at);
+        }
         if walk.slices == 0 {
             last_error = "mdat에서 영상 프레임(NAL)을 찾지 못했습니다".to_string();
             continue;
@@ -1770,6 +1829,16 @@ mod tests {
         out.extend(hdrl);
         out.extend(movi);
         out
+    }
+
+    #[test]
+    fn reindex_includes_the_next_opendml_section() {
+        let mut data = broken_avi(1, false);
+        let size = (data.len() - 8) as u32;
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+        let second = list(b"movi", &chunk(b"00dc", &[0xff, 0xd8, 0, 1, 2]));
+        data.extend(chunk(b"RIFF", &[b"AVIX".as_slice(), &second].concat()));
+        assert_eq!(repair_avi(&data).unwrap().1.video_frames, 2);
     }
 
     #[test]
@@ -2008,6 +2077,12 @@ mod tests {
         let (length_size, sets) = parse_avcc(&avcc).unwrap();
         assert_eq!(length_size, 4);
         assert_eq!(sets, vec![vec![0x67, 1, 2], vec![0x68, 9]]);
+    }
+
+    #[test]
+    fn distinct_media_boxes_keep_their_own_boundaries() {
+        let data = b"\0\0\0\x0cmdatAAAA\0\0\0\x08free\0\0\0\x0cmdatBBBB";
+        assert_eq!(mdat_ranges(data), [(8, 12), (28, 32)]);
     }
 
     #[test]

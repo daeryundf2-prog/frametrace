@@ -31,6 +31,7 @@ This first implementation is the local core prototype:
 - If a previously unhashed recording changes modification time, its marks stay on the earlier version.
 - An incomplete DAV reports the channels already observed. A damaged multi-camera walk cannot fall back to an interleaved export.
 - Carving checks the source bytes of completed artifacts before resuming. A mismatch restarts automatic scanning and stops a forced resume.
+- Video repair walks successive MP4 media payloads and OpenDML AVI movie lists. A new multi-section repair keeps the earlier single-section copy.
 
 ## Tech Stack Direction
 
