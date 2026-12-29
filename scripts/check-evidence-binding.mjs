@@ -39,9 +39,10 @@ const camera = rows.slice(rows.indexOf("const BLACKVUE_SUFFIX"), rows.indexOf("f
 const fields = rows.slice(rows.indexOf("      name: video.listed_source"), rows.indexOf("      path: rawName"));
 vm.runInNewContext(`
 ${camera}
+${fn(rows, "ofListedVolume")}
 ${fn(rows, "originalPathFor")}
 ${fn(rows, "pairKeyOf")}
-const listingOrigin = { image_path: "B.img", partition_offset: 0 };
+const listingOrigin = { image_path: "B.img", image_paths: ["first/B.img", "B.img"], partition_offset: 0 };
 const listedNames = new Map([["4", "20260131_235959_NF.MP4"]]);
 const make = (image, partition, channel) => {
   const name = "20260131_235959_N" + channel;
@@ -57,5 +58,6 @@ assert.notEqual(pairKeyOf(front), pairKeyOf(make("A.img", 0, "R")));
 assert.notEqual(pairKeyOf(front), pairKeyOf(make("B.img", 1, "R")));
 const legacy = {...front, originalPath:"", inode:4};
 assert.equal(originalPathFor(legacy), front.originalPath);
+assert.equal(originalPathFor({...legacy, imagePath:"first/B.img"}), front.originalPath); // before a move
 assert.equal(originalPathFor({...legacy, imagePath:"A.img"}), "");
 `, {assert});

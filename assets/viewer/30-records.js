@@ -226,10 +226,14 @@ function originalNameFor(record) {
   return record.name || "";
 }
 
+// The listed volume under any path it was inspected at (a moved image).
+function ofListedVolume(image, offset) {
+  return !!image && !!listingOrigin && offset === listingOrigin.partition_offset &&
+    (listingOrigin.image_paths || [listingOrigin.image_path]).includes(image);
+}
 function originalPathFor(record) {
   if (record.originalPath) return record.originalPath;
-  if (!record.imagePath || !["filesystem", "video"].includes(record.kind) || !listingOrigin?.image_path ||
-      record.imagePath !== listingOrigin.image_path || record.offset !== listingOrigin.partition_offset) return "";
+  if (!["filesystem", "video"].includes(record.kind) || !ofListedVolume(record.imagePath, record.offset)) return "";
   return listedNames.get(String(record.inode)) || "";
 }
 
@@ -1302,7 +1306,7 @@ function repairedRecord(item) {
   };
 }
 const repairLog = filesystemLog.filter(item => item && item.event === "repair-video" && item.output_path && !recoveryPreviewKeys.has(recoveryKey(item.output_path)));
-const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null && listingOrigin?.image_path && row.image_path === listingOrigin.image_path && row.partition_offset === listingOrigin.partition_offset).map(row => String(row.inode)));
+const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null && ofListedVolume(row.image_path, row.partition_offset)).map(row => String(row.inode)));
 
 const records = [
   ...videos.map(video => {
