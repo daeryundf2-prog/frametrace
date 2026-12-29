@@ -1238,7 +1238,7 @@ fn parse_fls_entry(line: &str) -> Option<FlsEntry> {
     let size_bytes = columns
         .nth(4)
         .and_then(|size| size.trim().parse::<u64>().ok());
-    let deleted = tokens.contains(&"*") || path.contains("(deleted)");
+    let deleted = tokens.contains(&"*") || path.ends_with(" (deleted)");
     // A directory or TSK virtual entry ($OrphanFiles, …) is never a video,
     // whatever its name ends with — extracting one with icat fails.
     let is_container = file_type.as_deref().is_some_and(|kind| {
