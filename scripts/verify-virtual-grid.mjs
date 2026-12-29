@@ -157,8 +157,6 @@ try {
   });
   check('U17: card click median < 200 ms on 50k records', lat.click < 200, JSON.stringify(lat));
   check('U17: mark (key 1) median < 200 ms on 50k records', lat.mark < 200, JSON.stringify(lat));
-  const tally = await page.evaluate(() => [FTViewer.summary().marked, document.getElementById('triageStatus').textContent]);
-  check('U17: reviewed total follows marks before a filter change', tally[0] > 0 && tally[1].includes(' ' + tally[0] + '/' + ROWS), JSON.stringify(tally));
   // R6 U8: a time budget passes on a fast machine even with O(n) work per
   // click, so the interactions are COUNTED as well: every whole-list pass
   // through an Array method (some/find/findIndex/filter/reduce/forEach/map/

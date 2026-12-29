@@ -76,7 +76,7 @@ function setupGridDelegation() {
       event.preventDefault();
       event.stopPropagation();
       state.activeId = card.dataset.id;
-      moveActive(step, true); // The focus call below needs the new card now.
+      moveActive(step);
       els.recordGrid.querySelector(`.card[data-id="${CSS.escape(state.activeId)}"]`)?.focus();
     }
   });

@@ -260,18 +260,15 @@ function passesRest(record, chip, query) {
 // dimension's filter. One pass; memoised on the filter key minus sort,
 // and fetched once per render() and passed to both renderers.
 let facetMemo = { key: null, value: null, gen: 0 };
-function facetCounts(filtered) {
+function facetCounts() {
   const base = filterStateKey();
   const key = base === null ? null : base + "\u0001" + records.length;
   if (key !== null && facetMemo.key === key) return facetMemo.value;
   const chip = state.chip || "";
   const query = state.query || "";
   const typeCounts = new Map(), kindCounts = new Map(), dayCounts = new Map(), audioCounts = new Map(), dirCounts = new Map();
-  // With no facet selected every dimension counts the same search hits.
-  // Otherwise each count must include rows hidden by its own dimension.
-  const hits = filtered && !state.kind && !state.recType && !state.dateFrom && !state.dateTo && !state.audio && !state.dirFilter;
-  (hits ? filtered : records).forEach(record => {
-    if (!hits && !passesRest(record, chip, query)) return;
+  records.forEach(record => {
+    if (!passesRest(record, chip, query)) return;
     const k = passesKind(record), ty = passesRecType(record), d = passesDate(record), a = passesAudio(record), dir = passesDir(record);
     if (k && d && a && dir) { const tk = record.recType || "unclassified"; typeCounts.set(tk, (typeCounts.get(tk) || 0) + 1); }
     if (ty && d && a && dir) kindCounts.set(record.kind, (kindCounts.get(record.kind) || 0) + 1);
@@ -590,14 +587,13 @@ function vgRowElement(row, index) {
 
 // Create/remove only the rows whose window membership changed. `full`
 // discards every painted row (data, selection or layout changed).
-function paintVirtual(full, reveal = false) {
+function paintVirtual(full) {
   if (!vg) return;
   const grid = els.recordGrid;
   if (full) {
     vg.spacer.textContent = "";
     vg.painted.clear();
   }
-  if (reveal) scrollToActiveRow();
   const top = Math.max(0, grid.scrollTop - 2);
   const bottom = top + grid.clientHeight;
   let first = 0, last = -1;
@@ -647,9 +643,6 @@ function groupHeaderHtml(key, kind, count, collapsed) {
 
 // Scroll the active record's row into view (nearest edge), then paint it.
 function gridEnsureActiveVisible() {
-  paintVirtual(false, true);
-}
-function scrollToActiveRow() {
   if (!vg || state.activeId == null) return;
   const idx = indexInList(vg.filtered, state.activeId);
   if (idx < 0) return;
@@ -661,6 +654,7 @@ function scrollToActiveRow() {
   const viewBottom = viewTop + grid.clientHeight;
   if (row.top < viewTop) grid.scrollTop = row.top;
   else if (row.top + row.h > viewBottom) grid.scrollTop = row.top + row.h - grid.clientHeight + 4;
+  paintVirtual(false);
 }
 
 function scheduleVirtualPaint() {
@@ -682,52 +676,22 @@ if (typeof ResizeObserver === "function") {
   }).observe(els.recordGrid);
 }
 
-// A virtual list can move across page boundaries without rebuilding the
-// grid. Keep the active id synchronous for marks and the popup. Several
-// moves in the same turn only need to paint the final selection.
-let pendingGridMove = null;
-function paintGridMove() {
-  const move = pendingGridMove;
-  pendingGridMove = null;
-  if (!move || ftSignal.aborted || move.grid !== vg || move.id !== state.activeId) return;
-  gridEnsureActiveVisible();
-  renderDetails();
-}
-function moveVirtual(step, list, immediate) {
-  if (!vg || vg.filtered !== list) return false;
-  const index = indexInList(list, state.activeId);
-  const next = Math.max(0, Math.min(list.length - 1, index < 0 ? 0 : index + step));
-  const id = list[next].id;
-  playNextStage = id !== state.activeId;
-  state.activeId = id;
-  state.currentPage = Math.floor(next / state.pageSize) + 1;
-  if (!immediate && !pendingGridMove) queueMicrotask(paintGridMove);
-  pendingGridMove = { grid: vg, id };
-  if (immediate) paintGridMove();
-  return true;
-}
-
-// Marking changes the layout only if the list changed or the group
-// depends on the mark. Otherwise keep the grid, focus and thumbnails.
-function refreshVirtualMark(record, list) {
-  if (!vg || vg.filtered !== list || state.groupBy === "mark") return false;
-  const badges = els.recordGrid.querySelector(`.card[data-id="${CSS.escape(record.id)}"] .badge-row`);
-  if (badges) {
-    badges.querySelector(".mark-chip")?.remove();
-    const mark = markOf(record);
-    if (mark) {
-      const next = badges.querySelector(".anomaly, .warn, .dfl");
-      if (next) next.insertAdjacentHTML("beforebegin", markChipHtml(mark.status));
-      else badges.insertAdjacentHTML("beforeend", markChipHtml(mark.status));
+// j/k and arrow keys step through the whole list; moveActive (80-review.js)
+// only knows about pages and painted cards. Pre-select the page that holds
+// the next record so it takes its cheap same-page path, then scroll the
+// virtual row into view and paint it.
+{
+  const moveActiveByPage = moveActive;
+  moveActive = function moveActiveVirtual(step) {
+    if (vg && vg.filtered.length) {
+      const index = indexInList(vg.filtered, state.activeId);
+      const next = Math.max(0, Math.min(vg.filtered.length - 1, index < 0 ? 0 : index + step));
+      state.currentPage = Math.floor(next / state.pageSize) + 1;
     }
-  }
-  const focus = gridFocusSnapshot();
-  gridEnsureActiveVisible();
-  gridFocusRestore(focus);
-  renderMetrics();
-  renderDetails();
-  renderSaveState();
-  return true;
+    moveActiveByPage(step);
+    gridEnsureActiveVisible();
+    syncActiveCard();
+  };
 }
 
 function renderVirtualGrid(filtered) {
@@ -751,8 +715,9 @@ function renderVirtualGrid(filtered) {
   vg = { filtered, model, cols, spacer, painted: new Map(), first: 0, last: -1 };
   const activeChanged = state.activeId !== lastGridActive;
   lastGridActive = state.activeId;
-  // Reveal the selection before painting so a search only builds the final rows.
-  paintVirtual(true, activeChanged);
+  paintVirtual(true);
+  // A filter/sort/jump moved the active record: bring it into view.
+  if (activeChanged) gridEnsureActiveVisible();
 }
 
 // A grid rebuild replaces the card nodes: keyboard focus on a card, a
@@ -802,6 +767,17 @@ function renderGrid(filtered) {
   const rangeEnd = Math.min(filtered.length, start + pageRows.length);
   const rangeStart = filtered.length ? start + 1 : 0;
   els.pageStatus.textContent = `${rangeStart}–${rangeEnd} / ${filtered.length} · ${state.currentPage}/${pageCount}`;
+  // R7 U4: the incremental mark tally (30-records.js markTallyNow) — no
+  // walk of the mark map on every render (j/k re-render, a click).
+  const tally = markTallyNow().byStatus;
+  const reviewed = tally.reviewed || 0, important = tally.important || 0, pending = tally.needs_verification || 0;
+  // Status texts are plain (non-live) — one polite region (#gridLive)
+  // announces the result count, and only when the filter result changes,
+  // never on j/k or a mark.
+  if (els.triageStatus) {
+    els.triageStatus.textContent = tf("triage.line", { done: reviewed, total: records.length, imp: important, pend: pending });
+    els.triageStatus.title = els.triageStatus.textContent;
+  }
   if (els.dflSummary) {
     const { dist, screened } = dflDistribution();
     els.dflSummary.textContent = screened

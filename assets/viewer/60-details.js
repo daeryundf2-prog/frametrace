@@ -507,17 +507,7 @@ function renderMetrics() {
     const pill = n && n.closest && n.closest("button");
     if (pill) pill.classList.toggle("is-zero", String(n.textContent).trim() === "0");
   }
-  // R7 U4: the incremental mark tally (30-records.js markTallyNow) — no
-  // walk of the mark map on every render (j/k re-render, a click).
-  const { all: markCount, byStatus: tally } = markTallyNow();
-  const reviewed = tally.reviewed || 0, important = tally.important || 0, pending = tally.needs_verification || 0;
-  // Status texts are plain (non-live) — one polite region (#gridLive)
-  // announces the result count, and only when the filter result changes,
-  // never on j/k or a mark.
-  if (els.triageStatus) {
-    els.triageStatus.textContent = tf("triage.line", { done: reviewed, total: records.length, imp: important, pend: pending });
-    els.triageStatus.title = els.triageStatus.textContent;
-  }
+  const markCount = markTallyNow().all; // R7 U4: kept by changed id, not a walk of the mark map per render
   els.selectionCount.textContent = tf("sel.count", { n: state.selectedIds.size, m: markCount });
   if (typeof syncJoinButton === "function") syncJoinButton();
   if (els.caseWarnings) {
@@ -757,7 +747,7 @@ function render() {
   const filtered = filteredRecords();
   renderMetrics();
   renderChips();
-  const facets = facetCounts(filtered);
+  const facets = facetCounts();
   renderHistogram(facets.dayCounts);
   renderTree(facets);
   renderGridKeepFocus(filtered);
