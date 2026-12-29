@@ -71,6 +71,11 @@ const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) 
   check('u. only a current video track confirms a frame', find('2026-12-22', '17:00:09') === '=tail');
   check('u. audio past the last frame gives no coverage', find('2026-12-22', '17:00:10').startsWith('~'));
   check('u. container length alone is a guess', find('2026-12-22', '18:00:09') === '=container?');
+  const video = { codec_type: 'video', start_time: '0' };
+  const tagged = { ...video, tags: { DURATION: '00:00:10.000000000' } };
+  check('u. a Matroska track tag bounds the picture', span([tagged, audio]).end === 10 && !span([tagged, audio]).guessed);
+  check('u. the only track is as long as its file', span([video]).end === 60 && !span([video]).guessed);
+  check('u. with sound beside it that length is a guess', span([video, audio]).end === null && span([video, audio]).guessed);
   context.records = records;
   const channels = vm.createContext({ t: (k) => k });
   vm.runInContext(src30.slice(src30.indexOf('// BlackVue:'), src30.indexOf('function channelLabel')) + src30.slice(src30.indexOf('function pairKeyOf'), src30.indexOf('// PERF-06: pair key')), channels);

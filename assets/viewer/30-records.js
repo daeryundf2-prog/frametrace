@@ -908,10 +908,14 @@ function pictureSpan(video) {
   if (!track) return video.ffprobe_ok && (streams.length || (video.audio_codec && !video.video_codec)) ? false : null;
   const offset = track.start_time != null && probe.format?.start_time != null
     ? Number(track.start_time) - Number(probe.format.start_time) : NaN;
-  const duration = Number(track.duration);
   const start = Number.isFinite(offset) ? offset : 0;
-  return { start: Math.max(0, start), end: duration > 0 && Number.isFinite(duration) ? start + duration : null,
-    guessed: !Number.isFinite(offset) || !(duration > 0 && Number.isFinite(duration)) };
+  // Matroska keeps a track's end in a tag. The length of a file with no
+  // other track is the picture's.
+  const tag = /^(\d+):(\d\d):(\d\d(?:\.\d+)?)$/.exec(track.tags?.DURATION || "");
+  const end = [start + Number(track.duration),
+    tag ? tag[1] * 3600 + tag[2] * 60 + Number(tag[3]) - Number(probe.format?.start_time || 0) : NaN,
+    streams.length === 1 ? Number(probe.format?.duration) : NaN].find(at => Number.isFinite(at) && at > start) ?? null;
+  return { start: Math.max(0, start), end, guessed: !Number.isFinite(offset) || end === null };
 }
 function streamRate(video, key) {
   const probe = rawProbe(video);
