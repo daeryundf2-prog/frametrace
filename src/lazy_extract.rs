@@ -264,6 +264,12 @@ pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
         listed.push('\n');
     }
     let mut text = listed;
+    for message in crate::card_volume::not_compared(case_dir) {
+        text.push_str(
+            &serde_json::json!({"kind":"recovery-warning","message":message}).to_string(),
+        );
+        text.push('\n');
+    }
     text.push_str(&serde_json::json!({"kind":"listing-origin","source_key":volume.scope,"image_path":summary["image_path"],"image_paths":volume.images(),"volume_keys":volume.keys(),"partition_offset":summary["partition_offset"]}).to_string());
     Ok(text)
 }
@@ -730,9 +736,8 @@ fn refuse_foreign_extraction(case: &Path, path: &Path, wanted: &str) -> Result<(
         let now = crate::card_volume::image_stamp(Path::new(image));
         let at_hand = now.is_some()
             && (volume.keys().is_empty()
-                || crate::card_volume::present(case, Path::new(image), offset)
-                    .key
-                    .is_some_and(|key| volume.keys().contains(&key)));
+                || crate::card_volume::settled(case, Path::new(image), offset)
+                    .is_none_or(|key| volume.keys().contains(&key)));
         record.require_content(path, now.as_deref(), at_hand, || {
             tsk::recorded_digest(Path::new(image), &record.audit)
         })?;

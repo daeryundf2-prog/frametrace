@@ -38,6 +38,7 @@ pub mod package;
 pub mod paste_path;
 pub mod place_history;
 pub mod qa;
+pub(crate) mod read_out;
 pub mod recovery_scan;
 pub mod rectime;
 pub mod redact;

@@ -376,7 +376,7 @@ pub fn make_review(case_dir: &Path, redact_paths: bool, build_proxies: bool) -> 
         .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
     // R6-S1: both files are embedded into scripts of trusted pages; only
     // a JSON value ever gets there (re-serialized), anything else is null.
-    let index_json = page_json_input("db/video_index.json", &index_json);
+    let index_json = page_index(case_dir, &index_json);
     let manifest_json = page_json_input("case.json", &manifest_json);
     let redactor = crate::redact::Redactor::new(case_dir);
     let redact = |text: &str| -> String {
@@ -823,8 +823,9 @@ pub fn make_report(
     let manifest_json = read_to_string(&manifest_path)
         .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
     // R6-S1: embedded into the report's script — JSON values only.
-    let index_json = page_json_input("db/video_index.json", &index_json);
+    let index_json = page_index(case_dir, &index_json);
     let manifest_json = page_json_input("case.json", &manifest_json);
+    let index_json = with_image_warnings(case_dir, index_json);
     // D11: a log that exists but cannot be read is named in the report
     // (and on stderr) — never rendered as an empty "none" section.
     let mut read_errors: std::collections::BTreeMap<String, String> = Default::default();
@@ -1641,6 +1642,34 @@ pub fn inspect(case_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `db/video_index.json` for the generated pages: what a file at the path
+/// of an image's video says counts for the row only when it is that video.
+fn page_index(case_dir: &Path, text: &str) -> String {
+    let text = page_json_input("db/video_index.json", text);
+    let Ok(mut index) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return text;
+    };
+    crate::read_out::ReadOuts::load(case_dir).annotate(&mut index);
+    index.to_string()
+}
+
+/// Adds images taken for one card without comparing them to the warnings.
+fn with_image_warnings(case_dir: &Path, index_json: String) -> String {
+    let lines = crate::card_volume::not_compared(case_dir);
+    let Ok(mut index) = serde_json::from_str::<serde_json::Value>(&index_json) else {
+        return index_json;
+    };
+    if lines.is_empty() || !index.is_object() {
+        return index_json;
+    }
+    if !index["warnings"].is_array() {
+        index["warnings"] = serde_json::json!([]);
+    }
+    let warnings = index["warnings"].as_array_mut().expect("an array");
+    warnings.extend(lines.into_iter().map(serde_json::Value::from));
+    index.to_string()
+}
+
 /// (id, source path) pairs for every video in the case index.
 fn collect_index_videos(index_json: &str) -> Vec<serde_json::Value> {
     let Ok(mut index) = serde_json::from_str::<serde_json::Value>(index_json) else {
@@ -1812,12 +1841,17 @@ fn generate_review_thumbnails(
     // independent subprocess so parallelism is safe here — audit log appends
     // are not part of this loop).
     let mut sources = crate::media_receipt::ReviewSources::default();
+    let read_outs = crate::read_out::ReadOuts::load(case_dir);
     let mut cached_ids = Vec::new();
     let mut pending: Vec<(&str, &str)> = Vec::new();
     for row in videos {
         let (Some(id), Some(source)) = (row["id"].as_str(), row["source_path"].as_str()) else {
             continue;
         };
+        if read_outs.unconfirmed(id) {
+            stats.skipped += 1;
+            continue;
+        }
         let output = thumbs_dir.join(format!("{id}.jpg"));
         if crate::video_export::indexed_thumbnail(row, &output, &mut sources) {
             cached_ids.push(id.to_owned());
@@ -1889,7 +1923,7 @@ fn generate_review_thumbnails(
         }
     });
     stats.created = lock_or_recover(created_ids).len();
-    stats.skipped = skipped.load(std::sync::atomic::Ordering::SeqCst);
+    stats.skipped += skipped.load(std::sync::atomic::Ordering::SeqCst);
     map.extend(
         cached_ids
             .into_iter()

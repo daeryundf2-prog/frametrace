@@ -254,14 +254,9 @@ pub fn evidence_hashes(
             .map_err(|err| format!("{rel}을(를) 읽지 못했습니다: {err}"))
     };
     let mut out = std::collections::BTreeMap::new();
-    let mut extracted = None;
+    let read_outs = crate::read_out::ReadOuts::load(root);
     for row in index_rows(root)? {
-        let sha = field(&row, "sha256").or_else(|| {
-            let read = &extracted
-                .get_or_insert_with(|| crate::cli::handlers::forensic::extracted_hashes(root));
-            let path = field(&row, "source_path").filter(|_| row["listed_source"].is_object())?;
-            read.get(std::path::Path::new(&path)).cloned()
-        });
+        let sha = field(&row, "id").and_then(|id| read_outs.hash_of(&id, field(&row, "sha256")));
         if let (Some(id), Some(sha)) = (field(&row, "id"), sha) {
             out.insert(id, sha.to_ascii_lowercase());
         }

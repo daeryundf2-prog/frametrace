@@ -979,6 +979,7 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
         .filter_map(|row| Some((row["id"].as_str()?, row)))
         .collect();
     let lane = crate::audit::read_lane_rows(&case_dir.join(TELEMETRY_LOG_REL));
+    let read_outs = crate::read_out::ReadOuts::load(case_dir);
     let mut sources = crate::media_receipt::ReviewSources::default();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -1068,6 +1069,7 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
                 Some(format!("{}:{nanos}", row["size_bytes"].as_u64()?))
             });
             if index.is_err()
+                || read_outs.unconfirmed(&stem)
                 || (stem.starts_with("vid_") && current.is_none())
                 || current.is_some_and(|row| {
                     crate::model::record_os_path(row)

@@ -557,11 +557,20 @@ pub(crate) fn recorded_digest(image: &Path, record: &serde_json::Value) -> Resul
         _ => None,
     };
     if let Some(runs) = runs {
-        if record["event"] == "recover-unallocated" && record["unit_bytes"] != 1 {
-            return Err("read through a block map".into());
-        }
-        let runs: Vec<(u64, u64)> =
+        let mut runs: Vec<(u64, u64)> =
             serde_json::from_value(runs.clone()).map_err(|err| err.to_string())?;
+        // Sleuth Kit counts units from the start of the partition, and the
+        // find starts inside the first one.
+        if let Some(unit) = record["unit_bytes"].as_u64().filter(|unit| *unit > 1) {
+            let base = record["partition_offset"].as_u64().unwrap_or(0) * 512;
+            let skip = record["stream_offset"].as_u64().unwrap_or(0) % unit;
+            for (first, count) in &mut runs {
+                (*first, *count) = (base + *first * unit, *count * unit);
+            }
+            if let Some((start, bytes)) = runs.first_mut() {
+                (*start, *bytes) = (*start + skip, bytes.saturating_sub(skip));
+            }
+        }
         let bytes = record["size_bytes"]
             .as_u64()
             .ok_or("the record has no size")?;

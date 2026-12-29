@@ -429,6 +429,11 @@ fn checked_targets(case_dir: &Path) -> Result<(Vec<ScreenTarget>, usize), String
             true
         }
     });
+    let read_outs = crate::read_out::ReadOuts::load(case_dir);
+    index_rows.retain(|row| {
+        let id = row["id"].as_str().unwrap_or_default();
+        !read_outs.unconfirmed(id)
+    });
     collect_jsonl_targets(&index_rows, "id", "source_path", "index", &mut out);
     // R9 P3: lane rows through the one reader — only entries usable here
     // name a target to screen.

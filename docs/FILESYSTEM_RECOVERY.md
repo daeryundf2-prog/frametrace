@@ -130,11 +130,27 @@ copied or E01 version of an inspected image therefore keeps its records, marks
 and extracted files. Another card with equal file names, a later image of the
 same card and an image saved over the same path get their own.
 
-The digest does not read every byte. When an image has the digest of an
-inspected volume but is another file, everything already read out of that
-volume is compared with it in full. A difference makes it another volume
-(`<digest>+2`). Extracting from a path whose image was replaced since its
-inspection is refused until it is inspected again.
+The digest does not read every byte. An image with the digest of an inspected
+volume shares its records only when all footage of the two is equal: every
+recording and the free space are compared byte for byte when both images are at
+hand, with the progress shown as the job `compare-images`. A difference makes it
+another volume (`<digest>+2`). When the other image is not at hand, or cannot be
+read, only what was read out of that volume is compared; the viewer and the
+report then say `영상 전체를 비교하지 않음` for the image until it is inspected
+with both at hand. Each decision is an `identify-image-volume` entry of
+`evidence/logs/tsk-audit.jsonl`.
+
+Extracting, `recover-inode` and `scan-deleted` refuse a path whose image was
+replaced since its inspection until it is inspected again.
+An image file counts as unchanged by its size, file number and time of change.
+FAT and exFAT drives have no time of change; there the volume is read again.
+
+A file at the path of an image's video states facts about that video (hash,
+length, codec, pictures, sound, checks) only when its extraction record names
+the same volume and file, and the image, when it is at hand, holds the same
+bytes. Otherwise the report and the viewer show `확인 안 됨`. That includes
+files read out by versions that did not record the volume: move the file away,
+inspect and index the image, and it is read again.
 
 Inspections of older versions have no such digest. They match by image path,
 or by an identical listing when the image is no longer at that path.

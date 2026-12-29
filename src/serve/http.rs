@@ -1557,6 +1557,40 @@ pub(crate) struct FileIdentity {
     changed: Option<i128>,
 }
 
+impl FileIdentity {
+    /// To compare with later, also after a restart. Without the number of the
+    /// volume, which a drive may get anew each time it is connected.
+    pub(crate) fn stamp(&self) -> String {
+        let number = |n: Option<i128>| n.map_or_else(|| "-".into(), |n| n.to_string());
+        format!(
+            "{}:{}:{}:{}",
+            self.len,
+            number(self.modified_nanos.and_then(|n| n.try_into().ok())),
+            number(self.file_id.map(|id| id.1.into())),
+            number(self.changed.filter(|time| *time != 0))
+        )
+    }
+
+    /// Whether the time of change is one: later than what a program can set.
+    /// Equal times are also what a file has right after it was written.
+    pub(crate) fn changed_after_modification(&self) -> bool {
+        self.changed
+            .zip(self.modified_nanos)
+            .is_some_and(|(changed, modified)| changed > modified as i128)
+    }
+
+    /// What is left where the system keeps neither a file number nor the
+    /// time of change.
+    #[cfg(test)]
+    pub(crate) fn without_change_time(self) -> Self {
+        Self {
+            file_id: None,
+            changed: None,
+            ..self
+        }
+    }
+}
+
 /// R7-S2: [`FileIdentity`] of an open file (`None` when its metadata
 /// cannot be read).
 pub(crate) fn file_identity(file: &std::fs::File) -> Option<FileIdentity> {
@@ -1618,7 +1652,8 @@ fn windows_file_identity(file: &std::fs::File) -> (Option<(u64, u64)>, Option<i1
         )
     }
     .ok()
-    .map(|()| i128::from(basic.ChangeTime));
+    // 100 ns since 1601, as Unix nanoseconds; 0 where there is none.
+    .map(|()| (i128::from(basic.ChangeTime) - 116_444_736_000_000_000).max(0) * 100);
     (id, changed)
 }
 

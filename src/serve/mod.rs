@@ -23,6 +23,9 @@ mod finalize;
 mod finalize_journal;
 mod fs_tools;
 mod http;
+#[cfg(test)]
+pub(crate) use http::FileIdentity;
+pub(crate) use http::file_identity;
 mod jobs;
 mod marks;
 mod media;

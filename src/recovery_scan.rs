@@ -1364,6 +1364,10 @@ pub fn scan_deleted_with(
     progress: Option<&ScanProgress<'_>>,
     backend: Backend,
 ) -> Result<ScanSummary, String> {
+    // The finds are named by the listing: it must be this image's.
+    if let Ok(target) = newest_inspection(case_dir) {
+        crate::card_volume::require_inspected(case_dir, Path::new(&target.image), target.offset)?;
+    }
     match backend {
         Backend::SleuthKit => scan_deleted_tsk(case_dir, progress),
         Backend::Native => scan_deleted_native(case_dir, progress),
@@ -2986,19 +2990,15 @@ fn compare_with_image(
     if read["image_stamp"] == stamps[0] || compared().get(target) == Some(&stamps) {
         return Ok(());
     }
-    let present = || crate::card_volume::present(case_dir, image, row.partition_offset);
-    if row.volume_key.is_some()
-        && crate::card_volume::require_same(image, row.volume_key.as_deref(), &present()).is_err()
-    {
+    if crate::card_volume::settled(case_dir, image, row.partition_offset).is_some_and(|key| {
+        row.volume_key
+            .as_ref()
+            .is_some_and(|searched| *searched != key)
+    }) {
         // Another image was saved over the one searched.
         return Ok(());
     }
-    let digest = if row.byte_runs.is_empty() && row.source != "deleted-entry" {
-        // Read through a block map of Sleuth Kit; the volume was compared.
-        return Ok(());
-    } else {
-        crate::tsk::recorded_digest(image, read)
-    };
+    let digest = crate::tsk::recorded_digest(image, read);
     match digest {
         Ok(digest) if read["sha256"] == digest => {
             compared().insert(target.to_owned(), stamps);

@@ -382,6 +382,9 @@ fn inspect_image_run(
             println!("warning: {warning}");
         }
     }
+    for line in crate::card_volume::not_compared(case_dir) {
+        println!("warning: {line}");
+    }
     Ok(crate::tsk::partial_reason(&result))
 }
 
@@ -391,6 +394,7 @@ pub fn recover_inode(
     options: TskRecoverOptions,
 ) -> Result<(), String> {
     let mut options = options;
+    crate::card_volume::require_inspected(case_dir, image_file, options.partition_offset)?;
     options.inode = CardVolume::open(case_dir, image_file, options.partition_offset)?
         .inode(&options.inode)?
         .to_owned();
@@ -1073,23 +1077,6 @@ fn require_image_content(
     }
 }
 
-/// SHA-256 of the live files read out of images, by output path. The index
-/// rows of such files were written before anything was read.
-pub(crate) fn extracted_hashes(
-    case_dir: &Path,
-) -> std::collections::HashMap<std::path::PathBuf, String> {
-    inode_output_records(case_dir)
-        .into_iter()
-        .filter(|record| record.audit["event"] == tsk::EXTRACT_EVENT)
-        .filter_map(|record| {
-            Some((
-                record.output_path,
-                record.audit["sha256"].as_str()?.to_owned(),
-            ))
-        })
-        .collect()
-}
-
 /// The recorded outputs as seen from `volume`: what was read out of it, under
 /// any image path, counts as read out of `image`, and what was read out of
 /// another card once saved at that path does not.
@@ -1307,6 +1294,7 @@ pub fn recover_batch(
     timeout_secs: Option<u64>,
 ) -> Result<(), String> {
     ensure_case(case_dir)?;
+    crate::card_volume::require_inspected(case_dir, image_file, partition_offset)?;
     let volume = CardVolume::open(case_dir, image_file, partition_offset)?;
     let entries = volume.newest_listing(case_dir);
     let (selection, selection_label) = if allocated_videos {

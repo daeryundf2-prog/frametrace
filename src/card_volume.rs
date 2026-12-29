@@ -128,6 +128,8 @@ pub(crate) struct CardVolume {
     scopes: HashSet<String>,
     /// Ids an earlier deleted-video search gave entries of this volume.
     searched: HashMap<String, String>,
+    /// Its inspections, by their place in the history of the case.
+    members: HashSet<usize>,
 }
 
 impl CardVolume {
@@ -153,7 +155,7 @@ impl CardVolume {
         });
         let key = key
             .or_else(|| history[current?].key.clone())
-            .or_else(|| present(case, Path::new(&image), offset).key);
+            .or_else(|| settled(case, Path::new(&image), offset));
         let mut facts = HashMap::new();
         let mut same_listing = |a: usize, b: usize| {
             for i in [a, b] {
@@ -201,10 +203,8 @@ impl CardVolume {
                                         Ok(false) => true,
                                         _ => {
                                             key.is_some()
-                                                && crate::recovery_scan::image_key(
-                                                    Path::new(&side.image),
-                                                    offset,
-                                                ) == key
+                                                && settled(case, Path::new(&side.image), offset)
+                                                    == key
                                         }
                                     }
                             })
@@ -248,6 +248,7 @@ impl CardVolume {
             scope: Some(scopes[0].clone()),
             scopes: scopes.into_iter().collect(),
             searched: HashMap::new(),
+            members: (0..member.len()).filter(|&i| member[i]).collect(),
         };
         if volume.owns(&unscoped_owner(case, &history)) {
             volume.scope = None;
@@ -352,19 +353,40 @@ fn scope_key(image: &str, offset: u64, key: Option<&str>) -> String {
     crate::sha256::digest_bytes(name.to_string().as_bytes())
 }
 
-/// Changes when the image file is replaced or written to; no proof of what
-/// it holds. `None` for a device.
+/// Changes when the image file is replaced or written to. `None` for a
+/// device and for a file that is not there.
+///
+/// A copy brings the modification time along and leaves the creation time of
+/// the file it overwrites: only the time of change tells. FAT and exFAT have
+/// none (macOS repeats the modification time there), nor do some network
+/// drives. The volumes in the image are then read, as for their digest.
 pub(crate) fn image_stamp(image: &Path) -> Option<String> {
-    let meta = image.metadata().ok().filter(|meta| meta.is_file())?;
-    let modified = crate::audit::modified_nanos(&meta)?;
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::MetadataExt;
-        format!("{}:{}.{}", meta.ino(), meta.ctime(), meta.ctime_nsec())
-    };
-    #[cfg(not(unix))]
-    let file = format!("{:?}", meta.created().ok()?);
-    Some(format!("{}:{modified}:{file}", meta.len()))
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+    type Read = HashMap<PathBuf, (Instant, String, String)>;
+    static READ: LazyLock<Mutex<Read>> = LazyLock::new(Default::default);
+    if !image.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(image).ok()?;
+    let identity = crate::serve::file_identity(&file)?;
+    #[cfg(test)]
+    let identity = tests::as_seen_by_the_system(identity);
+    let stamp = identity.stamp();
+    if identity.changed_after_modification() {
+        return Some(stamp);
+    }
+    // One page asks many times; two seconds do not hide a replaced image.
+    let read = || READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, seen, known)) = read().get(image)
+        && at.elapsed() < Duration::from_secs(2)
+        && *seen == stamp
+    {
+        return Some(known.clone());
+    }
+    let known = format!("{stamp}:{}", volume_identity::content(image));
+    read().insert(image.to_owned(), (Instant::now(), stamp, known.clone()));
+    Some(known)
 }
 
 /// The volume at `offset` of the image as it is now.
@@ -374,60 +396,322 @@ pub(crate) struct Present {
     pub stamp: Option<String>,
 }
 
-/// Reads the volume only when the image file is not the one inspected.
-pub(crate) fn present(case: &Path, image: &Path, offset: u64) -> Present {
-    let stamp = image_stamp(image);
-    let path = norm(&crate::util::canonicalize_display(image).unwrap_or_else(|_| image.to_owned()));
-    let history = history(case).unwrap_or_default();
-    let inspected = history
+/// What the audit lane says about image files whose volume was determined:
+/// one [`IDENTIFY_EVENT`] each time another file is read.
+pub(crate) struct Identified {
+    lane: Option<std::sync::Arc<crate::audit::LaneRows>>,
+}
+
+pub(crate) const IDENTIFY_EVENT: &str = "identify-image-volume";
+/// Nothing of this digest was known before.
+const FIRST: &str = "first";
+/// All footage equals an image of the volume that was `first` or `same`.
+const SAME: &str = "same";
+/// Taken for the volume without comparing all footage.
+const NOT_COMPARED: &str = "not-compared";
+
+impl Identified {
+    pub(crate) fn load(case: &Path) -> Self {
+        let lane = crate::audit::read_lane_rows_cached(&case.join("evidence/logs/tsk-audit.jsonl"));
+        Self {
+            lane: lane
+                .inspect_err(|err| eprintln!("warning: evidence/logs/tsk-audit.jsonl: {err}"))
+                .ok(),
+        }
+    }
+
+    fn rows(&self) -> impl DoubleEndedIterator<Item = &serde_json::Value> {
+        self.lane
+            .iter()
+            .flat_map(|lane| lane.usable())
+            .map(|row| &row.value)
+    }
+
+    fn events(&self, offset: u64) -> impl DoubleEndedIterator<Item = &serde_json::Value> {
+        self.rows()
+            .filter(move |row| row["event"] == IDENTIFY_EVENT && row["partition_offset"] == offset)
+    }
+
+    fn of(&self, offset: u64, stamp: Option<&str>) -> Option<&serde_json::Value> {
+        let stamp = stamp?;
+        self.events(offset)
+            .rev()
+            .find(|row| row["image_stamp"] == stamp)
+    }
+
+    /// Whether the image file with this stamp holds all footage of `key`.
+    pub(crate) fn verified(&self, offset: u64, key: &str, stamp: Option<&str>) -> bool {
+        self.of(offset, stamp).is_some_and(|row| {
+            row["volume_key"] == key && (row["result"] == FIRST || row["result"] == SAME)
+        })
+    }
+
+    /// Whether a read-out with this hash was compared with that image file.
+    pub(crate) fn compared(&self, offset: u64, key: &str, stamp: &str, sha256: &str) -> bool {
+        self.of(offset, Some(stamp)).is_some_and(|row| {
+            row["volume_key"] == key
+                && row["read_outs"]
+                    .as_array()
+                    .is_some_and(|equal| equal.iter().any(|hash| hash == sha256))
+        })
+    }
+}
+
+/// `image` as inspections name it.
+fn spelled(image: &Path) -> String {
+    norm(&crate::util::canonicalize_display(image).unwrap_or_else(|_| image.to_owned()))
+}
+
+/// The volume this image file was determined to hold.
+fn determined(
+    history: &[Inspection],
+    identified: &Identified,
+    path: &str,
+    offset: u64,
+    stamp: Option<&str>,
+) -> Option<String> {
+    let logged = || {
+        Some(
+            identified.of(offset, stamp)?["volume_key"]
+                .as_str()?
+                .to_owned(),
+        )
+    };
+    history
         .iter()
         .rev()
         .filter(|seen| seen.image == path && seen.offset == offset)
-        .filter(|seen| stamp.is_some() && seen.stamp == stamp)
-        .find_map(|seen| seen.key.clone());
-    let read = || {
-        let key = crate::recovery_scan::image_key(image, offset)?;
-        Some(tell_apart(case, image, offset, key, &history))
+        .filter(|seen| stamp.is_some() && seen.stamp.as_deref() == stamp)
+        .find_map(|seen| seen.key.clone())
+        .or_else(logged)
+}
+
+/// The volume at `offset` without comparing images: `None` when that would
+/// be needed to say.
+pub(crate) fn settled(case: &Path, image: &Path, offset: u64) -> Option<String> {
+    let history = history(case).unwrap_or_default();
+    let identified = Identified::load(case);
+    let stamp = image_stamp(image);
+    let path = spelled(image);
+    determined(&history, &identified, &path, offset, stamp.as_deref()).or_else(|| {
+        let digest = crate::recovery_scan::image_key(image, offset)?;
+        known_keys(&history, &identified, offset, &digest)
+            .is_empty()
+            .then_some(digest)
+    })
+}
+
+/// Reads the volume only when the image file is not one read before, or not
+/// one whose footage could be compared then and can be now.
+pub(crate) fn present(case: &Path, image: &Path, offset: u64) -> Present {
+    identify(case, image, offset, true, false)
+}
+
+/// `older`: look at images of older versions as well. The first image of a
+/// digest is logged when it is `inspected`; else what is read out of it
+/// says as much.
+fn identify(case: &Path, image: &Path, offset: u64, older: bool, inspected: bool) -> Present {
+    let stamp = image_stamp(image);
+    let history = history(case).unwrap_or_default();
+    let identified = Identified::load(case);
+    let path = spelled(image);
+    let determined = determined(&history, &identified, &path, offset, stamp.as_deref());
+    if let Some(key) = &determined
+        && (identified.verified(offset, key, stamp.as_deref())
+            || !at_hand(&history, &identified, offset, key, &path)
+                .iter()
+                .any(|other| other.verified))
+    {
+        return Present {
+            key: determined,
+            stamp,
+        };
+    }
+    let Some(digest) = crate::recovery_scan::image_key(image, offset) else {
+        return Present { key: None, stamp };
     };
+    // Images an older version inspected have a name of their own first.
+    let mut identified = identified;
+    if older {
+        let mut seen = HashSet::from([path.as_str()]);
+        for old in history.iter().filter(|old| old.key.is_none()) {
+            let image = Path::new(&old.image);
+            let known = |stamp: String| identified.of(offset, Some(&stamp)).is_some();
+            if old.offset == offset
+                && seen.insert(&old.image)
+                && image_stamp(image).is_some_and(|stamp| !known(stamp))
+                && crate::recovery_scan::image_key(image, offset).as_ref() == Some(&digest)
+            {
+                identify(case, image, offset, false, true);
+            }
+        }
+        identified = Identified::load(case);
+    }
+    let known = known_keys(&history, &identified, offset, &digest);
+    let of_file = |key: &String| {
+        let stamps = identified
+            .rows()
+            .filter(|row| row["partition_offset"] == offset && row["volume_key"] == key.as_str())
+            .map(|row| row["image_stamp"].as_str())
+            .chain(
+                history
+                    .iter()
+                    .filter(|seen| seen.offset == offset && seen.key.as_ref() == Some(key))
+                    .map(|seen| seen.stamp.as_deref()),
+            );
+        stamp.is_some() && stamps.into_iter().all(|seen| seen == stamp.as_deref())
+    };
+    // Known from this very file only.
+    let own = known.iter().find(|key| of_file(key));
+    let found = if known.is_empty() || own.is_some() {
+        Found {
+            key: own.cloned().unwrap_or(digest),
+            event: serde_json::json!({"result": FIRST}),
+        }
+    } else {
+        tell_apart(case, image, offset, digest, &known, &history, &identified)
+    };
+    if stamp.is_some() && (inspected || !known.is_empty() && own.is_none()) {
+        let mut event = found.event;
+        event["schema_version"] = 1.into();
+        event["event"] = IDENTIFY_EVENT.into();
+        event["identified_unix"] = crate::util::now_unix().unwrap_or_default().into();
+        event["image_path"] = path.into();
+        event["image_stamp"] = stamp.clone().into();
+        event["partition_offset"] = offset.into();
+        event["volume_key"] = found.key.as_str().into();
+        if let Err(err) = crate::tsk::append_tsk_audit(case, &event.to_string()) {
+            eprintln!("warning: {err}");
+        }
+    }
     Present {
-        key: inspected.or_else(read),
+        key: Some(found.key),
         stamp,
     }
 }
 
+/// The volumes with this digest, `<digest>` or `<digest>+<n>`.
+fn known_keys(
+    history: &[Inspection],
+    identified: &Identified,
+    offset: u64,
+    digest: &str,
+) -> Vec<String> {
+    let mut known = Vec::new();
+    let logged = identified
+        .rows()
+        .filter(|row| row["partition_offset"] == offset)
+        .filter_map(|row| volume_identity::stored(row["volume_key"].as_str()));
+    for key in history
+        .iter()
+        .filter(|seen| seen.offset == offset)
+        .filter_map(|seen| seen.key.clone())
+        .chain(logged)
+    {
+        if key.split('+').next() == Some(digest) && !known.contains(&key) {
+            known.push(key);
+        }
+    }
+    known
+}
+
+struct AtHand {
+    image: String,
+    verified: bool,
+}
+
+/// The other image files of volume `key` that are still where, and what,
+/// they were.
+fn at_hand(
+    history: &[Inspection],
+    identified: &Identified,
+    offset: u64,
+    key: &str,
+    except: &str,
+) -> Vec<AtHand> {
+    let inspected = history
+        .iter()
+        .filter(|seen| seen.offset == offset && seen.key.as_deref() == Some(key))
+        .filter_map(|seen| Some((seen.image.as_str(), seen.stamp.as_deref()?)));
+    let logged = identified
+        .rows()
+        .filter(|row| row["partition_offset"] == offset && row["volume_key"] == key)
+        .filter_map(|row| Some((row["image_path"].as_str()?, row["image_stamp"].as_str()?)));
+    let mut now = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut found: Vec<_> = inspected
+        .chain(logged)
+        .filter(|(image, _)| *image != except)
+        .filter(|(image, stamp)| {
+            let now = now
+                .entry(*image)
+                .or_insert_with(|| image_stamp(Path::new(image)));
+            now.as_deref() == Some(stamp) && seen.insert(*image)
+        })
+        .map(|(image, stamp)| AtHand {
+            image: image.to_owned(),
+            verified: identified.verified(offset, key, Some(stamp)),
+        })
+        .collect();
+    found.sort_by_key(|other| !other.verified);
+    found
+}
+
+struct Found {
+    key: String,
+    event: serde_json::Value,
+}
+
 /// The digest samples the recordings, so two images can differ in a place it
-/// did not read. What was already read out of a volume of this digest is
-/// compared in full: an image that gives other bytes there is another
-/// volume, `<digest>+<n>`.
+/// did not read. An image is another image's volume only when all footage of
+/// the two is equal. With no other image at hand, what was read out of the
+/// volume is compared; a difference makes it a volume of its own,
+/// `<digest>+<n>`, and equality is recorded as not compared in full.
 fn tell_apart(
     case: &Path,
     image: &Path,
     offset: u64,
     digest: String,
+    known: &[String],
     history: &[Inspection],
-) -> String {
-    let mut known: Vec<&str> = Vec::new();
-    for seen in history.iter().filter(|seen| seen.offset == offset) {
-        if let Some(key) = seen.key.as_deref()
-            && key.split('+').next() == Some(&digest)
-            && !known.contains(&key)
-        {
-            known.push(key);
+    identified: &Identified,
+) -> Found {
+    let path = spelled(image);
+    // The best of what was not ruled out: `(read-outs that are equal, key)`.
+    let mut likely: Option<(Vec<&str>, &String)> = None;
+    for key in known {
+        if let Some(other) = at_hand(history, identified, offset, key, &path).first() {
+            match compare(case, Path::new(&other.image), image, offset) {
+                Ok(true) => {
+                    let result = if other.verified { SAME } else { NOT_COMPARED };
+                    return Found {
+                        key: key.clone(),
+                        event: serde_json::json!({"result": result, "compared_with": other.image}),
+                    };
+                }
+                Ok(false) => continue,
+                Err(err) => eprintln!(
+                    "warning: {} and {} were not compared: {err}",
+                    image.display(),
+                    other.image
+                ),
+            }
         }
-    }
-    if known.is_empty() {
-        return digest;
-    }
-    let lane = crate::audit::read_lane_rows(&case.join("evidence/logs/tsk-audit.jsonl"))
-        .map(|lane| lane.usable_values())
-        .unwrap_or_default();
-    let mut untested = None;
-    for &key in &known {
+        let of_key = || {
+            identified.rows().filter(move |row| {
+                row["volume_key"] == *key
+                    && row["partition_offset"] == offset
+                    && row["event"] != IDENTIFY_EVENT
+                    && row["sha256"].is_string()
+            })
+        };
+        let from_verified = |row: &&serde_json::Value| {
+            identified.verified(offset, key, row["image_stamp"].as_str())
+        };
+        let any = of_key().any(|row| from_verified(&row));
         // Read-outs of one place (a second copy) are compared once.
-        let read: HashMap<String, &serde_json::Value> = lane
-            .iter()
-            .filter(|row| row["volume_key"] == key && row["partition_offset"] == offset)
-            .filter(|row| row["sha256"].is_string())
+        let read: HashMap<String, &serde_json::Value> = of_key()
+            .filter(|row| !any || from_verified(row))
             .map(|row| {
                 let place = [
                     &row["event"],
@@ -438,22 +722,108 @@ fn tell_apart(
                 (serde_json::json!(place).to_string(), row)
             })
             .collect();
-        let mut same = 0;
+        let mut equal = Vec::new();
         let differs = read.values().any(|row| {
             match crate::tsk::recorded_digest(image, row) {
-                Ok(now) if row["sha256"] == now => same += 1,
+                Ok(now) if row["sha256"] == now => equal.extend(row["sha256"].as_str()),
                 Ok(_) => return true,
                 Err(_) => {}
             }
             false
         });
-        match (differs, same) {
-            (true, _) => {}
-            (false, 0) => untested = untested.or(Some(key)),
-            (false, _) => return key.to_owned(),
+        if !differs
+            && likely
+                .as_ref()
+                .is_none_or(|best| best.0.len() < equal.len())
+        {
+            likely = Some((equal, key));
         }
     }
-    untested.map_or_else(|| format!("{digest}+{}", known.len() + 1), str::to_owned)
+    match likely {
+        Some((equal, key)) => Found {
+            key: key.clone(),
+            event: serde_json::json!({"result": NOT_COMPARED, "read_outs": equal}),
+        },
+        None => {
+            let free = (2..).map(|n| format!("{digest}+{n}"));
+            let key = if known.contains(&digest) {
+                free.into_iter().find(|key| !known.contains(key))
+            } else {
+                Some(digest)
+            };
+            Found {
+                key: key.expect("a free number"),
+                event: serde_json::json!({"result": FIRST}),
+            }
+        }
+    }
+}
+
+/// [`volume_identity::same_footage`], shown as a job when it takes a while.
+fn compare(case: &Path, a: &Path, b: &Path, offset: u64) -> Result<bool, String> {
+    use crate::case_db;
+    let began = std::time::Instant::now();
+    let mut shown = began;
+    let mut job = None;
+    let result = volume_identity::same_footage(a, b, offset, &mut |done, total| {
+        if shown.elapsed() < std::time::Duration::from_secs(2) {
+            return;
+        }
+        shown = std::time::Instant::now();
+        let (done, total) = (done >> 20, total.div_ceil(1 << 20));
+        println!("comparing the footage of two images: {done} of {total} MB");
+        let job = job.get_or_insert_with(|| {
+            case_db::start_job(case, "compare-images", b, Some(total), "{}").ok()
+        });
+        if let Some(job) = job {
+            let _ = case_db::report_job_progress(case, &job.job_id, Some(total), done);
+        }
+    });
+    if let Some(job) = job.flatten() {
+        let _ = match &result {
+            Ok(_) => case_db::complete_job(case, &job.job_id, 1, "compare-images completed"),
+            Err(err) => case_db::fail_job(case, &job.job_id, err),
+        };
+    }
+    result
+}
+
+/// One line for every image taken for the same card as another one although
+/// their footage was not compared in full.
+pub(crate) fn not_compared(case: &Path) -> Vec<String> {
+    let history = history(case).unwrap_or_default();
+    let identified = Identified::load(case);
+    let mut done = HashSet::new();
+    let mut lines = Vec::new();
+    for seen in history.iter().rev() {
+        if !done.insert((&seen.image, seen.offset)) {
+            continue;
+        }
+        let Ok(volume) =
+            CardVolume::load(case, Path::new(&seen.image), seen.offset, seen.key.clone())
+        else {
+            continue;
+        };
+        let verified = seen
+            .key
+            .as_deref()
+            .is_some_and(|key| identified.verified(seen.offset, key, seen.stamp.as_deref()));
+        let other = history.iter().enumerate().find(|(i, other)| {
+            volume.members.contains(i)
+                && match (&other.stamp, &seen.stamp) {
+                    (Some(a), Some(b)) => a != b && !verified,
+                    // By an older version: which bytes it saw is not known.
+                    _ => other.image != seen.image || seen.stamp.is_some(),
+                }
+        });
+        if let Some((_, other)) = other {
+            lines.push(format!(
+                "{} — 같은 카드({})로 보았지만 영상 전체를 비교하지 않음",
+                seen.image, other.image
+            ));
+        }
+    }
+    lines
 }
 
 /// Refuses to read for a listing or search of another volume than the image
@@ -464,12 +834,26 @@ pub(crate) fn require_same(
     present: &Present,
 ) -> Result<(), String> {
     match (volume_identity::stored(listed), &present.key) {
-        (Some(listed), Some(now)) if listed != *now => Err(format!(
+        (Some(listed), now) if now.as_ref() != Some(&listed) => Err(format!(
             "{}: the image at this path is no longer the one that was inspected; inspect it again",
             image.display()
         )),
         _ => Ok(()),
     }
+}
+
+/// [`require_same`] for the newest inspection of `image`, if there is one.
+pub(crate) fn require_inspected(case: &Path, image: &Path, offset: u64) -> Result<(), String> {
+    let path = spelled(image);
+    let listed = history(case)?
+        .into_iter()
+        .rev()
+        .find(|seen| seen.image == path && seen.offset == offset)
+        .and_then(|seen| seen.key);
+    if listed.is_none() {
+        return Ok(());
+    }
+    require_same(image, listed.as_deref(), &present(case, image, offset))
 }
 
 /// `volume_key`, `image_stamp` and `unscoped_ids` of a new inspection
@@ -480,7 +864,7 @@ pub(crate) fn summary_fields(
     image: &Path,
     offset: u64,
 ) -> Result<serde_json::Value, String> {
-    let Present { key, stamp } = present(case, image, offset);
+    let Present { key, stamp } = identify(case, image, offset, true, true);
     let mut unscoped = unscoped_owner(case, &history(case)?);
     if unscoped.is_null() {
         unscoped = owner(&norm(image), offset, key.as_deref());

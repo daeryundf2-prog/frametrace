@@ -533,8 +533,11 @@ pub fn read_index(case_dir: &Path) -> Result<Vec<IndexRow>, String> {
 
 fn measurement_index(case_dir: &Path) -> Result<(Vec<IndexRow>, usize), String> {
     let (values, skipped) = crate::scan::index_values(case_dir)?;
-    let rows: Vec<_> = values.iter().filter_map(IndexRow::from_json).collect();
+    let mut rows: Vec<_> = values.iter().filter_map(IndexRow::from_json).collect();
     let skipped = skipped + values.len() - rows.len();
+    // Another image's file at a row's path has another sound.
+    let read_outs = crate::read_out::ReadOuts::load(case_dir);
+    rows.retain(|row| !read_outs.unconfirmed(&row.id));
     Ok((rows, skipped))
 }
 

@@ -1900,6 +1900,7 @@ pub fn plan_with_tools(
 ) -> Result<JoinPlan, String> {
     validate_request(ids, tolerance)?;
     let rows = index_rows(case_dir)?;
+    let read_outs = crate::read_out::ReadOuts::load(case_dir);
     let mut inputs: Vec<Option<SegmentInput>> = Vec::with_capacity(ids.len());
     let mut to_probe: Vec<(usize, PathBuf)> = Vec::new();
     for id in ids {
@@ -1927,6 +1928,12 @@ pub fn plan_with_tools(
         // non-Unicode name resolves to its own file, not to the lossy
         // display spelling.
         let raw_path = crate::model::record_os_path(row).unwrap_or_default();
+        if read_outs.unconfirmed(id) {
+            inputs.push(not_indexed(
+                "이 자리의 파일이 색인된 이미지에서 꺼낸 것인지 확인되지 않았습니다",
+            ));
+            continue;
+        }
         let source_path = match crate::model::canonicalize_lossless(&raw_path) {
             Ok(path) if path.is_file() => path,
             _ => {

@@ -1985,7 +1985,7 @@ document.getElementById("btnSummary").addEventListener("click", () => {
     const memo = (state.notes[record.id] || "").trim();
     const warnings = [...(record.warnings || []), ...(record.anomalies || []).map(item => item.kind)];
     if (record.hashStatus && record.hashStatus !== "complete") {
-      const key = { skipped: "report.hashSkipped", error: "report.hashFailed", "changed-during-hash": "report.hashChanged" }[record.hashStatus];
+      const key = { skipped: "report.hashSkipped", error: "report.hashFailed", "changed-during-hash": "report.hashChanged", unconfirmed: "report.hashUnconfirmed" }[record.hashStatus];
       warnings.push(key ? t(key) + " (" + record.hashStatus + ")" : "SHA-256 (" + record.hashStatus + ")");
     }
     const warn = warnings.join("; ");

@@ -12,6 +12,7 @@
 use crate::sha256::Sha256Stream;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 const PREFIX: &str = "v2:";
 const SAMPLED: &str = "v2:sampled:";
@@ -49,9 +50,9 @@ pub(crate) fn volume_key(reader: &mut (impl Read + Seek), base: u64) -> Option<S
     let mut boot = read_at(reader, base, 512).ok()?;
     boot.resize(512, 0);
     if crate::fatfs::probe(&boot).is_some() {
-        fat(reader, base, boot, &mut digest).ok()?;
+        fat(reader, base, boot, &mut digest, None).ok()?;
     } else if boot[3..11] == *b"NTFS    " {
-        ntfs(reader, base, &boot, &mut digest).ok()?;
+        ntfs(reader, base, &boot, &mut digest, None).ok()?;
     } else if len <= WHOLE_BYTES {
         reader.seek(SeekFrom::Start(base)).ok()?;
         let mut buffer = vec![0; len.min(1 << 20) as usize];
@@ -70,6 +71,105 @@ pub(crate) fn volume_key(reader: &mut (impl Read + Seek), base: u64) -> Option<S
         return Some(format!("{SAMPLED}{}", digest.finish()));
     }
     Some(format!("{PREFIX}{}", digest.finish()))
+}
+
+/// What the image file holds, as far as the digests of its volumes tell.
+pub(crate) fn content(image: &Path) -> String {
+    let mut digest = Sha256Stream::default();
+    if let Ok(mut reader) = crate::ewf::open_image(image) {
+        let ntfs = read_at(&mut reader, 0, 512)
+            .is_ok_and(|boot| boot.get(3..11) == Some(b"NTFS    ".as_slice()));
+        let mut starts: Vec<u64> = match crate::fatfs::partitions(&mut reader) {
+            Ok(found) if !ntfs => found.iter().map(|partition| partition.start).collect(),
+            _ => Vec::new(),
+        };
+        if starts.is_empty() {
+            starts.push(0);
+        }
+        for start in starts {
+            let key = volume_key(&mut reader, start);
+            digest.update(key.as_deref().unwrap_or("unreadable").as_bytes());
+        }
+    }
+    digest.finish()[..32].to_owned()
+}
+
+/// Byte runs of a volume.
+type Runs = Vec<(u64, u64)>;
+
+/// Every place of the volume that holds footage or may: the recordings and
+/// the free space, where deleted ones are. All of it on a file system that
+/// is not read here.
+fn footage(reader: &mut (impl Read + Seek), base: u64) -> Result<Runs, String> {
+    let end = reader.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let mut boot = read_at(reader, base, 512).map_err(|e| e.to_string())?;
+    boot.resize(512, 0);
+    let (mut runs, mut unused) = (Runs::new(), Sha256Stream::default());
+    if crate::fatfs::probe(&boot).is_some() {
+        fat(reader, base, boot, &mut unused, Some(&mut runs))?;
+    } else if boot[3..11] == *b"NTFS    " {
+        ntfs(reader, base, &boot, &mut unused, Some(&mut runs))?;
+    } else {
+        runs.push((base, end.saturating_sub(base)));
+    }
+    runs.sort_unstable();
+    let mut merged = Runs::new();
+    for (start, bytes) in runs {
+        let stop = start.saturating_add(bytes).min(end);
+        match merged.last_mut() {
+            Some(last) if start <= last.0 + last.1 => {
+                last.1 = last.1.max(stop.saturating_sub(last.0))
+            }
+            _ if start < stop => merged.push((start, stop - start)),
+            _ => {}
+        }
+    }
+    Ok(merged)
+}
+
+/// Whether the volumes at `offset` (in sectors) of two images hold the same
+/// footage, byte for byte. `progress(done, total)` counts bytes.
+pub(crate) fn same_footage(
+    a: &Path,
+    b: &Path,
+    offset: u64,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<bool, String> {
+    const STEP: u64 = 8 << 20;
+    let base = offset
+        .checked_mul(512)
+        .ok_or("partition offset overflows")?;
+    let mut images = [crate::ewf::open_image(a)?, crate::ewf::open_image(b)?];
+    let runs = footage(&mut images[0], base)?;
+    if runs != footage(&mut images[1], base)? {
+        return Ok(false);
+    }
+    let total = runs.iter().map(|run| run.1).sum();
+    let mut done = 0;
+    let [first, second] = &mut images;
+    for (start, bytes) in runs {
+        let mut at = 0;
+        while at < bytes {
+            let take = (bytes - at).min(STEP);
+            // Two drives are read at once.
+            let (one, two) = std::thread::scope(|scope| {
+                let one = scope.spawn(|| read_at(first, start + at, take));
+                let two = read_at(second, start + at, take);
+                (one.join().expect("image reader"), two)
+            });
+            let (one, two) = (
+                one.map_err(|e| e.to_string())?,
+                two.map_err(|e| e.to_string())?,
+            );
+            if one != two {
+                return Ok(false);
+            }
+            at += take;
+            done += take;
+            progress(done, total);
+        }
+    }
+    Ok(true)
 }
 
 /// Up to `bytes` at `at`, less at the end of the image.
@@ -131,6 +231,7 @@ fn fat(
     base: u64,
     mut boot: Vec<u8>,
     digest: &mut Sha256Stream,
+    footage: Option<&mut Runs>,
 ) -> Result<(), String> {
     use crate::fatfs::{FsKind, Volume};
     let mut volume = Volume::open(&mut *reader, base)?;
@@ -176,8 +277,27 @@ fn fat(
             }
         }
     }
-    drop(volume);
-    sample_files(reader, &recordings, digest);
+    let Some(footage) = footage else {
+        drop(volume);
+        sample_files(reader, &recordings, digest);
+        return Ok(());
+    };
+    for entry in &scan.live {
+        if crate::tsk::path_has_video_extension(&entry.name) {
+            footage.extend(volume.file_runs(entry)?);
+        }
+    }
+    let unit = volume.cluster_bytes();
+    for cluster in (0..volume.cluster_count()).map(|index| (index + 2) as u32) {
+        if volume.is_allocated(cluster) == Some(false)
+            && let Some(start) = volume.cluster_offset(cluster)
+        {
+            match footage.last_mut() {
+                Some(last) if last.0 + last.1 == start => last.1 += unit,
+                _ => footage.push((start, unit)),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -198,6 +318,8 @@ fn le64(bytes: &[u8], at: usize) -> Option<u64> {
 
 /// Records before this one are the file system's own files.
 const FIRST_USER_RECORD: u64 = 24;
+/// `$Bitmap`: a bit for every cluster in use.
+const BITMAP_RECORD: u64 = 6;
 /// The folder of the change journal and other bookkeeping.
 const EXTEND_RECORD: u64 = 11;
 
@@ -207,6 +329,7 @@ fn ntfs(
     base: u64,
     boot: &[u8],
     digest: &mut Sha256Stream,
+    mut footage: Option<&mut Runs>,
 ) -> Result<(), String> {
     let geometry = || {
         let sector = le16(boot, 11).filter(|n| (256..=4096).contains(n))? as u64;
@@ -237,6 +360,7 @@ fn ntfs(
     let (mut next, mut number, mut files) = (0u64, 0u64, 0u64);
     let mut pending = Vec::new();
     let mut recordings = Vec::new();
+    let mut bitmap = Runs::new();
     while let Some(runs) = extents.remove(&next) {
         for (start, bytes) in runs {
             next += bytes / cluster;
@@ -256,6 +380,15 @@ fn ntfs(
                     if record.base == Some(0) {
                         extents.extend(record.data);
                         continue;
+                    }
+                    if let Some(footage) = footage.as_deref_mut()
+                        && let Some((_, runs)) = &record.data
+                    {
+                        if this == BITMAP_RECORD {
+                            bitmap.extend(runs);
+                        } else if this >= FIRST_USER_RECORD && record.video != Some(false) {
+                            footage.extend(runs);
+                        }
                     }
                     if this < FIRST_USER_RECORD
                         || record.base.is_some_and(|base| base < FIRST_USER_RECORD)
@@ -284,6 +417,25 @@ fn ntfs(
     }
     if files == 0 && number <= FIRST_USER_RECORD {
         return Err("the MFT is outside the image".into());
+    }
+    if let Some(footage) = footage {
+        let mut place = base;
+        for (start, bytes) in bitmap {
+            let map = read_at(reader, start, bytes).map_err(|e| e.to_string())?;
+            for used in map
+                .iter()
+                .flat_map(|byte| (0..8).map(move |bit| byte >> bit & 1))
+            {
+                if used == 0 {
+                    match footage.last_mut() {
+                        Some(last) if last.0 + last.1 == place => last.1 += cluster,
+                        _ => footage.push((place, cluster)),
+                    }
+                }
+                place += cluster;
+            }
+        }
+        return Ok(());
     }
     sample_files(reader, &recordings, digest);
     Ok(())

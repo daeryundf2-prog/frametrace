@@ -1330,12 +1330,13 @@ fn container_stream_findings(rows: &[IndexedRow]) -> Vec<Finding> {
 /// reachable DAV the frame walker cannot parse yields a
 /// `dav-parse-limitation` finding instead of being dropped silently.
 fn dav_frame_gap_findings(case_dir: &Path, rows: &[IndexedRow]) -> Vec<Finding> {
-    let _ = case_dir;
+    let read_outs = crate::read_out::ReadOuts::load(case_dir);
     let mut out = Vec::new();
     for row in rows {
         let os_path = row.os_path();
         let path = os_path.as_path();
-        if !path.is_file() {
+        // Another image's file at this path says nothing about the row.
+        if read_outs.unconfirmed(&row.id) || !path.is_file() {
             continue;
         }
         if path
@@ -1574,27 +1575,11 @@ pub fn read_indexed_rows(case_dir: &Path) -> Result<Vec<IndexedRow>, String> {
             ));
         }
     };
-    let mut extracted = None;
+    let read_outs = crate::read_out::ReadOuts::load(case_dir);
     Ok(text
         .lines()
         .filter(|line| !line.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .map(|mut value| {
-            // A video of an image has its hash from the read-out.
-            if value["sha256"].is_null()
-                && value["listed_source"].is_object()
-                && let Some(path) = value["source_path"].as_str().map(std::path::Path::new)
-                && let Some(hash) = extracted
-                    .get_or_insert_with(|| {
-                        crate::cli::handlers::forensic::extracted_hashes(case_dir)
-                    })
-                    .get(path)
-                && path.is_file()
-            {
-                value["sha256"] = hash.as_str().into();
-            }
-            value
-        })
         .map(|value| IndexedRow {
             id: value
                 .get("id")
@@ -1606,10 +1591,10 @@ pub fn read_indexed_rows(case_dir: &Path) -> Result<Vec<IndexedRow>, String> {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            sha256: value
-                .get("sha256")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
+            sha256: read_outs.hash_of(
+                value["id"].as_str().unwrap_or_default(),
+                value["sha256"].as_str().map(str::to_string),
+            ),
             size_bytes: value.get("size_bytes").and_then(serde_json::Value::as_u64),
             // E8: 0 is the "no timestamp" placeholder, never 1970.
             modified_unix: value
