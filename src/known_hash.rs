@@ -13,8 +13,8 @@
 //! means the *recorded* hash matched the list, not that the bytes on disk
 //! were re-verified.
 
-use crate::anomaly::{IndexedRow, read_indexed_rows};
 use crate::audit;
+use crate::scan::IndexRow as IndexedRow;
 use crate::util::{json_escape, now_unix, read_to_string};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,7 @@ pub struct KnownHashResult {
     pub generated_unix: u64,
     pub list_size: usize,
     pub ignored_list_lines: usize,
+    pub skipped_index_lines: usize,
     pub known_count: usize,
     pub unknown_count: usize,
     pub unhashed_count: usize,
@@ -44,7 +45,9 @@ pub fn filter_known_hashes(
 ) -> Result<KnownHashResult, String> {
     crate::tool_policy::require_case_output_path(case_dir, output_path, "known-hash filter")?;
     let (known_hashes, ignored_list_lines) = read_hash_list(hash_list_path)?;
-    let rows = read_indexed_rows(case_dir)?;
+    let index = crate::scan::read_index_rows(case_dir)?;
+    let skipped_index_lines = index.skipped_lines();
+    let rows = index.rows;
 
     let mut known = Vec::new();
     let mut unknown = Vec::new();
@@ -64,6 +67,7 @@ pub fn filter_known_hashes(
         generated_unix,
         known_hashes.len(),
         ignored_list_lines,
+        skipped_index_lines,
         &known,
         &unknown,
         &unhashed,
@@ -76,7 +80,7 @@ pub fn filter_known_hashes(
         &report,
     )?;
     let line = format!(
-        "{{\"schema_version\":1,\"event\":\"known-hash-filter\",\"generated_unix\":{},\"label\":\"{}\",\"hash_list\":\"{}\",\"report_path\":\"{}\",\"list_size\":{},\"ignored_list_lines\":{},\"known\":{},\"unknown\":{},\"unhashed\":{}}}",
+        "{{\"schema_version\":1,\"event\":\"known-hash-filter\",\"generated_unix\":{},\"label\":\"{}\",\"hash_list\":\"{}\",\"report_path\":\"{}\",\"list_size\":{},\"skipped_index_lines\":{skipped_index_lines},\"ignored_list_lines\":{},\"known\":{},\"unknown\":{},\"unhashed\":{}}}",
         generated_unix,
         LABEL,
         json_escape(&hash_list_path.to_string_lossy()),
@@ -93,6 +97,7 @@ pub fn filter_known_hashes(
         generated_unix,
         list_size: known_hashes.len(),
         ignored_list_lines,
+        skipped_index_lines,
         known_count: known.len(),
         unknown_count: unknown.len(),
         unhashed_count: unhashed.len(),
@@ -107,7 +112,7 @@ fn read_hash_list(path: &Path) -> Result<(HashSet<String>, usize), String> {
         .map_err(|err| format!("failed to read hash list {}: {err}", path.display()))?;
     let mut hashes = HashSet::new();
     let mut ignored = 0usize;
-    for line in text.lines() {
+    for line in text.strip_prefix('\u{feff}').unwrap_or(&text).lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
@@ -153,12 +158,13 @@ fn report_json(
     generated_unix: u64,
     list_size: usize,
     ignored_list_lines: usize,
+    skipped_index_lines: usize,
     known: &[&IndexedRow],
     unknown: &[&IndexedRow],
     unhashed: &[&IndexedRow],
 ) -> String {
     format!(
-        "{{\n  \"schema_version\": 1,\n  \"label\": \"{}\",\n  \"generated_unix\": {},\n  \"case_dir\": \"{}\",\n  \"hash_list\": \"{}\",\n  \"summary\": {{\"list_size\": {}, \"ignored_list_lines\": {}, \"known\": {}, \"unknown\": {}, \"unhashed\": {}}},\n  \"known\": [{}],\n  \"unknown\": [{}],\n  \"unhashed\": [{}]\n}}\n",
+        "{{\n  \"schema_version\": 1,\n  \"label\": \"{}\",\n  \"generated_unix\": {},\n  \"case_dir\": \"{}\",\n  \"hash_list\": \"{}\",\n  \"summary\": {{\"list_size\": {}, \"skipped_index_lines\":{skipped_index_lines},\"ignored_list_lines\": {}, \"known\": {}, \"unknown\": {}, \"unhashed\": {}}},\n  \"known\": [{}],\n  \"unknown\": [{}],\n  \"unhashed\": [{}]\n}}\n",
         LABEL,
         generated_unix,
         json_escape(&case_dir.to_string_lossy()),
@@ -245,6 +251,27 @@ mod tests {
                 .unwrap();
         assert_eq!(verification.entries, 1);
         let _ = fs::remove_dir_all(&case_dir);
+    }
+
+    #[test]
+    fn bom_and_broken_index_lines_are_accounted_for() {
+        let case = temp_case(
+            "bom",
+            &format!("{}{{\n{}", row("a", "a", Some(SHA_C)), row("b", "b", None)),
+        );
+        let list = write_list(&case, "bom.txt", &format!("\u{feff}{SHA_C}"));
+        let result =
+            filter_known_hashes(&case, &list, &case.join("reports/known-hash-filter.json"))
+                .unwrap();
+        assert_eq!(
+            (
+                result.known_count,
+                result.unhashed_count,
+                result.skipped_index_lines
+            ),
+            (1, 1, 1)
+        );
+        fs::remove_dir_all(case).unwrap();
     }
 
     #[test]
