@@ -22,7 +22,7 @@ pub(crate) struct Inspection {
     /// The volume digest; `None` when it could not be read.
     pub key: Option<String>,
     /// [`image_stamp`] of the image when it was inspected.
-    stamp: Option<String>,
+    pub stamp: Option<String>,
     /// Made by a version that records the digest at all.
     keyed: bool,
     inspected_unix: Option<u64>,

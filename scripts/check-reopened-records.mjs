@@ -117,6 +117,8 @@ for (const flsEntries of [listing, [...listing, candidate]]) {
   assert.equal(older.duration, 4);
   assert.equal(older.status, "ffprobe-confirmed");
   assert.match(older.note, /older/);
+  assert.equal(older.stale, false);
+  assert.equal(show({ vid_1: { unconfirmed: "changed", stale: true } }).stale, true);
   // Deleted finds and recovered inodes follow the same rule.
   const find = { kind: "recovery-candidate", source: "deleted-entry", id: "fls:7", inode: "7", image_path: "second.img", partition_offset: 2048, card_path: "gone.mp4", name: "gone.mp4", preview_path: "artifacts/Recovery/Filesystem/7_gone.mp4" };
   const gone = "/case/artifacts/Recovery/Filesystem/7_gone.mp4", loose = "/case/artifacts/recovered/filesystem/inode_8.bin";

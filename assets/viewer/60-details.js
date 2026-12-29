@@ -224,10 +224,10 @@ function renderDetails() {
   const canConfirm = ftHosted && FTViewer._listens("request-confirm");
   confirmRow.hidden = !record.unconfirmed;
   confirmRow.innerHTML = record.unconfirmed ? `<span>${escapeHtml(record.note)}</span>
-    ${canConfirm ? `<button type="button" class="quiet" id="btnConfirmReadOuts" title="${escapeHtml(tf("rec.confirm.title", { n: records.filter(r => r.unconfirmed).length }))}">${escapeHtml(t("rec.confirm"))}</button>` : ""}` : "";
+    ${canConfirm ? `<button type="button" class="quiet" id="btnConfirmReadOuts" title="${escapeHtml(record.stale ? t("rec.reindex.title") : tf("rec.confirm.title", { n: records.filter(r => r.unconfirmed).length }))}">${escapeHtml(t(record.stale ? "rec.reindex" : "rec.confirm"))}</button>` : ""}` : "";
   metaEl.insertAdjacentHTML("afterend", `<div class="tag-editor-wrap">${tagEditorHtml}
   </div>`);
-  document.getElementById("btnConfirmReadOuts")?.addEventListener("click", () => FTViewer._emit("request-confirm", {}));
+  document.getElementById("btnConfirmReadOuts")?.addEventListener("click", () => FTViewer._emit("request-confirm", { reindex: !!record.stale }));
   // The field stays the same element while its record does: a render during
   // typing would take the caret and a half-composed syllable, and the next
   // key would be a shortcut.

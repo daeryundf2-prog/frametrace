@@ -168,6 +168,7 @@ pub fn scan_case(case_dir: &Path, rehash: bool) -> Result<AnomalyScanResult, Str
     if rehash {
         findings.extend(hash_revalidation_findings(
             &rows,
+            &crate::read_out::ReadOuts::load(case_dir),
             &mut coverage,
             &mut checks,
         ));
@@ -1090,6 +1091,7 @@ fn write_hash_verify_log(
 
 fn hash_revalidation_findings(
     rows: &[IndexedRow],
+    read_outs: &crate::read_out::ReadOuts,
     coverage: &mut RehashCoverage,
     checks: &mut Vec<HashCheck>,
 ) -> Vec<Finding> {
@@ -1102,7 +1104,14 @@ fn hash_revalidation_findings(
             observed: None,
             status: "no-recorded-hash",
         };
-        let Some(indexed) = row.sha256.as_deref() else {
+        // A file that was confirmed once and is another one now, whatever
+        // became of its image.
+        let changed = || {
+            let live = audit::digest_file(&row.os_path()).ok()?;
+            Some(read_outs.changed_from(&row.id, &live)?.to_owned())
+        };
+        check.recorded = check.recorded.or_else(changed);
+        let Some(indexed) = check.recorded.clone() else {
             coverage.skipped_no_hash += 1;
             checks.push(check);
             continue;
@@ -2052,7 +2061,8 @@ mod tests {
         let rows = read_indexed_rows(&dir).unwrap();
         let mut coverage = RehashCoverage::default();
         let mut checks = Vec::new();
-        let findings = hash_revalidation_findings(&rows, &mut coverage, &mut checks);
+        let findings =
+            hash_revalidation_findings(&rows, &Default::default(), &mut coverage, &mut checks);
         assert!(findings.is_empty(), "{findings:?}");
         assert_eq!(checks[0].status, "match", "{checks:?}");
         assert_eq!(checks[0].observed.as_deref(), Some(sha.as_str()));

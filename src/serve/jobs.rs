@@ -2068,32 +2068,42 @@ pub(crate) fn audio_measure_with_exe(request: &Request, state: &SharedState, exe
 }
 
 /// `POST /api/confirm-read-outs`: compares every video read out of an image
-/// that is not confirmed with the image, all at once.
-pub(crate) fn api_confirm_read_outs(state: &SharedState) -> String {
+/// that is not confirmed with the image, all at once. `?reindex=1` indexes
+/// the images again first that changed since they were indexed.
+pub(crate) fn api_confirm_read_outs(request: &Request, state: &SharedState) -> String {
+    let reindex = query_value(&request.query, "reindex").as_deref() == Some("1");
     match std::env::current_exe() {
-        Ok(exe) => confirm_read_outs_with_exe(state, &exe),
+        Ok(exe) => confirm_read_outs_with_exe(state, &exe, reindex),
         Err(err) => api_err(&err.to_string()),
     }
 }
 
-pub(crate) fn confirm_read_outs_with_exe(state: &SharedState, exe: &Path) -> String {
+pub(crate) fn confirm_read_outs_with_exe(state: &SharedState, exe: &Path, reindex: bool) -> String {
     let Some(case_dir) = state_lock(state).case_dir.clone() else {
         return api_err("먼저 케이스를 열거나 분석을 실행하십시오.");
     };
+    let mut main_args = vec![
+        "confirm-read-outs".into(),
+        case_dir.to_string_lossy().to_string(),
+    ];
+    if reindex {
+        main_args.push("--reindex".into());
+    }
     start_case_job(
         state,
         exe,
         CaseJobSpec {
             kind: "confirm-read-outs",
             stage_label: "이미지와 다시 확인",
-            main_args: vec![
-                "confirm-read-outs".into(),
-                case_dir.to_string_lossy().to_string(),
-            ],
+            main_args,
             case_dir,
-            start_log: "꺼낸 영상을 이미지와 견주는 중… 그동안 뷰어를 계속 쓸 수 있습니다"
-                .to_string(),
-            done_log: "이미지와 다시 확인 완료",
+            start_log: if reindex {
+                "바뀐 이미지를 다시 검사·색인하고 꺼낸 영상을 견주는 중… 그동안 뷰어를 계속 쓸 수 있습니다"
+            } else {
+                "꺼낸 영상을 이미지와 견주는 중… 그동안 뷰어를 계속 쓸 수 있습니다"
+            }
+            .to_string(),
+            done_log: "이미지와 견주기를 마쳤습니다",
             then: None,
         },
     )

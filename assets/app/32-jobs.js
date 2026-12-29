@@ -49,6 +49,13 @@ const CASE_JOBS = {
     url: () => "/api/confirm-read-outs",
     confirm: null,
   },
+  // The same after the image changed: it is inspected and indexed first.
+  reindex: {
+    serverKind: "confirm-read-outs",
+    title: "이미지 다시 색인",
+    url: () => "/api/confirm-read-outs?reindex=1",
+    confirm: null,
+  },
   carve: {
     serverKind: "carve",
     title: "이미지 카빙",
@@ -401,6 +408,22 @@ async function finishCaseJob(job, outcome, error) {
     if (hit && Number(hit[1]) > 0) {
       job.message = `완료 — 오류 ${hit[1]}건: 그 영상은 '측정 실패'(미확인)로 표시됩니다. 로그를 확인하십시오. ` + job.message.replace(/^완료 — /, "");
       toast(`${title} 완료 — 오류 ${hit[1]}건 (로그 확인)`, "warn");
+    }
+  }
+  // The step says how many it could confirm: with none, nothing was done.
+  if (job.kind === "confirm" || job.kind === "reindex") {
+    const logs = typeof lastStatus !== "undefined" && lastStatus && Array.isArray(lastStatus.logs) ? lastStatus.logs : [];
+    const hit = logs.map(String).reverse().map(l => /이미지와 견주어 확인: (\d+)건, 이미지에서 다시 꺼냄: (\d+)건, 확인 못 함: (\d+)건/.exec(l)).find(Boolean);
+    const [done, left] = hit ? [Number(hit[1]) + Number(hit[2]), Number(hit[3])] : [0, 0];
+    if (job.kind === "reindex" && !logs.some(l => /다시 색인하지 못함/.test(l))) {
+      job.message = "이미지를 다시 색인했습니다 — 지금 이미지의 영상은 목록에 있습니다."
+        + (left ? ` 앞서 꺼낸 ${left}건은 지금 이미지와 맞지 않아 확인 안 됨으로 남습니다.` : "");
+      if (left) toast(`${title}: ${job.message}`, "warn");
+    } else if (left > 0) {
+      if (!done) job.outcome = "failed";
+      job.message = done ? `${done}건을 확인했고 ${left}건은 확인하지 못했습니다 — 까닭은 영상 아래에 있습니다.`
+        : `확인된 것이 없습니다 — ${left}건 모두 그대로입니다. 까닭은 영상 아래에 있습니다.`;
+      toast(`${title}: ${job.message}`, "warn");
     }
   }
   setJobsNote(`${title} ${job.message}`);

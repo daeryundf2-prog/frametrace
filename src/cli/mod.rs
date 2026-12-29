@@ -555,6 +555,9 @@ pub enum Commands {
         /// Only these index ids (vid_*), comma-separated or repeated
         #[arg(long, num_args = 1..)]
         ids: Vec<String>,
+        /// First inspect and index the images again that changed since
+        #[arg(long)]
+        reindex: bool,
     },
     /// Merge other cases' video indexes into this case's index with
     /// merged_from provenance; sha256 duplicates are kept and marked
@@ -1213,9 +1216,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             all,
             crate::checkpoint::ResumeMode::from_flags(resume, no_resume),
         ),
-        Commands::ConfirmReadOuts { case_dir, ids } => {
-            confirm_read_outs(&case_dir, &split_ids(&ids))
-        }
+        Commands::ConfirmReadOuts {
+            case_dir,
+            ids,
+            reindex,
+        } => confirm_read_outs(&case_dir, &split_ids(&ids), reindex),
         Commands::KnownHashFilter {
             case_dir,
             hash_list,

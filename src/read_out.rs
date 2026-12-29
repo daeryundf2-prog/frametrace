@@ -33,6 +33,8 @@ pub(crate) enum ReadOut {
     Changed(String),
     /// Why nothing can be said.
     Unconfirmed(String),
+    /// The same until the image is indexed again.
+    Stale(String),
     /// Why the file is not what the image holds.
     Foreign(String),
 }
@@ -51,7 +53,7 @@ impl ReadOut {
         match self {
             Self::Confirmed(_) => None,
             Self::Changed(_) => Some(CHANGED),
-            Self::Unconfirmed(why) | Self::Foreign(why) => Some(why),
+            Self::Unconfirmed(why) | Self::Stale(why) | Self::Foreign(why) => Some(why),
         }
     }
 }
@@ -67,6 +69,9 @@ const DIFFERS: &str = "differs";
 const REPLACED: &str = "image-replaced";
 /// The image has no such file now.
 const NOT_LISTED: &str = "not-listed";
+const NO_RECORD: &str = "이 파일을 꺼낸 기록을 찾지 못해 견줄 수 없음";
+/// Set in an entry of an image file that was not as indexed any more.
+const AFTER: &str = "image_file_changed";
 
 /// A file of the case and what it is said to be.
 struct Claim {
@@ -140,19 +145,81 @@ impl Claim {
         }
     }
 
-    /// Why the image is not the one the record was made from.
-    fn stale(&self, stamp: &str) -> Option<String> {
-        let changed = match &self.made_of {
+    /// Whether the image file is not as it was when the record was made. A
+    /// copy or another attribute does that as well as another content.
+    fn stale(&self, stamp: &str) -> bool {
+        match &self.made_of {
             MadeOf::Stamp(made_of) => made_of != stamp,
             MadeOf::Older { changed } => *changed,
             MadeOf::ReadOut => false,
+        }
+    }
+
+    fn only_times(&self) -> String {
+        format!(
+            "이미지 파일의 기록 시각이 색인 때와 다름, 내용이 바뀌었는지는 모름({})",
+            self.image
+        )
+    }
+
+    /// Hashes the file had when it was what the image held as indexed.
+    fn as_indexed(&self, lane: &Lane) -> Vec<String> {
+        let subject = self.subject();
+        let of_index = |entry: &serde_json::Value| match &self.made_of {
+            MadeOf::Stamp(made_of) => entry["image_stamp"] == made_of.as_str(),
+            MadeOf::Older { .. } => entry["event"] == COMPARE_EVENT && entry[AFTER].is_null(),
+            MadeOf::ReadOut => false,
         };
-        changed.then(|| {
-            format!(
-                "색인한 뒤 이미지가 바뀜({}) — 이미지를 다시 검사하고 색인하세요",
-                self.image
-            )
-        })
+        let equal = lane
+            .compared(self)
+            .filter(|entry| entry["result"] == EQUAL && entry["subject"] == subject);
+        let read = match &self.what {
+            What::Live { .. } => lane.reads.get(&key(&self.path)).map(|read| (read, read)),
+            What::Find { record, rebuilt } => Some((record, rebuilt.as_ref().unwrap_or(record))),
+        };
+        equal
+            .map(|entry| (entry, entry))
+            .chain(read)
+            .filter(|(from, _)| of_index(from))
+            .filter_map(|(_, file)| file["sha256"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// The answer for an image file that is not as it was when the record was
+    /// made: equal only if the file is what both hold, and the image called
+    /// changed only if bytes showed it.
+    fn after_change(&self, lane: &Lane, outcome: Outcome) -> Outcome {
+        let before = self.as_indexed(lane);
+        let as_before = outcome.file_sha256.as_ref().is_some_and(|file| {
+            before
+                .iter()
+                .any(|sha256| sha256.eq_ignore_ascii_case(file))
+        });
+        let other_card = match &self.what {
+            What::Live {
+                volume: Some(volume),
+                ..
+            } => crate::recovery_scan::image_key(Path::new(&self.image), self.offset)
+                .is_some_and(|now| volume.split('+').next() != Some(&now)),
+            _ => false,
+        };
+        let equal = outcome.result == EQUAL;
+        if equal && as_before && !other_card {
+            return outcome;
+        }
+        let why = if other_card || outcome.result == NOT_LISTED || as_before && !equal {
+            format!("색인한 뒤 이미지가 바뀜({})", self.image)
+        } else if equal {
+            self.only_times()
+        } else {
+            format!("{}. {}", outcome.why, self.only_times())
+        };
+        Outcome {
+            result: REPLACED,
+            sha256: None,
+            why,
+            ..outcome
+        }
     }
 
     fn native(&self) -> bool {
@@ -179,8 +246,32 @@ fn find_name(record: &serde_json::Value) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
+/// The same for every way to name the folder of a file: a case may be opened
+/// through a link or, on Windows, by a short name (`RUNNER~1`).
 fn key(path: &Path) -> String {
-    crate::lazy_extract::path_key(&crate::util::strip_windows_extended_prefix(path))
+    use std::time::{Duration, Instant};
+    type Folders = HashMap<PathBuf, (Instant, PathBuf)>;
+    // One request asks many times.
+    static FOLDERS: LazyLock<Mutex<Folders>> = LazyLock::new(Default::default);
+    let folder = |parent: &Path| {
+        let mut known = FOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((seen, folder)) = known.get(parent)
+            && seen.elapsed() < Duration::from_secs(2)
+        {
+            return Some(folder.clone());
+        }
+        let folder = crate::util::canonicalize_display(parent).ok()?;
+        known.insert(parent.to_owned(), (Instant::now(), folder.clone()));
+        Some(folder)
+    };
+    let named = path
+        .parent()
+        .and_then(folder)
+        .zip(path.file_name())
+        .map(|(folder, name)| folder.join(name));
+    crate::lazy_extract::path_key(
+        &named.unwrap_or_else(|| crate::util::strip_windows_extended_prefix(path)),
+    )
 }
 
 fn image_name(image: &str) -> String {
@@ -195,6 +286,7 @@ struct Lane {
     reads: Records,
     /// By the path of the file, oldest first.
     compared: HashMap<String, Vec<serde_json::Value>>,
+    inspections: Vec<crate::card_volume::Inspection>,
 }
 
 impl Lane {
@@ -202,6 +294,7 @@ impl Lane {
         let mut lane = Self {
             reads: HashMap::new(),
             compared: HashMap::new(),
+            inspections: crate::card_volume::history(root).unwrap_or_default(),
         };
         let Ok(rows) =
             crate::audit::read_lane_rows_cached(&root.join("evidence/logs/tsk-audit.jsonl"))
@@ -232,6 +325,16 @@ impl Lane {
             }
         }
         lane
+    }
+
+    /// Whether the image file as it is now was inspected.
+    fn inspected(&self, claim: &Claim, stamp: &str) -> bool {
+        let name = image_name(&claim.image);
+        self.inspections.iter().any(|seen| {
+            seen.image == name
+                && seen.offset == claim.offset
+                && seen.stamp.as_deref() == Some(stamp)
+        })
     }
 
     /// The comparisons of this file with this image.
@@ -317,7 +420,10 @@ fn claims(root: &Path, lane: &Lane) -> Vec<Claim> {
         if image.starts_with(crate::card_recovery::CARD_PREFIX) || !taken.insert(key(&path)) {
             continue;
         }
-        let Some((record, rebuilt)) = find(&path) else {
+        // A file nothing is recorded of cannot be compared, and says so.
+        let Some((record, rebuilt)) =
+            find(&path).or_else(|| path.is_file().then_some((serde_json::Value::Null, None)))
+        else {
             continue;
         };
         let mut ids = vec![id.to_owned()];
@@ -350,10 +456,8 @@ fn claims(root: &Path, lane: &Lane) -> Vec<Claim> {
         ) else {
             continue;
         };
-        if matches!(
-            record["event"].as_str(),
-            Some("extract-inode" | "repair-video")
-        ) || image.starts_with(crate::card_recovery::CARD_PREFIX)
+        if record["event"] == "repair-video"
+            || image.starts_with(crate::card_recovery::CARD_PREFIX)
             || taken.contains(at)
         {
             continue;
@@ -382,25 +486,27 @@ fn state_of(claim: &Claim, lane: &Lane, image: Option<&str>) -> Option<(ReadOut,
     let file = crate::card_volume::file_stamp(&claim.path).map(|(stamp, _)| stamp);
     let unconfirmed = |why: String| Some((ReadOut::Unconfirmed(why), false));
     if file.is_none() {
-        // Not read out yet, or gone.
         return match &claim.what {
             What::Live {
                 own_sha256: None, ..
-            } => None,
+            } if !lane.reads.contains_key(&key(&claim.path)) => None,
             _ => unconfirmed("꺼낸 파일이 없음".into()),
         };
+    }
+    if matches!(&claim.what, What::Find { record, .. } if record.is_null()) {
+        return Some((ReadOut::Unconfirmed(NO_RECORD.into()), true));
     }
     let Some(image) = image else {
         return unconfirmed(format!("이미지가 제자리에 없음({})", claim.image));
     };
-    if let Some(why) = claim.stale(image) {
-        return Some((ReadOut::Unconfirmed(why), true));
-    }
+    let stale = claim.stale(image);
     let (subject, path) = (claim.subject(), key(&claim.path));
     let entry = lane
         .compared(claim)
         .rev()
-        .find(|entry| entry["image_stamp"] == image && entry["subject"] == subject);
+        .filter(|entry| entry["image_stamp"] == image && entry["subject"] == subject)
+        // What was said before the image was indexed again.
+        .find(|entry| stale || entry[AFTER].is_null() || entry["result"] == EQUAL);
     let same_file = entry.is_some_and(|entry| entry["file_stamp"].as_str() == file.as_deref());
     if let Some(entry) = entry {
         let sha256 = entry["sha256"].as_str().map(str::to_owned);
@@ -420,6 +526,20 @@ fn state_of(claim: &Claim, lane: &Lane, image: Option<&str>) -> Option<(ReadOut,
             (Some(result), _) if same_file => {
                 let why = entry["why"].as_str().unwrap_or("-").to_owned();
                 return Some(match result {
+                    // Indexed again already: the image's videos have records
+                    // of their own, and this one stays what it was.
+                    _ if stale && lane.inspected(claim, image) => (
+                        ReadOut::Unconfirmed(format!(
+                            "{why} — 이 기록은 앞서 색인한 내용의 것이고, 지금 이미지의 영상은 따로 색인됨"
+                        )),
+                        true,
+                    ),
+                    _ if stale => (
+                        ReadOut::Stale(format!(
+                            "{why} — 화면에서 [이미지 다시 색인]을 누르거나 이미지를 다시 검사하고 색인하세요"
+                        )),
+                        true,
+                    ),
                     DIFFERS => (ReadOut::Foreign(why), true),
                     _ => (ReadOut::Unconfirmed(why), true),
                 });
@@ -448,6 +568,9 @@ fn state_of(claim: &Claim, lane: &Lane, image: Option<&str>) -> Option<(ReadOut,
         );
         return Some((ReadOut::Foreign(why), false));
     }
+    if stale {
+        return unconfirmed(claim.only_times());
+    }
     unconfirmed("이미지의 원본과 아직 견주지 않음".into())
 }
 
@@ -462,6 +585,8 @@ pub(crate) struct ReadOuts {
     spelled: Vec<(String, usize)>,
     /// Hashes that were confirmed for a record at any time.
     proven: HashSet<(String, String)>,
+    /// By id: the hash confirmed last, and the one its read-out wrote down.
+    last: HashMap<String, (String, Option<String>)>,
     images: Vec<String>,
     files: Vec<PathBuf>,
 }
@@ -501,6 +626,15 @@ impl ReadOuts {
             Some(_) => None,
             None => own,
         }
+    }
+
+    /// The hash that was confirmed last, when `now` shows that the file was
+    /// changed since: it is neither that one nor what was read out later.
+    /// This needs no image: it speaks of the file.
+    pub(crate) fn changed_from(&self, id: &str, now: &str) -> Option<&str> {
+        let (confirmed, read) = self.last.get(id)?;
+        let same = |hash: &str| hash.eq_ignore_ascii_case(now);
+        (!same(confirmed) && !read.as_deref().is_some_and(same)).then_some(confirmed)
     }
 
     /// Whether this hash was confirmed for the record once. It says nothing
@@ -551,6 +685,7 @@ impl ReadOuts {
         let json = |state: &ReadOut| match state {
             ReadOut::Confirmed(sha256) => serde_json::json!({ "sha256": sha256 }),
             ReadOut::Foreign(why) => serde_json::json!({ "unconfirmed": why, "foreign": true }),
+            ReadOut::Stale(why) => serde_json::json!({ "unconfirmed": why, "stale": true }),
             other => serde_json::json!({ "unconfirmed": other.why() }),
         };
         let ids = self.ids.iter().map(|(id, at)| (id.clone(), *at));
@@ -639,6 +774,14 @@ impl ReadOuts {
                     && entry["subject"] == subject
                     && let Some(sha256) = entry["sha256"].as_str()
                 {
+                    let read = match lane.reads.get(&key(&claim.path)) {
+                        Some(record) => record["sha256"].as_str().map(str::to_owned),
+                        None => None,
+                    };
+                    for id in &claim.ids {
+                        let last = (sha256.to_owned(), read.clone());
+                        out.last.insert(id.clone(), last);
+                    }
                     out.proven.extend(
                         claim
                             .ids
@@ -657,6 +800,7 @@ struct Outcome {
     result: &'static str,
     sha256: Option<String>,
     file_stamp: String,
+    file_sha256: Option<String>,
     why: String,
 }
 
@@ -666,6 +810,9 @@ fn compare_one(
     claim: &Claim,
     listing: &Result<Vec<crate::tsk::ListedNow>, String>,
 ) -> Result<Outcome, String> {
+    if matches!(&claim.what, What::Find { record, .. } if record.is_null()) {
+        return Err(NO_RECORD.into());
+    }
     let image = Path::new(&claim.image);
     let stamp = || {
         crate::card_volume::file_stamp(&claim.path)
@@ -673,11 +820,12 @@ fn compare_one(
             .ok_or("꺼낸 파일이 없음")
     };
     let file_stamp = stamp()?;
-    let outcome = |result, sha256, why: String| {
+    let outcome = |result, file_sha256: Option<String>, why: String| {
         Ok(Outcome {
             result,
-            sha256,
+            sha256: file_sha256.clone().filter(|_| result == EQUAL),
             file_stamp: file_stamp.clone(),
+            file_sha256,
             why,
         })
     };
@@ -779,7 +927,7 @@ fn compare_one(
     {
         return outcome(
             REPLACED,
-            None,
+            Some(file),
             format!(
                 "꺼낸 파일이 지금 이미지({})의 내용과 다름 — 이미지를 다시 검사하십시오",
                 image.display()
@@ -788,7 +936,7 @@ fn compare_one(
     }
     outcome(
         DIFFERS,
-        None,
+        Some(file),
         format!("꺼낸 파일이 이미지({})의 내용과 다름", image.display()),
     )
 }
@@ -829,10 +977,11 @@ fn compare(
         let mut outcomes = Vec::with_capacity(group.len());
         for claim in &group {
             progress(done.len() + outcomes.len(), total);
-            outcomes.push(match claim.stale(&stamp) {
-                Some(why) => Err(why),
-                None => compare_one(case, claim, &listing),
-            });
+            let mut outcome = compare_one(case, claim, &listing);
+            if claim.stale(&stamp) {
+                outcome = outcome.map(|outcome| claim.after_change(&lane, outcome));
+            }
+            outcomes.push(outcome);
         }
         // All of it was read from one and the same image.
         let still = crate::card_volume::image_stamp_now(image).map(|(stamp, _)| stamp);
@@ -870,6 +1019,9 @@ fn log(
         "result": outcome.result,
         "sha256": outcome.sha256,
     });
+    if claim.stale(image_stamp) {
+        entry[AFTER] = true.into();
+    }
     if !outcome.why.is_empty() {
         entry["why"] = outcome.why.as_str().into();
     }
@@ -879,7 +1031,7 @@ fn log(
         .rev()
         .find(|old| old["subject"] == entry["subject"]);
     if known.is_none_or(|old| {
-        ["image_stamp", "file_stamp", "result", "sha256"]
+        ["image_stamp", "file_stamp", "result", "sha256", AFTER]
             .iter()
             .any(|field| old[*field] != entry[*field])
     }) {
@@ -908,9 +1060,7 @@ fn open_claims(case: &Path, strict: bool) -> Vec<Claim> {
                     && crate::card_volume::file_stamp(&claim.path)
                         .is_some_and(|(_, strong)| strong));
             state_of(claim, &lane, Some(stamp)).is_some_and(|(state, answered)| {
-                claim.path.is_file()
-                    && claim.stale(stamp).is_none()
-                    && (weak || !answered && state.sha256().is_none())
+                claim.path.is_file() && (weak || !answered && state.sha256().is_none())
             })
         })
         .collect()
@@ -1084,6 +1234,54 @@ pub(crate) fn confirm(
         }
     }
     Ok(done)
+}
+
+/// An image that records wait for to be indexed again.
+pub(crate) struct StaleImage {
+    pub image: PathBuf,
+    pub offset: u64,
+    /// Listed by the built-in reader.
+    pub native: bool,
+    /// Deleted finds are among the records.
+    pub finds: bool,
+}
+
+/// The one listed last comes last: the pages show the newest listing.
+pub(crate) fn stale_images(case: &Path) -> Vec<StaleImage> {
+    let lane = Lane::load(case);
+    let mut images: Vec<StaleImage> = Vec::new();
+    for claim in claims(case, &lane) {
+        let image = PathBuf::from(&claim.image);
+        if !crate::card_volume::image_stamp(&image)
+            .is_some_and(|stamp| claim.stale(&stamp) && !lane.inspected(&claim, &stamp))
+        {
+            continue;
+        }
+        let (native, finds) = (claim.native(), matches!(claim.what, What::Find { .. }));
+        match images
+            .iter_mut()
+            .find(|known| known.image == image && known.offset == claim.offset)
+        {
+            Some(known) => {
+                known.native |= native;
+                known.finds |= finds;
+            }
+            None => images.push(StaleImage {
+                image,
+                offset: claim.offset,
+                native,
+                finds,
+            }),
+        }
+    }
+    let newest = lane.inspections.last();
+    images.sort_by_key(|stale| {
+        let last = newest.is_some_and(|seen| {
+            seen.image == image_name(&stale.image.to_string_lossy()) && seen.offset == stale.offset
+        });
+        (last, stale.finds)
+    });
+    images
 }
 
 /// Sets the file aside and reads the video out of its image.

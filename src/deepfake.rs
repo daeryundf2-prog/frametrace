@@ -1001,6 +1001,11 @@ mod tests {
         .unwrap();
         assert!(report_matches_target(&artifact, &target));
         fs::write(&target.path, "other").unwrap();
+        // Two writes can fall into one tick of the clock.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+        let file = fs::File::options().write(true).open(&target.path).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
         assert!(!report_matches_target(&artifact, &target));
         std::fs::remove_dir_all(dir).unwrap();
     }

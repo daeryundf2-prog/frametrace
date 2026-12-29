@@ -159,14 +159,19 @@ what has not been compared (with progress, job `compare-read-outs`), and the
 workstation does so after it read a video out. Each answer is a
 `compare-read-out` entry of the tsk audit lane, bound to the image and the file
 as they were. An index row and a deleted find also keep the stamp of the image
-they were made from (`image_stamp`): after any change of the image file, even of
-its attributes or its name, `색인한 뒤 이미지가 바뀜` is shown until the image is
-inspected and indexed again. For an index of an older version the times of the
-image file decide. On FAT, exFAT and network drives without a time of change a report
+they were made from (`image_stamp`). When only that differs (the image was set
+read-only, renamed or copied back), a file is compared again: it keeps its hash
+when it equals the image now and was what the image held as indexed, and the
+digest of the volume is the same. Otherwise `색인한 뒤 이미지가 바뀜` is shown if
+bytes were found to differ, and `이미지 파일의 기록 시각이 색인 때와 다름, 내용이
+바뀌었는지는 모름` if not, until the image is inspected and indexed again:
+`이미지 다시 색인` under the video, or `confirm-read-outs <CASE_DIR> --reindex`.
+For an index of an older version the times of the image file decide. On FAT, exFAT and network drives without a time of change a report
 compares again each time. When the image is not at its path, was replaced, or
 gives the name to another file, `확인 안 됨` is shown with the reason. Such a file is
 still played, with its proxy, picture and length. A file that differs from its
-image gives none of these. A card that was read directly is no image: its finds
+image gives none of these. A file that is no longer what was confirmed is a `mismatch`
+of the re-hash, with the image or without it. A card that was read directly is no image: its finds
 keep the hash of the read-out.
 
 `다시 확인` under the video (`confirm-read-outs <CASE_DIR>`) compares all such

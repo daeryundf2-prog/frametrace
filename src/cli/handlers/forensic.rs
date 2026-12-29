@@ -57,7 +57,7 @@ pub fn inspect_e01(
         };
         // C7 / B16: a partial listing (direct triage) exits 5 — completed,
         // but the server must report it as partial, never as a clean pass.
-        if let Some(reason) = inspect_image_run(case_dir, e01_file, tsk_options)? {
+        if let Some(reason) = inspect_image_run(case_dir, e01_file, tsk_options, false)? {
             exit_partial(&reason);
         }
     }
@@ -266,7 +266,7 @@ pub fn inspect_image(
     options: TskInspectOptions,
 ) -> Result<(), String> {
     // C7 / B16: exit code 5 when the listing is partial.
-    if let Some(reason) = inspect_image_run(case_dir, image_file, options)? {
+    if let Some(reason) = inspect_image_run(case_dir, image_file, options, false)? {
         exit_partial(&reason);
     }
     Ok(())
@@ -274,16 +274,19 @@ pub fn inspect_image(
 
 /// Runs the inspection; `Ok(Some(reason))` when the result is partial
 /// (fls timed out, or the listing was truncated to `--max-entries`).
+/// With `native`, the built-in reader is used, as when it was listed before.
 fn inspect_image_run(
     case_dir: &Path,
     image_file: &Path,
     options: TskInspectOptions,
+    native: bool,
 ) -> Result<Option<String>, String> {
     ensure_case(case_dir)?;
     // Without Sleuth Kit the built-in FAT32 / exFAT reader lists the image.
     // One the caller named explicitly is never replaced.
-    let native = options.fls_bin == "fls"
-        && crate::tool_policy::resolve_tool_binary(&options.fls_bin, &["fls"]).is_err();
+    let native = native
+        || options.fls_bin == "fls"
+            && crate::tool_policy::resolve_tool_binary(&options.fls_bin, &["fls"]).is_err();
     let source = case_db::register_evidence_source(
         case_dir,
         &case_db::EvidenceSourceInput {
@@ -1282,10 +1285,39 @@ pub(crate) fn extraction_space_check(free: u64, largest_so_far: u64) -> Result<(
     Ok(())
 }
 
+fn index_again(case_dir: &Path, stale: &crate::read_out::StaleImage) -> Result<(), String> {
+    let options = TskInspectOptions {
+        partition_offset: Some(stale.offset),
+        timeout_secs: Some(tsk::scaled_inspect_timeout_secs(&stale.image)),
+        ..TskInspectOptions::default()
+    };
+    if let Some(partial) = inspect_image_run(case_dir, &stale.image, options, stale.native)? {
+        crate::util::print_result_warning(&partial);
+    }
+    index_image_files(case_dir)?;
+    if stale.finds {
+        scan_deleted(case_dir)?;
+    }
+    Ok(())
+}
+
 /// Compares every file read out of an image that is not confirmed to be its
 /// record's with the image ([`crate::read_out::confirm`]).
-pub fn confirm_read_outs(case_dir: &Path, ids: &[String]) -> Result<(), String> {
+/// With `reindex`, the images that changed since they were indexed are
+/// inspected and indexed first.
+pub fn confirm_read_outs(case_dir: &Path, ids: &[String], reindex: bool) -> Result<(), String> {
     ensure_case(case_dir)?;
+    if reindex {
+        for stale in crate::read_out::stale_images(case_dir) {
+            // One that cannot be read leaves the others.
+            if let Err(err) = index_again(case_dir, &stale) {
+                crate::util::print_result_warning(&format!(
+                    "{}: 다시 색인하지 못함 — {err}",
+                    stale.image.display()
+                ));
+            }
+        }
+    }
     let job = case_db::start_job(case_dir, "confirm-read-outs", case_dir, None, "{}")?;
     let mut last = None::<std::time::Instant>;
     let mut progress = |done: usize, total: usize| {
@@ -1342,6 +1374,32 @@ pub fn recover_batch(
     allocated_videos: bool,
     timeout_secs: Option<u64>,
 ) -> Result<(), String> {
+    // Some items are missing from the result: the workstation must show
+    // that as a warning, never as a clean pass (exit code 5).
+    if let Some(reason) = recover_batch_run(
+        case_dir,
+        image_file,
+        selection_path,
+        partition_offset,
+        deleted_videos,
+        allocated_videos,
+        timeout_secs,
+    )? {
+        exit_partial(&reason);
+    }
+    Ok(())
+}
+
+/// Answers which items are missing.
+pub(crate) fn recover_batch_run(
+    case_dir: &Path,
+    image_file: &Path,
+    selection_path: Option<&Path>,
+    partition_offset: u64,
+    deleted_videos: bool,
+    allocated_videos: bool,
+    timeout_secs: Option<u64>,
+) -> Result<Option<String>, String> {
     ensure_case(case_dir)?;
     crate::card_volume::require_inspected(case_dir, image_file, partition_offset)?;
     let volume = CardVolume::open(case_dir, image_file, partition_offset)?;
@@ -1354,7 +1412,7 @@ pub fn recover_batch(
                 "latest inspection {} lists no allocated video candidates",
                 entries_jsonl.display()
             );
-            return Ok(());
+            return Ok(None);
         }
         println!("auto-selection (allocated): {}", entries_jsonl.display());
         (
@@ -1650,15 +1708,12 @@ pub fn recover_batch(
         "recover batch result: requested={} ok={ok} failed={failed} skipped={skipped}",
         outcomes.len()
     );
-    if failed > 0 {
-        // Some items are missing from the result: the workstation must show
-        // that as a warning, never as a clean pass (exit code 5).
-        exit_partial(&format!(
+    Ok((failed > 0).then(|| {
+        format!(
             "{failed} of {} item(s) failed — see artifacts/logs/batch-log.jsonl",
             outcomes.len()
-        ));
-    }
-    Ok(())
+        )
+    }))
 }
 
 #[cfg(test)]

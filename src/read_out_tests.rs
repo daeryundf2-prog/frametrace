@@ -71,6 +71,13 @@ fn cards() -> [Card; 4] {
     ]
 }
 
+/// The name an index gives an image: a temporary folder may be reached by a
+/// link or, on Windows, by a short name.
+fn listed_name(image: &Path) -> String {
+    let image = crate::util::canonicalize_display(image).unwrap();
+    image_name(&image.to_string_lossy())
+}
+
 /// The image files of a desk and what each one holds.
 struct Images {
     desk: Desk,
@@ -106,7 +113,7 @@ impl Images {
             let file = fs::File::options().write(true).open(&path).unwrap();
             file.set_modified(time).unwrap();
         }
-        self.at.insert(image_name(&path.to_string_lossy()), card);
+        self.at.insert(listed_name(&path), card);
         path
     }
 
@@ -123,14 +130,21 @@ impl Images {
     fn inspect(&self, image: &Path) -> Result<(), String> {
         crate::native_image::inspect(&self.desk.case, image, None, 1000)?;
         handlers::index_image_files(&self.desk.case)?;
-        let name = image_name(&image.to_string_lossy());
+        self.note_indexed(image);
+        Ok(())
+    }
+
+    fn note_indexed(&self, image: &Path) {
+        let name = listed_name(image);
+        let mut noted = 0;
         for row in self.rows() {
             if row["listed_source"]["image_path"] == name.as_str() {
                 let id = row["id"].as_str().unwrap().to_owned();
                 self.indexed.borrow_mut().insert(id, self.at[&name]);
+                noted += 1;
             }
         }
-        Ok(())
+        assert!(noted > 0, "no row is of {name}");
     }
 
     fn rows(&self) -> Vec<serde_json::Value> {
@@ -317,9 +331,10 @@ fn one_order(seed: u64, steps: usize, every_page: bool) -> (usize, usize) {
     for step in 0..steps {
         let place = PLACES[dice.roll(4)];
         let path = images.path(place);
-        let act = dice.roll(12);
+        let act = dice.roll(14);
         story.push_str(&format!(" {act}@{place}"));
         let case = images.desk.case.clone();
+        let mut flipped = None;
         match act {
             0..=2 => drop(images.inspect(&path)),
             3 | 4 => {
@@ -327,7 +342,7 @@ fn one_order(seed: u64, steps: usize, every_page: bool) -> (usize, usize) {
                     let _ = images.read(&row);
                 }
             }
-            5 => drop(handlers::recover_batch(
+            5 => drop(handlers::forensic::recover_batch_run(
                 &case, &path, None, 0, false, true, None,
             )),
             6 | 7 if path.is_file() => {
@@ -349,10 +364,45 @@ fn one_order(seed: u64, steps: usize, every_page: bool) -> (usize, usize) {
                 file.set_modified(std::time::SystemTime::now()).unwrap();
             }
             11 => drop(confirm(&case, &[], &mut |_, _| {})),
+            12 | 13 => {
+                // A file that was read out is lost, or one byte of it.
+                let mut files: Vec<_> = images
+                    .rows()
+                    .iter()
+                    .map(|row| PathBuf::from(row["source_path"].as_str().unwrap()))
+                    .collect();
+                files.retain(|file| file.is_file());
+                if !files.is_empty() {
+                    let file = &files[dice.roll(files.len())];
+                    if act == 12 {
+                        fs::remove_file(file).unwrap();
+                    } else {
+                        let mut bytes = fs::read(file).unwrap();
+                        let at = dice.roll(bytes.len());
+                        bytes[at] ^= 1;
+                        fs::write(file, bytes).unwrap();
+                        flipped = Some(file.clone());
+                    }
+                }
+            }
             _ => {}
         }
         if every_page {
             images.check_pages(&format!("seed {seed}:{story}"));
+        }
+        // Whatever else happened before, a byte that is changed now shows.
+        if let Some(file) = flipped {
+            let before = ReadOuts::load(&case);
+            let scan = crate::anomaly::scan_case(&case, true).unwrap();
+            for row in images.rows() {
+                let id = row["id"].as_str().unwrap();
+                if Path::new(row["source_path"].as_str().unwrap()) == file
+                    && before.last.contains_key(id)
+                {
+                    let check = scan.checks.iter().find(|check| check.id == id).unwrap();
+                    assert_eq!(check.status, "mismatch", "seed {seed}:{story}");
+                }
+            }
         }
         if step % 3 == 2 {
             stated += images.report(&format!("report, seed {seed}:{story}"));
@@ -470,7 +520,8 @@ fn a_record_of_a_replaced_image_is_not_confirmed_until_it_is_indexed_again() {
         done.confirmed.is_empty() && done.left.len() == 2,
         "{done:?}"
     );
-    let why = |(_, why): &(String, String)| why.contains("색인한 뒤 이미지가 바뀜");
+    // The two cards differ at a place no digest reads: nothing shows it.
+    let why = |(_, why): &(String, String)| why.contains("내용이 바뀌었는지는 모름");
     assert!(done.left.iter().all(why), "{done:?}");
 
     images.inspect(&image).unwrap();
@@ -506,4 +557,142 @@ fn a_hash_needs_the_image_and_the_file_as_they_were_compared() {
     let check = checks.iter().find(|check| check.id == id).unwrap();
     assert_eq!(check.status, "mismatch");
     assert_eq!(images.report("changed"), 0);
+}
+
+/// A read-out file that is changed after it was confirmed and signed is
+/// found by the report, with the image at hand or not.
+#[test]
+fn a_changed_file_is_a_mismatch_and_a_change_after_the_sign_off() {
+    let mut images = Images::new("tampered");
+    let image = images.put("drive/card.img", 0);
+    images.inspect(&image).unwrap();
+    let row = images.row(NAMES[0]);
+    let id = row["id"].as_str().unwrap();
+    images.read(&row).unwrap();
+    let case = &images.desk.case;
+    let marks = images.path("marks.json");
+    let mark = serde_json::json!({
+        "schema_version": 1,
+        "case_id": crate::selection::read_case_id(case).unwrap(),
+        "marks": [{"id": id, "status": "important", "marked_unix": 1_798_560_400}],
+    });
+    fs::write(&marks, mark.to_string()).unwrap();
+    handlers::import_marks(case, &marks).unwrap();
+    assert_eq!(images.report("before"), 1);
+    let signoff = crate::report::Signoff::build_v4(case, "시험자", 1_798_560_500).unwrap();
+    crate::report::record_signoff_audit(case, &signoff).unwrap();
+    let signed = images.path("signoff.json");
+    fs::write(&signed, &signoff.text).unwrap();
+
+    let path = Path::new(row["source_path"].as_str().unwrap());
+    fs::write(path, twin(&images.cards[0].files[0].1)).unwrap();
+    for away in [false, true] {
+        if away {
+            images.swing("drive");
+        }
+        handlers::make_report(case, true, false, Some(&signed)).unwrap();
+        let scan = crate::anomaly::scan_case(case, true).unwrap();
+        let check = scan.checks.iter().find(|check| check.id == id).unwrap();
+        assert_eq!(check.status, "mismatch", "away: {away}");
+        let kind = "hash-revalidation-mismatch";
+        assert!(scan.findings.iter().any(|found| found.kind == kind));
+        let html = fs::read_to_string(case.join("reports").join("case-report.html")).unwrap();
+        assert!(html.contains("서명 후 파일이 바뀜"), "away: {away}");
+        assert_eq!(images.check_pages("changed"), 0);
+    }
+}
+
+/// What the log says of a file that is gone is not stated any more.
+#[test]
+fn a_lost_file_has_no_hash_in_any_table() {
+    let mut images = Images::new("lost");
+    let image = images.put("card.img", 1);
+    images.inspect(&image).unwrap();
+    let row = images.row(NAMES[0]);
+    let id = row["id"].as_str().unwrap();
+    images.read(&row).unwrap();
+    assert_eq!(images.report("read out"), 1);
+    images.put("card.img", 0);
+    images.inspect(&image).unwrap();
+    let file = row["source_path"].as_str().unwrap();
+    fs::remove_file(file).unwrap();
+    assert_eq!(images.report("lost"), 0);
+    let read_outs = ReadOuts::load(&images.desk.case).to_json();
+    for name in [id, &format!("path:{file}")] {
+        let why = &read_outs[name]["unconfirmed"];
+        assert_eq!(why, "꺼낸 파일이 없음", "{name}: {read_outs}");
+    }
+}
+
+/// The one button that helps when the image changed.
+#[test]
+fn a_changed_image_is_indexed_again_on_request() {
+    let mut images = Images::new("reindex");
+    let image = images.put("card.img", 0);
+    images.inspect(&image).unwrap();
+    for row in images.rows() {
+        images.read(&row).unwrap();
+    }
+    assert_eq!(images.report("indexed"), 2);
+    let ids = |images: &Images| -> Vec<_> {
+        let rows = images.rows();
+        rows.iter().map(|row| row["id"].clone()).collect()
+    };
+    let before = ids(&images);
+    // Set read-only, or copied back: other times, the same content.
+    let writable = fs::metadata(&image).unwrap().permissions();
+    let mut mode = writable.clone();
+    mode.set_readonly(true);
+    fs::set_permissions(&image, mode).unwrap();
+    assert_eq!(images.report("read-only"), 2);
+    fs::set_permissions(&image, writable).unwrap();
+    images.put("card.img", 0);
+    assert_eq!(images.report("copied back"), 2);
+    images.put("card.img", 3);
+    let case = &images.desk.case;
+    assert_eq!(images.report("replaced"), 0);
+    let read_outs = ReadOuts::load(case).to_json();
+    let state = &read_outs[before[0].as_str().unwrap()];
+    assert_eq!(state["stale"], true);
+    let why = state["unconfirmed"].as_str().unwrap();
+    assert!(why.contains("색인한 뒤 이미지가 바뀜"), "{why}");
+    assert_eq!(stale_images(case).len(), 1);
+    handlers::confirm_read_outs(case, &[], false).unwrap();
+    assert_eq!(images.check_pages("only compared"), 0);
+    handlers::confirm_read_outs(case, &[], true).unwrap();
+    images.note_indexed(&image);
+    for row in images.rows() {
+        let _ = images.read(&row);
+    }
+    // The records of the card that is gone stay, without a hash; there is
+    // nothing left to index.
+    assert!(stale_images(case).is_empty());
+    assert_eq!(images.report("indexed again"), 2);
+    assert_eq!(images.rows().len(), 4);
+}
+
+/// The case is opened by another name of its folder than it was made by.
+#[cfg(unix)]
+#[test]
+fn a_case_reached_by_another_name_keeps_its_hashes() {
+    let mut images = Images::new("linked");
+    let image = images.put("card.img", 0);
+    images.inspect(&image).unwrap();
+    let real = images.desk.case.clone();
+    let link = images.path("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    scan_deleted_with(&link, None, Backend::Native).unwrap();
+    let find = crate::recovery_scan::viewer_candidates(&link)[0].clone();
+    let preview = find["preview_path"].as_str().unwrap();
+    crate::recovery_scan::ensure_candidate(&link, &link.join(preview)).unwrap();
+    images.read(&images.row(NAMES[0])).unwrap();
+    for case in [&link, &real] {
+        settle(case, true);
+        let read_outs = ReadOuts::load(case).to_json();
+        images.check(&read_outs, "linked");
+        for id in [&find["id"], &images.row(NAMES[0])["id"]] {
+            let state = &read_outs[id.as_str().unwrap()];
+            assert!(state["sha256"].is_string(), "{id} by {case:?}: {read_outs}");
+        }
+    }
 }
