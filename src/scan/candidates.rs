@@ -316,8 +316,16 @@ fn has_hash_failure(record: &VideoRecord) -> bool {
         && matches!(record.hash_status.as_str(), "error" | "changed-during-hash")
 }
 
+/// ffprobe gave its answer for this file, including "not readable". Only a
+/// probe that never took place (skipped, tool missing, timed out) is owed.
 fn has_probe(record: &VideoRecord) -> bool {
-    record.probe.ok || record.probe.raw_json.is_some()
+    record.probe.ok
+        || record.probe.raw_json.is_some()
+        || !record
+            .probe
+            .error
+            .as_deref()
+            .is_some_and(crate::ffprobe::did_not_run)
 }
 
 /// True when `donor` knows something `existing` does not (a hash or a

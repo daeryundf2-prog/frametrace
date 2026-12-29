@@ -5,6 +5,21 @@ use serde::Deserialize;
 use std::path::Path;
 use std::process::Command;
 
+/// Whether a recorded probe error is about the tool, not about the file:
+/// the texts of [`ProbeSummary::skipped`], `resolve_tool_binary` and a run
+/// that could not start or timed out.
+pub(crate) fn did_not_run(error: &str) -> bool {
+    [
+        "ffprobe skipped",
+        "failed to run ffprobe",
+        "tool ",
+        "unsupported tool binary",
+        "failed to canonicalize tool binary",
+    ]
+    .iter()
+    .any(|text| error.starts_with(text))
+}
+
 pub fn probe(path: &Path) -> ProbeSummary {
     probe_with_binary("ffprobe", path)
 }
@@ -260,6 +275,21 @@ fn parse_probe_summary(raw: String) -> ProbeSummary {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unreadable_file_was_probed_and_a_missing_tool_was_not() {
+        assert!(!super::did_not_run("moov atom not found"));
+        assert!(super::did_not_run(
+            crate::model::ProbeSummary::skipped()
+                .error
+                .as_deref()
+                .unwrap()
+        ));
+        for binary in ["ffprobe-not-there", "/nowhere/ffprobe"] {
+            let probe = super::probe_with_binary(binary, std::path::Path::new("x.mp4"));
+            assert!(super::did_not_run(&probe.error.unwrap()));
+        }
+    }
+
     #[test]
     fn parses_frame_rates_and_ignores_unknown() {
         assert!((super::parse_frame_rate("30000/1001").unwrap() - 29.97).abs() < 0.001);
