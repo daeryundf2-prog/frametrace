@@ -24,6 +24,7 @@ This first implementation is the local core prototype:
 
 - Folder downloads keep occupied filenames and add a numbered suffix. A failed directory lookup stops that copy unless the browser reports that the name is unused.
 - After switching cases, reload any older viewer before exporting, joining or requesting media. A failed annotation refresh retains the pending review until the same case can be read.
+- The workstation hashes the current clip source before reusing an export. A changed indexed digest requires a new review.
 
 ## Tech Stack Direction
 

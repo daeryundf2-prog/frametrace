@@ -197,13 +197,15 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     // The range was marked on the review proxy (it begins at 0).
     let from_proxy = body_value(&request.body, "from_proxy").as_deref() == Some("true");
     let source_version = match crate::video_export::resolve_video_source(&case_dir, &selector) {
-        Ok(source) => match crate::media_receipt::review_digest(&source) {
+        Ok(source) => match audit::digest_file(&source) {
             Ok(hash) => {
-                if binding.is_some() && id.starts_with("vid_") {
+                if id.starts_with("vid_") {
                     let expected = body_value(&request.body, "path").unwrap_or_default();
                     let indexed = audit::indexed_source_hash(&case_dir, &id, &source);
                     let supplied = body_value(&request.body, "sha256");
-                    if source.to_str() != Some(expected.as_str())
+                    if (binding.is_some()
+                        && crate::scan::source_key(&source)
+                            != crate::scan::source_key(Path::new(&expected)))
                         || [indexed, supplied]
                             .iter()
                             .flatten()
