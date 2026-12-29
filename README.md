@@ -34,6 +34,7 @@ This first implementation is the local core prototype:
 - Video repair walks successive MP4 media payloads and OpenDML AVI movie lists. A new multi-section repair keeps the earlier single-section copy.
 - Case packages include frame captures, telemetry and screening results, and the transcode queue log. Missing or changed logged captures produce warnings.
 - Image listings reserve paths by image, partition offset and inode before extraction.
+- Headerless AVI recovery prefers a header from the same partition. Timing borrowed from a reference is an estimate.
 
 ## Tech Stack Direction
 

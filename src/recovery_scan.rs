@@ -3229,7 +3229,14 @@ fn read_unallocated(
             };
             read_unallocated(case_dir, &as_read, &raw)?;
         }
-        return crate::video_repair::rebuild_frames(case_dir, &raw, kind, target).map(|_| ());
+        return crate::video_repair::rebuild_frames(
+            case_dir,
+            Some((&candidate.image_path, candidate.partition_offset)),
+            &raw,
+            kind,
+            target,
+        )
+        .map(|_| ());
     }
     if !candidate.byte_runs.is_empty() {
         let mut image = open_image(candidate)?;

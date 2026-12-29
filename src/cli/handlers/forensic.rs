@@ -241,7 +241,13 @@ fn rebuild_headerless(case_dir: &Path, artifacts: &[carve::CarvedArtifact]) -> u
         if artifact.duplicate_of.is_some() || target.is_file() {
             continue;
         }
-        match crate::video_repair::rebuild_frames(case_dir, &artifact.output_path, kind, &target) {
+        match crate::video_repair::rebuild_frames(
+            case_dir,
+            None,
+            &artifact.output_path,
+            kind,
+            &target,
+        ) {
             Ok(_) => rebuilt += 1,
             Err(err) => crate::util::print_step_warning(&format!(
                 "{}: 헤더 없는 영상을 재생용 파일로 만들지 못했습니다 — 꺼낸 데이터는 {}에 있습니다: {err}",

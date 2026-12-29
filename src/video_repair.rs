@@ -160,6 +160,7 @@ fn finish(case_dir: &Path, mut report: RepairReport) -> Result<serde_json::Value
 /// header/codec configuration of a healthy video of the same card.
 pub(crate) fn rebuild_frames(
     case_dir: &Path,
+    origin: Option<(&str, u64)>,
     raw: &Path,
     kind: crate::frame_carve::RunKind,
     target: &Path,
@@ -172,7 +173,7 @@ pub(crate) fn rebuild_frames(
     }
     let report = match kind {
         crate::frame_carve::RunKind::AviChunks => {
-            let (reference, hdrl) = reference_avi_header(case_dir).ok_or(
+            let (reference, hdrl) = reference_avi_header(case_dir, origin).ok_or(
                 "같은 카드의 정상 AVI(참조 헤더)가 없어 헤더 없는 AVI 프레임을 재구성할 수 없습니다",
             )?;
             let mut avi = b"RIFF\0\0\0\0AVI ".to_vec();
@@ -185,6 +186,7 @@ pub(crate) fn rebuild_frames(
             let (bytes, stats) = repair_avi(&avi)?;
             publish(target, &bytes)?;
             let mut notes = stats.notes();
+            notes.push("참조 헤더의 프레임레이트를 사용한 추정치입니다. 실제 재생 속도와 길이는 확인할 수 없습니다.".into());
             notes.insert(
                 0,
                 format!(
@@ -235,12 +237,29 @@ pub(crate) fn rebuild_frames(
     finish(case_dir, report)
 }
 
-/// The header list (`LIST hdrl`) of the first healthy AVI of the case.
-fn reference_avi_header(case_dir: &Path) -> Option<(PathBuf, Vec<u8>)> {
+/// Prefer a healthy AVI from this partition. Exclude known foreign origins.
+fn reference_avi_header(
+    case_dir: &Path,
+    origin: Option<(&str, u64)>,
+) -> Option<(PathBuf, Vec<u8>)> {
     let text = fs::read_to_string(case_dir.join("db/videos.jsonl")).ok()?;
-    text.lines()
+    let wanted = origin
+        .map(|(image, offset)| crate::lazy_extract::listed_origin(Path::new(image), offset, ""));
+    let mut rows: Vec<_> = text
+        .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|row| row.get("extension").and_then(|v| v.as_str()) == Some("avi"))
+        .filter(|row| row["extension"] == "avi" && row["index_status"] != "stale")
+        .filter(|row| {
+            let source = &row["listed_source"];
+            source.is_null()
+                || wanted.as_ref().is_none_or(|expected| {
+                    source["image_path"] == expected["image_path"]
+                        && source["partition_offset"] == expected["partition_offset"]
+                })
+        })
+        .collect();
+    rows.sort_by_key(|row| row["listed_source"].is_null());
+    rows.into_iter()
         .filter_map(|row| crate::model::record_os_path(&row))
         .take(12)
         .find_map(|path| {
