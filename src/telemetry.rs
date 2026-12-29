@@ -13,12 +13,13 @@
 //! timeline rather than a silently shifted one.
 
 use crate::tool_policy::resolve_tool_binary;
-use crate::util::run_with_timeout;
 use crate::video_export::{resolve_video_source, sanitize_filename};
 use serde::Serialize;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use wait_timeout::ChildExt;
 
 /// Bytes read per window of the free-box NMEA file scan.
 const FILE_SCAN_WINDOW: usize = 4 * 1024 * 1024;
@@ -291,9 +292,12 @@ fn scan_nmea_starts(bytes: &[u8], start_limit: usize, points: &mut PointSink) {
 /// point, presenting that slice as the file's track. `Err` = where the
 /// scan stopped and why: the track covers only the bytes before it.
 fn scan_nmea_file(path: &Path, points: &mut PointSink) -> Result<(), String> {
-    use std::io::Read;
-    let mut file =
+    let file =
         fs::File::open(path).map_err(|err| format!("the file could not be opened: {err}"))?;
+    scan_nmea_reader(file, points)
+}
+
+fn scan_nmea_reader(mut file: impl Read, points: &mut PointSink) -> Result<(), String> {
     let mut buf = vec![0u8; FILE_SCAN_WINDOW + NMEA_MAX_SENTENCE];
     let (mut kept, mut read_total) = (0usize, 0u64);
     loop {
@@ -318,22 +322,67 @@ fn scan_nmea_file(path: &Path, points: &mut PointSink) -> Result<(), String> {
     }
 }
 
-fn run_tool(binary: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    run_tool_timed(binary, args, TOOL_TIMEOUT)
+/// Parse while the child writes. Closing a reader on error also releases
+/// the producer. The waiting thread enforces the same deadline on a stall.
+fn stream_tool<T: Send>(
+    binary: &str,
+    args: &[&str],
+    path: &Path,
+    consume: impl FnOnce(std::process::ChildStdout) -> Result<T, String> + Send,
+) -> Result<T, String> {
+    use std::process::Stdio;
+    let mut cmd = Command::new(resolve_tool_binary(binary, &[binary])?);
+    let mut child = crate::util::hide_console(&mut cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{binary}: {e}"))?;
+    let pipe = child.stdout.take().expect("piped stdout");
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || consume(pipe));
+        let status = match child.wait_timeout(std::time::Duration::from_secs(demux_timeout(path))) {
+            Ok(Some(status)) => status,
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{binary} wait failed or timed out: {other:?}"));
+            }
+        };
+        let value = reader
+            .join()
+            .map_err(|_| format!("{binary} reader failed"))??;
+        if !status.success() {
+            return Err(format!("{binary} failed: {status}"));
+        }
+        Ok(value)
+    })
 }
 
-fn run_tool_timed(binary: &str, args: &[&str], timeout_secs: u64) -> Result<Vec<u8>, String> {
-    let bin = resolve_tool_binary(binary, &[binary])?;
-    let mut cmd = Command::new(&bin);
-    cmd.args(args);
-    let out = run_with_timeout(&mut cmd, Some(timeout_secs))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{binary} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(out.stdout)
+fn stream_data<T: Send>(
+    path: &Path,
+    idx: u32,
+    consume: impl FnOnce(std::process::ChildStdout) -> Result<T, String> + Send,
+) -> Result<T, String> {
+    stream_tool(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-i",
+            &path.to_string_lossy(),
+            "-map",
+            &format!("0:{idx}"),
+            "-c",
+            "copy",
+            "-f",
+            "data",
+            "-",
+        ],
+        path,
+        consume,
+    )
 }
 
 /// Full-file demux passes (`-show_packets`, `-f data`) read every byte of
@@ -512,14 +561,15 @@ fn parse_camm_packet(packet: &[u8], points: &mut PointSink, stats: &mut CammStat
     }
 }
 
-/// Packet payload sizes for one stream, from ffprobe -show_packets —
-/// `-f data` dumps concatenate payloads with no delimiters, so sample
-/// boundaries must come from the demuxer, not the byte stream itself.
-fn packet_sizes(path: &Path, stream_index: u32) -> Result<Vec<usize>, String> {
+/// Consume sizes and payload in lockstep, retaining only the largest
+/// supported CAMM prefix. Unknown packet tails are drained, never allocated.
+fn extract_camm_stream(
+    path: &Path,
+    stream_index: u32,
+    points: &mut PointSink,
+) -> Result<CammStats, String> {
     let idx = stream_index.to_string();
-    // One size per row keeps the output small — the default packet dump
-    // emits a dozen fields per packet for a stream we only need lengths for.
-    let bytes = run_tool_timed(
+    stream_tool(
         "ffprobe",
         &[
             "-v",
@@ -532,54 +582,50 @@ fn packet_sizes(path: &Path, stream_index: u32) -> Result<Vec<usize>, String> {
             "csv=p=0",
             &path.to_string_lossy(),
         ],
-        demux_timeout(path),
-    )?;
-    Ok(String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter_map(|line| line.rsplit(',').next()?.trim().parse::<usize>().ok())
-        .collect())
-}
-
-/// Decodes one camm data stream into track points + coverage stats.
-/// Packet boundaries come from ffprobe; each declared-size packet is
-/// then parsed per the spec. A short dump or a packet smaller than the
-/// spec minimum ends the walk — what was decoded stays decoded.
-fn extract_camm_stream(
-    path: &Path,
-    stream_index: u32,
-    points: &mut PointSink,
-) -> Result<CammStats, String> {
-    let sizes = packet_sizes(path, stream_index)?;
-    if sizes.is_empty() {
-        return Err(format!("stream #{stream_index} — no packets reported"));
-    }
-    let idx = stream_index.to_string();
-    let dump = run_tool_timed(
-        "ffmpeg",
-        &[
-            "-v",
-            "error",
-            "-i",
-            &path.to_string_lossy(),
-            "-map",
-            &format!("0:{idx}"),
-            "-c",
-            "copy",
-            "-f",
-            "data",
-            "-",
-        ],
-        demux_timeout(path),
-    )?;
-    let mut stats = CammStats {
-        packets: 0,
-        gps_points: 0,
-        gps_no_fix: 0,
-        imu_packets: 0,
-        unknown_packets: 0,
-    };
-    parse_camm_dump(&dump, &sizes, points, &mut stats);
-    Ok(stats)
+        path,
+        |sizes| {
+            stream_data(path, stream_index, |data| {
+                let mut stats = CammStats {
+                    packets: 0,
+                    gps_points: 0,
+                    gps_no_fix: 0,
+                    imu_packets: 0,
+                    unknown_packets: 0,
+                };
+                let mut data = BufReader::new(data);
+                let mut prefix = [0; CAMM_CASE6_LEN];
+                for line in BufReader::new(sizes).lines() {
+                    let line = line.map_err(|e| e.to_string())?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let size = line
+                        .split(',')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|e| e.to_string())?;
+                    let keep = size.min(prefix.len() as u64) as usize;
+                    data.read_exact(&mut prefix[..keep])
+                        .map_err(|e| e.to_string())?;
+                    let tail = size - keep as u64;
+                    if std::io::copy(&mut data.by_ref().take(tail), &mut std::io::sink())
+                        .map_err(|e| e.to_string())?
+                        != tail
+                    {
+                        return Err("incomplete CAMM packet".into());
+                    }
+                    parse_camm_dump(&prefix[..keep], &[keep], points, &mut stats);
+                }
+                std::io::copy(&mut data, &mut std::io::sink()).map_err(|e| e.to_string())?;
+                if stats.packets == 0 {
+                    return Err("no packets reported".into());
+                }
+                Ok(stats)
+            })
+        },
+    )
 }
 
 /// Walks a concatenated `-f data` dump using the demuxer's packet
@@ -615,26 +661,9 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
 
     // Pass 1: dedicated data streams (dashcam NMEA subtitle/data tracks).
     for idx in &stream_indexes {
-        let idx = idx.to_string();
-        match run_tool(
-            "ffmpeg",
-            &[
-                "-v",
-                "error",
-                "-i",
-                &path.to_string_lossy(),
-                "-map",
-                &format!("0:{idx}"),
-                "-c",
-                "copy",
-                "-f",
-                "data",
-                "-",
-            ],
-        ) {
-            Ok(bytes) => {
-                let before = points.total;
-                scan_nmea_bytes(&bytes, &mut points);
+        let before = points.total;
+        match stream_data(path, *idx, |bytes| scan_nmea_reader(bytes, &mut points)) {
+            Ok(()) => {
                 if points.total == before {
                     unparsed.push(format!("stream #{idx} — no decoded NMEA points"));
                 }
@@ -642,7 +671,7 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
                     sources.push("nmea-data-stream");
                 }
             }
-            Err(_) => unparsed.push(format!("stream #{idx} — payload dump failed")),
+            Err(e) => unparsed.push(format!("stream #{idx} — payload dump failed: {e}")),
         }
     }
 
