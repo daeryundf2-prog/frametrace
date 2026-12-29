@@ -2308,7 +2308,14 @@ fn scan_deleted_tsk(
     let free_bytes = free.total() * unit;
     summary.unallocated_bytes = free_bytes;
 
-    let checked = crate::lazy_extract::checked_listing(case_dir)?.unwrap_or_default();
+    // Without the listing the free space can still be searched.
+    let checked = match crate::lazy_extract::checked_listing(case_dir) {
+        Ok(listing) => listing.unwrap_or_default(),
+        Err(err) => {
+            summary.warnings.push(err);
+            Default::default()
+        }
+    };
     summary.warnings.extend(checked.warning);
     let listing = checked.text;
     let entries = deleted_video_entries(&listing);
@@ -2368,9 +2375,6 @@ fn scan_deleted_tsk(
                         .inspect_err(|e| failure = Some(e.clone()))
                         .ok()
                     });
-                    if head.as_ref().is_none_or(Vec::is_empty) && failure.is_none() {
-                        failure = Some("no header bytes available".into());
-                    }
                     let sniffed = if entry.sniff {
                         head.as_deref().and_then(sniff_video)
                     } else {
@@ -2398,6 +2402,7 @@ fn scan_deleted_tsk(
     let mut entry_units: Vec<u64> = Vec::new();
     let mut entry_by_first: HashMap<u64, usize> = HashMap::new();
     summary.deleted_entries = 0;
+    let mut unread = Vec::new();
     for (index, units, header, sniffed, failure) in probed {
         let entry = &entries[index];
         // An extensionless deleted file whose head is no video container is
@@ -2431,9 +2436,11 @@ fn scan_deleted_tsk(
         entry_units.extend(&units);
         let mut notes = Vec::new();
         if let Some(error) = failure {
-            let note = format!("inode {}: 파일 헤더 확인 불가 ({error})", entry.inode);
-            summary.warnings.push(note.clone());
-            notes.push(note);
+            notes.push(format!(
+                "inode {}: 파일 헤더 확인 불가 ({error})",
+                entry.inode
+            ));
+            unread.push(entry.inode.as_str());
         }
         match grade {
             "intact" => notes.push("삭제 엔트리의 데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다 (덮어쓰기 흔적 없음)".to_string()),
@@ -2499,6 +2506,13 @@ fn scan_deleted_tsk(
             replaced_by: Vec::new(),
             former_files: Vec::new(),
         });
+    }
+    if !unread.is_empty() {
+        summary.warnings.push(format!(
+            "삭제 파일 {}개의 헤더를 읽지 못했습니다. inode(최대 10개) {}",
+            unread.len(),
+            unread[..unread.len().min(10)].join(", ")
+        ));
     }
     entry_units.sort_unstable();
     let entry_set = UnitRuns::from_sorted(entry_units);
