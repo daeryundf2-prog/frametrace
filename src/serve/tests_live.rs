@@ -335,6 +335,19 @@ fn stale_checkpoint_is_ignored_without_an_active_run() {
 
 /// The live checkpoint is parsed once per (mtime, len), not on every poll.
 #[test]
+fn invalid_video_arrays_cannot_enter_the_index_cache() {
+    let case = temp_case("invalid-arrays");
+    let state = shared(&case, "review-ready");
+    for text in ["{}", r#"{"videos":null}"#] {
+        std::fs::write(case.join("db/video_index.json"), text).unwrap();
+        assert!(super::records::cached_index(&state, &case).is_err());
+    }
+    write_index(&case, &[]);
+    assert!(super::records::cached_index(&state, &case).is_ok());
+    std::fs::remove_dir_all(case).unwrap();
+}
+
+#[test]
 fn live_checkpoint_parse_is_cached_by_mtime_and_len() {
     let case_dir = temp_case("livecache");
     let header =

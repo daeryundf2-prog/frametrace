@@ -205,6 +205,7 @@ async function loadAllRecordPages(first, ui, live) {
         if (!byId.has(key)) byId.set(key, video);
       }
     };
+    if (!Array.isArray(head.videos)) throw ViewerLoadError("영상 색인을 읽을 수 없습니다.", "/api/records");
     let offset = Array.isArray(head.videos) ? head.videos.length : 0;
     keep(Array.isArray(head.videos) ? head.videos : []);
     let restarted = false;
@@ -240,7 +241,7 @@ async function loadAllRecordPages(first, ui, live) {
     }
     if (restarted) continue;
     ui.progress(Math.min(offset, total), total);
-    return { caseBinding: head.caseBinding, videos: [...byId.values()], total, received: offset, generation: head.generation ?? null };
+    return { skipped: Number(head.live_skipped) || 0, caseBinding: head.caseBinding, videos: [...byId.values()], total, received: offset, generation: head.generation ?? null };
   }
 }
 
@@ -302,7 +303,9 @@ async function loadViewerDataFromApi(first, ui, attempt = 0) {
   if (live) {
     // The index is still growing/enriching: whatever arrived is the
     // current snapshot, not a truncation. The chip tells the examiner.
+    if (paged.skipped) data.loadWarning = { loaded: paged.videos.length, total: paged.total + paged.skipped };
     data.liveIndex = {
+      skipped: paged.skipped,
       generation: paged.generation,
       loaded: paged.videos.length,
       total: paged.total,

@@ -514,7 +514,9 @@ function renderMetrics() {
     // FOR-09: a partial record list the examiner chose to continue with
     // stays flagged for the whole session, above inspection warnings.
     const parts = [];
-    if (DATA.loadWarning) {
+    if (DATA.liveIndex?.skipped) {
+      parts.push(`<b>${escapeHtml(tf("warn.skippedRows", { n: DATA.liveIndex.skipped }))}</b>`);
+    } else if (DATA.loadWarning) {
       parts.push(`<b>${escapeHtml(tf("warn.partialLoad", { n: DATA.loadWarning.loaded, total: DATA.loadWarning.total }))}</b>`);
     }
     if (inspectionWarnings.length) {

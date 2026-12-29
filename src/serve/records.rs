@@ -332,6 +332,9 @@ pub(crate) fn cached_index(
         serde_json::from_str::<serde_json::Value>(&text)
             .map_err(|_| "case index is not valid JSON")?,
     );
+    if !value["videos"].is_array() {
+        return Err("case index: videos must be an array".into());
+    }
     state_lock(state).index_cache = Some(IndexCache {
         path: index_path,
         mtime,
@@ -378,10 +381,20 @@ pub(crate) fn index_generation(state: &SharedState, case_dir: &Path) -> u64 {
 /// `checkpoint` key) is skipped; a line that does not parse — normally
 /// only the torn last line of a write in progress — is counted, never
 /// silently dropped, so the caller can report it.
-pub(crate) fn read_live_checkpoint(case_dir: &Path) -> (Vec<serde_json::Value>, usize) {
-    let Ok(text) = crate::util::read_to_string(&scan_progress_path(case_dir)) else {
-        return (Vec::new(), 0);
-    };
+fn read_live_checkpoint(case_dir: &Path) -> Result<(Vec<serde_json::Value>, usize), String> {
+    let path = scan_progress_path(case_dir);
+    let read =
+        || crate::util::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()));
+    let mut text = read()?;
+    if !text.ends_with('\n')
+        && text
+            .lines()
+            .next_back()
+            .is_some_and(|line| serde_json::from_str::<serde_json::Value>(line).is_err())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        text = read()?;
+    }
     let mut records = Vec::new();
     let mut skipped = 0usize;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -391,19 +404,24 @@ pub(crate) fn read_live_checkpoint(case_dir: &Path) -> (Vec<serde_json::Value>, 
             _ => skipped += 1,
         }
     }
-    (records, skipped)
+    Ok((records, skipped))
 }
 
 /// [`read_live_checkpoint`] memoized by path+mtime+len (NICE): a poll
 /// against an unchanged checkpoint costs one `stat` and an `Arc` clone.
 /// Like [`cached_index`], the state lock is never held while reading.
-pub(crate) fn cached_live_checkpoint(
-    state: &SharedState,
-    case_dir: &Path,
-) -> (Arc<Vec<serde_json::Value>>, usize) {
+type LiveRows = (Arc<Vec<serde_json::Value>>, usize);
+#[cfg(test)]
+pub(crate) fn cached_live_checkpoint(state: &SharedState, case_dir: &Path) -> LiveRows {
+    checked_live_checkpoint(state, case_dir).unwrap()
+}
+
+fn checked_live_checkpoint(state: &SharedState, case_dir: &Path) -> Result<LiveRows, String> {
     let path = scan_progress_path(case_dir);
-    let Ok(meta) = path.metadata() else {
-        return (Arc::new(Vec::new()), 0);
+    let meta = match path.metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Arc::new(Vec::new()), 0)),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
     let len = meta.len();
@@ -412,9 +430,9 @@ pub(crate) fn cached_live_checkpoint(
         && cache.mtime == mtime
         && cache.len == len
     {
-        return (Arc::clone(&cache.records), cache.skipped);
+        return Ok((Arc::clone(&cache.records), cache.skipped));
     }
-    let (records, skipped) = read_live_checkpoint(case_dir);
+    let (records, skipped) = read_live_checkpoint(case_dir)?;
     let records = Arc::new(records);
     state_lock(state).live_cache = Some(LiveCache {
         path,
@@ -423,7 +441,7 @@ pub(crate) fn cached_live_checkpoint(
         records: Arc::clone(&records),
         skipped,
     });
-    (records, skipped)
+    Ok((records, skipped))
 }
 
 /// Overlays live checkpoint records on the index list: a record whose id
@@ -546,7 +564,10 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
         .and_then(|v| v.as_array())
         .unwrap_or(&empty);
     let (live_records, live_skipped) = if live {
-        cached_live_checkpoint(state, &case_dir)
+        match checked_live_checkpoint(state, &case_dir) {
+            Ok(pair) => pair,
+            Err(e) => return api_err(&e),
+        }
     } else {
         (Arc::new(Vec::new()), 0)
     };
@@ -654,6 +675,11 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
         return "{\"ok\":false,\"error\":\"no case open\"}".to_string();
     };
     let index = cached_index(state, &case_dir);
+    if let Err(e) = &index
+        && e != "no case index yet"
+    {
+        return api_err(e);
+    }
     let media = || review_media(&case_dir, index.as_deref().ok());
     // The proxy audit lane and output receipts can be checked independently
     // of the other lanes. Keep one index snapshot for both halves.
