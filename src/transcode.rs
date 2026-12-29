@@ -12,7 +12,7 @@
 use crate::artifacts::{ProxyOptions, generate_proxy};
 use crate::audit;
 use crate::util::{json_escape, now_unix, read_to_string};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const QUEUE_LOG: &str = "artifacts/logs/transcode-queue-log.jsonl";
 const BROWSER_CODECS: &[&str] = &["h264", "vp8", "vp9", "av1", "theora"];
@@ -94,7 +94,8 @@ pub fn unplayable_reason(
 
 /// D5: the shared cache lookup — path-free `proxy_<id>_<hash8>.mp4`
 /// names first, then pre-D5 `<sanitize(selector)>_proxy_*` names.
-fn existing_proxy(case_dir: &Path, selector: &str) -> Option<PathBuf> {
+#[cfg(test)]
+fn existing_proxy(case_dir: &Path, selector: &str) -> Option<std::path::PathBuf> {
     crate::artifacts::find_existing_proxy(case_dir, selector)
 }
 
@@ -143,13 +144,18 @@ pub fn run_queue(
         }
     }
 
+    let cached = if force || items.is_empty() {
+        Default::default()
+    } else {
+        crate::artifacts::indexed_proxies(case_dir, &index)
+    };
     let log_path = case_dir.join(QUEUE_LOG);
     let mut summary = QueueSummary {
         total: items.len(),
         ..Default::default()
     };
     for (i, item) in items.iter().enumerate() {
-        let (result, output, error) = match existing_proxy(case_dir, &item.selector) {
+        let (result, output, error) = match cached.get(&item.selector).cloned() {
             Some(p) if !force => ("skipped-existing", Some(p), None),
             _ => match generate_proxy(case_dir, &item.selector, &ProxyOptions::default()) {
                 Ok(a) => ("proxied", Some(a.output_path), None),
