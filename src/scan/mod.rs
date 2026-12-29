@@ -245,7 +245,16 @@ pub fn scan_folder(
             records.push(old.clone());
             continue;
         }
-        let changed = prior.is_some_and(|r| r.size_bytes != metadata.len())
+        // A new digest cannot establish equality with an unhashed old
+        // observation. Compare only precision present in the old index.
+        let uncertain = prior.is_some_and(|old| {
+            old.sha256.is_none()
+                && old.modified_unix.is_some()
+                && (old.modified_unix != modified_unix
+                    || (old.modified_nanos.is_some() && old.modified_nanos != modified_nanos))
+        });
+        let changed = uncertain
+            || prior.is_some_and(|r| r.size_bytes != metadata.len())
             || prior_hash
                 .zip(sha256.as_deref())
                 .is_some_and(|(old, new)| !old.eq_ignore_ascii_case(new));
@@ -263,8 +272,13 @@ pub fn scan_folder(
                 .remove(&source_key)
                 .unwrap_or_default();
             warnings.push(format!(
-                "{}: file content changed; keeping annotations on {old_id}, assigning a new id",
-                path.display()
+                "{}: {}; keeping annotations on {old_id}, assigning a new id",
+                path.display(),
+                if uncertain {
+                    "unverified file identity after timestamp change"
+                } else {
+                    "file content changed"
+                }
             ));
         }
         let probe = if let Some(donor) = carried.probe.or(prior_probe).filter(|_| !changed) {
