@@ -206,12 +206,70 @@ pub(crate) fn same_listing(case_dir: &Path, a: &str, b: &str, offset: u64) -> bo
         .is_some_and(|(a, b)| !a.trim().is_empty() && a == b)
 }
 
+#[derive(Default)]
+pub(crate) struct CheckedListing {
+    pub text: String,
+    summary: serde_json::Value,
+    pub warning: Option<String>,
+}
+
+pub(crate) fn checked_listing(case_dir: &Path) -> Result<Option<CheckedListing>, String> {
+    let Some(path) = newest_in_filesystem_dir(case_dir, "tsk-inspection-", ".json") else {
+        return Ok(None);
+    };
+    let summary: serde_json::Value = serde_json::from_str(
+        &crate::util::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    let listing = inspection_entries(&path, &summary)
+        .ok_or_else(|| format!("missing inspection listing: {}", path.display()))?;
+    let text =
+        crate::util::read_to_string(&listing).map_err(|e| format!("{}: {e}", listing.display()))?;
+    let mut usable = String::new();
+    let mut skipped = 0;
+    let mut samples = Vec::new();
+    for (i, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+    {
+        if serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v.is_object()) {
+            usable.push_str(line);
+            usable.push('\n');
+        } else {
+            skipped += 1;
+            if samples.len() < 10 {
+                samples.push((i + 1).to_string());
+            }
+        }
+    }
+    let warning = (skipped > 0).then(|| {
+        format!(
+            "파일 목록에서 {skipped}개 행을 읽지 못했습니다. 행 번호(최대 10개) {}",
+            samples.join(", ")
+        )
+    });
+    Ok(Some(CheckedListing {
+        text: usable,
+        summary,
+        warning,
+    }))
+}
+
 pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
-    let Some((path, summary)) = published_listing(case_dir) else {
+    let Some(CheckedListing {
+        mut text,
+        summary,
+        warning,
+    }) = checked_listing(case_dir)?
+    else {
         return Ok(String::new());
     };
-    let mut text =
-        crate::util::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(message) = warning {
+        text.push_str(
+            &serde_json::json!({"kind":"recovery-warning","message":message}).to_string(),
+        );
+    }
     text.push('\n');
     text.push_str(&serde_json::json!({"kind":"listing-origin","image_path":summary["image_path"],"partition_offset":summary["partition_offset"]}).to_string());
     Ok(text)
@@ -672,6 +730,18 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.join("tsk-files-100.jsonl"), entries).unwrap();
+    }
+
+    #[test]
+    fn published_listing_keeps_readable_rows_and_reports_the_damaged_line() {
+        let case = crate::util::unique_dir(&std::env::temp_dir().join("listing-warning"));
+        write_inspection(&case, "{\"inode\":\"1\"}\n{\n{\"inode\":\"3\"}");
+        let CheckedListing { text, warning, .. } = checked_listing(&case).unwrap().unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(warning.unwrap().ends_with(" 2"));
+        fs::remove_file(case.join("db/filesystem/tsk-files-100.jsonl")).unwrap();
+        assert!(viewer_listing(&case).is_err());
+        fs::remove_dir_all(case).unwrap();
     }
 
     #[test]

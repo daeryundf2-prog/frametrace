@@ -487,15 +487,9 @@ struct DeletedEntry {
 /// probed (config/log files).
 const MIN_SNIFF_BYTES: u64 = 256 * 1024;
 
-fn deleted_video_entries(case_dir: &Path) -> Result<Vec<DeletedEntry>, String> {
-    let Some(path) = crate::lazy_extract::published_entries_jsonl(case_dir) else {
-        return Ok(Vec::new());
-    };
-    let text = fs::read_to_string(&path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+fn deleted_video_entries(text: &str) -> Vec<DeletedEntry> {
     let mut seen = std::collections::HashSet::new();
-    Ok(text
-        .lines()
+    text.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
         .filter(|row| row.get("deleted").and_then(|v| v.as_bool()) == Some(true))
         .filter_map(|row| {
@@ -524,7 +518,7 @@ fn deleted_video_entries(case_dir: &Path) -> Result<Vec<DeletedEntry>, String> {
                 sniff: !video,
             })
         })
-        .collect())
+        .collect()
 }
 
 /// `len` bytes at `stream_offset` of the unallocated stream, read with
@@ -614,7 +608,13 @@ fn probe_extent(
 
 /// One probed deleted entry: (entry index, istat units, header check,
 /// sniffed container of an extensionless entry).
-type Probed = (usize, Vec<u64>, Option<bool>, Option<&'static str>);
+type Probed = (
+    usize,
+    Vec<u64>,
+    Option<bool>,
+    Option<&'static str>,
+    Option<String>,
+);
 
 /// Read counter around a scanned stream: progress, and every byte handed
 /// to the frame-run scanner as the signature scan reads it (one pass).
@@ -1036,15 +1036,13 @@ struct Tails {
 }
 
 fn allocated_tails(
-    case_dir: &Path,
+    listing: &str,
     target: &ImageTarget,
     offset_arg: &str,
     unit: u64,
     tick: &(dyn Fn(u64) + Sync),
 ) -> Tails {
-    let files: Vec<(String, String, u64)> = crate::lazy_extract::published_entries_jsonl(case_dir)
-        .and_then(|path| fs::read_to_string(path).ok())
-        .unwrap_or_default()
+    let files: Vec<(String, String, u64)> = listing
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|row| row.get("deleted").and_then(|v| v.as_bool()) != Some(true))
@@ -2297,7 +2295,10 @@ fn scan_deleted_tsk(
     let free_bytes = free.total() * unit;
     summary.unallocated_bytes = free_bytes;
 
-    let entries = deleted_video_entries(case_dir)?;
+    let checked = crate::lazy_extract::checked_listing(case_dir)?.unwrap_or_default();
+    summary.warnings.extend(checked.warning);
+    let listing = checked.text;
+    let entries = deleted_video_entries(&listing);
     summary.deleted_entries = entries.len();
     // Grows once the allocated-tail region is known.
     let total_work =
@@ -2322,6 +2323,7 @@ fn scan_deleted_tsk(
                     let Some(entry) = entries.get(index) else {
                         break;
                     };
+                    let mut failure = None;
                     let units = run_tool(
                         "istat",
                         &[
@@ -2331,6 +2333,7 @@ fn scan_deleted_tsk(
                             entry.inode.clone(),
                         ],
                     )
+                    .inspect_err(|e| failure = Some(e.clone()))
                     .map(|out| parse_istat_units(&String::from_utf8_lossy(&out)))
                     .unwrap_or_default();
                     // Only the units holding the file's bytes matter.
@@ -2349,8 +2352,12 @@ fn scan_deleted_tsk(
                                 "1".into(),
                             ],
                         )
+                        .inspect_err(|e| failure = Some(e.clone()))
                         .ok()
                     });
+                    if head.as_ref().is_none_or(Vec::is_empty) && failure.is_none() {
+                        failure = Some("no header bytes available".into());
+                    }
                     let sniffed = if entry.sniff {
                         head.as_deref().and_then(sniff_video)
                     } else {
@@ -2365,7 +2372,7 @@ fn scan_deleted_tsk(
                     probed
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push((index, units, header, sniffed));
+                        .push((index, units, header, sniffed, failure));
                     tick(1);
                 }
             });
@@ -2378,11 +2385,11 @@ fn scan_deleted_tsk(
     let mut entry_units: Vec<u64> = Vec::new();
     let mut entry_by_first: HashMap<u64, usize> = HashMap::new();
     summary.deleted_entries = 0;
-    for (index, units, header, sniffed) in probed {
+    for (index, units, header, sniffed, failure) in probed {
         let entry = &entries[index];
         // An extensionless deleted file whose head is no video container is
         // not a video candidate.
-        if entry.sniff && sniffed.is_none() {
+        if entry.sniff && sniffed.is_none() && failure.is_none() {
             continue;
         }
         summary.deleted_entries += 1;
@@ -2394,7 +2401,11 @@ fn scan_deleted_tsk(
         let overwritten =
             units.iter().filter(|unit| !free.contains(**unit)).count() as u64 + skipped;
         let total = units.len() as u64 + skipped;
-        let grade = grade(total, overwritten);
+        let grade = if entry.sniff && failure.is_some() {
+            "unknown"
+        } else {
+            grade(total, overwritten)
+        };
         match grade {
             "intact" => summary.intact += 1,
             "partial" => summary.partial += 1,
@@ -2406,6 +2417,11 @@ fn scan_deleted_tsk(
         }
         entry_units.extend(&units);
         let mut notes = Vec::new();
+        if let Some(error) = failure {
+            let note = format!("inode {}: 파일 헤더 확인 불가 ({error})", entry.inode);
+            summary.warnings.push(note.clone());
+            notes.push(note);
+        }
         match grade {
             "intact" => notes.push("삭제 엔트리의 데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다 (덮어쓰기 흔적 없음)".to_string()),
             "partial" if skipped > 0 => notes.push(format!(
@@ -2543,7 +2559,7 @@ fn scan_deleted_tsk(
     // Region 2 — allocated files past their current content: a format-free
     // recorder overwrites a preallocated file from its start and leaves the
     // older recording behind it; reserved recording files hold whole ones.
-    let tails = allocated_tails(case_dir, &target, &offset_arg, unit, &tick);
+    let tails = allocated_tails(&listing, &target, &offset_arg, unit, &tick);
     summary.tail_files = tails.files;
     summary.tail_bytes = tails.runs.total() * unit;
     total_work.fetch_add(

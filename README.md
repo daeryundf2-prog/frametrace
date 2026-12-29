@@ -42,6 +42,7 @@ This first implementation is the local core prototype:
 - Known-hash reports distinguish skipped index rows from ignored hash list lines and accept UTF-8 lists with a BOM.
 - A zero-point GPS result includes probe failures and undecoded data streams when extraction is incomplete.
 - A completed video index must contain a videos array. Live review identifies rows it could not read.
+- Damaged inspection listings retain readable rows with a warning. Deleted files with unreadable headers remain unclassified.
 
 ## Tech Stack Direction
 
