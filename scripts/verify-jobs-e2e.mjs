@@ -223,6 +223,12 @@ try {
   await page.waitForSelector('#dlgBackdrop:not([hidden]) #dlgOk');
   await page.click('#dlgOk');
   await until(async () => /진행 중/.test(await page.textContent('#jobTitle')), 10000);
+  // The page writes that title before the server has answered. A click on a
+  // card starts work of its own, and the server refuses a carve beside it.
+  await until(async () => {
+    const st = await getJson('/api/status');
+    return st.job && st.job.kind === 'carve' && st.job.state === 'running';
+  }, 10000, 50);
   // Mark one record important from the viewer while the job holds busy, and
   // save it at once: the autosave waits longer than a fast carve runs.
   await page.evaluate(([id, save]) => {
