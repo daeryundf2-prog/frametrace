@@ -198,7 +198,7 @@ function renderDetails() {
     [t("detail.origPath"), record.originalPath ? `<code>${escapeHtml(record.originalPath)}</code>` : "-"],
     [t("detail.path"), `<code>${escapeHtml(record.path)}</code>`],
     [t("detail.codec"), escapeHtml(record.codec)],
-    ["SHA-256", `<code>${escapeHtml(record.sha256)}</code>`],
+    ["SHA-256", `<code>${escapeHtml(record.sha256 !== "-" ? record.sha256 : record.hashStatus || "-")}</code>`],
     [t("detail.offset"), record.offset != null ? String(record.offset) : "-"]
   ].map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${v}</dd>`).join("");
   // tag editor for the selected evidence

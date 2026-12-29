@@ -65,11 +65,15 @@ function fileRecordingTime(record) {
 function recordingTimeFor(record) {
   if (record.fragment) return null;
   const file = fileRecordingTime(record);
-  if (file) return file;
+  if (file?.source === "name") return file;
+  // A folder's time is the device clock too: same source, so it is shown
+  // without a time zone, and a date alone never as midnight. It may add the
+  // time to a file name of the same day, not contradict it.
   for (const candidate of [record.originalPath, record.name, record.path]) {
     const parsed = recordingNameTime(candidate);
-    if (parsed) return { ...parsed, source: "folder" };
+    if (parsed && (!file || (parsed.source === "name" && parsed.date === file.date))) return parsed;
   }
+  if (file) return file;
   if (record.kind === "video" && record.modifiedUnix) {
     const day = new Date(record.modifiedUnix * 1000).toLocaleDateString("sv-SE");
     return { ts: record.modifiedUnix, date: day, source: "mtime" };
