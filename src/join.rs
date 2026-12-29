@@ -52,7 +52,7 @@ const NOT_CARRIED_VIDEO: &str = "additional video streams (only the first video 
 const CAVEATS: [&str; 4] = [
     "시각은 장치가 기록한 값이며 장치 시계의 정확성은 검증하지 않았습니다.",
     "겹침 구간은 잘라내지 않았습니다 — 같은 장면이 두 번 나올 수 있습니다.",
-    "출력 내 위치는 ffprobe가 잰 각 원본 길이의 누적합으로 계산했습니다.",
+    "계획 위치는 원본 길이의 누적합입니다. 실측 위치는 출력 첫 화면을 0초로 하며 마지막 화면의 끝을 확인할 수 없으면 null로 둡니다.",
     "원본 SHA-256은 ffmpeg 실행 전에 계산했고, 실행 뒤에는 크기와 수정 시각으로만 변경 여부를 다시 확인했습니다.",
 ];
 
@@ -367,6 +367,10 @@ pub struct SegmentCheck {
     /// `(1-based segment, expected start s, observed start s)` per
     /// boundary that could be located in the output.
     pub boundaries: Vec<(usize, f64, Option<f64>)>,
+    /// File PTS of the first presented picture, before rebasing.
+    pub first_video_pts_seconds: Option<f64>,
+    /// End of the final presented picture on the boundaries' clock.
+    pub video_end_seconds: Option<f64>,
     /// R5-S13: per segment, the seconds of edit-list pre-roll (frames the
     /// source's edit list hides) that the output PRESENTS — stream copy
     /// through the concat demuxer can keep those packets as visible frames.
@@ -389,6 +393,8 @@ impl SegmentCheck {
             "audio_packets_expected": self.audio_packets_expected,
             "audio_packets_observed": self.audio_packets_observed,
             "mode": self.mode,
+            "first_video_pts_seconds": self.first_video_pts_seconds,
+            "video_end_seconds": self.video_end_seconds.map(r3),
             "boundaries": self.boundaries.iter().enumerate().map(|(at, (index, expected, observed))| json!({
                 "segment": index,
                 "expected_start_seconds": r3(*expected),
@@ -415,6 +421,7 @@ impl SegmentCheck {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct VideoPacket {
     pub pts: Option<f64>,
+    pub duration: Option<f64>,
     pub dts: Option<f64>,
     pub discard: bool,
     /// R6-S6: the `K` flag (key frame).
@@ -526,7 +533,7 @@ pub fn stream_packet_counts(
     Ok((video, first("audio")))
 }
 
-/// R5-S13: parses ffprobe `-show_entries packet=pts_time,dts_time,flags
+/// R5-S13: parses ffprobe `-show_entries packet=pts_time,dts_time,duration_time,flags
 /// -of compact=p=0` output (`pts_time=…|dts_time=…|flags=…` per line).
 pub fn parse_video_packets(text: &str) -> Vec<VideoPacket> {
     let mut out = Vec::new();
@@ -543,6 +550,7 @@ pub fn parse_video_packets(text: &str) -> Vec<VideoPacket> {
                     packet.pts = time();
                     any = true;
                 }
+                "duration_time" => packet.duration = time().filter(|d| *d > 0.0),
                 "dts_time" => {
                     packet.dts = time();
                     any = true;
@@ -599,9 +607,15 @@ pub fn video_packet_args(with_hashes: bool) -> Vec<&'static str> {
     if with_hashes {
         // R6-S6: payload hashes confirm an edit-list-applied output.
         args.extend(["-show_data_hash", "sha256"]);
-        args.extend(["-show_entries", "packet=pts_time,dts_time,flags,data_hash"]);
+        args.extend([
+            "-show_entries",
+            "packet=pts_time,dts_time,duration_time,flags,data_hash",
+        ]);
     } else {
-        args.extend(["-show_entries", "packet=pts_time,dts_time,flags"]);
+        args.extend([
+            "-show_entries",
+            "packet=pts_time,dts_time,duration_time,flags",
+        ]);
     }
     args.extend(["-of", "compact=p=0"]);
     args
@@ -1152,7 +1166,11 @@ pub fn evaluate_segment_check(
         // packet `i`: was it the source's edit-list pre-roll?
         let pre_roll =
             |i: usize| !dropped_mode && source.discard_mask.get(i).copied().unwrap_or(false);
-        let presented_start = min_time(range.iter().filter(|p| !p.discard).filter_map(|p| p.pts))
+        let first_pts = min_time(range.iter().filter(|p| !p.discard).filter_map(|p| p.pts));
+        if starts.is_empty() {
+            check.first_video_pts_seconds = first_pts;
+        }
+        let presented_start = first_pts
             .or_else(|| min_time(range.iter().filter(|p| !p.discard).filter_map(|p| p.dts)));
         let kept_start = min_time(
             range
@@ -1173,12 +1191,24 @@ pub fn evaluate_segment_check(
         check.presented_preroll_seconds.push(presented);
         start_index = start_index.saturating_add(count);
     }
-    let origin = starts.first().copied().flatten().unwrap_or(0.0);
+    let origin = starts.first().copied().flatten();
+    // Packet order is decode order. B-frames can put the final picture
+    // before other packets. Never substitute the audio or container end.
+    let visible = || output.iter().filter(|p| !p.discard);
+    check.video_end_seconds = check.first_video_pts_seconds.and_then(|first| {
+        if visible().any(|p| p.pts.is_none()) {
+            return None;
+        }
+        let (pts, duration) = visible()
+            .filter_map(|p| Some((p.pts?, p.duration)))
+            .max_by(|a, b| a.0.total_cmp(&b.0))?;
+        Some(pts + duration? - first)
+    });
     let base = offsets.first().copied().unwrap_or(0.0);
     let mut shift = 0.0f64;
     for (index, observed) in starts.iter().enumerate() {
         let expected = offsets.get(index).copied().unwrap_or(0.0) - base + shift;
-        let observed = observed.map(|start| start - origin);
+        let observed = observed.zip(origin).map(|(start, origin)| start - origin);
         check.boundaries.push((index + 1, expected, observed));
         match observed {
             Some(observed) if (observed - expected).abs() <= duration_tolerance(expected) => {}
@@ -4095,7 +4125,7 @@ fn run_inner(
                 "planned_output_offset_seconds": r3(segment.output_offset_seconds),
                 "planned_output_end_seconds": r3(segment.output_offset_seconds + segment.duration()),
                 "output_offset_seconds": segment_check.boundaries.get(index).and_then(|b|b.2).map(r3),
-                "output_end_seconds": segment_check.boundaries.get(index+1).map_or(observed,|b|b.2).map(r3),
+                "output_end_seconds": segment_check.boundaries.get(index+1).map_or(segment_check.video_end_seconds,|b|b.2).map(r3),
             })
         })
         .collect::<Vec<_>>();
@@ -4121,6 +4151,7 @@ fn run_inner(
             "size_bytes": part_size,
             "container": plan.container.as_str(),
             "duration_seconds_probed": observed.map(r3),
+            "first_video_pts_seconds": segment_check.first_video_pts_seconds,
             "video": {
                 "codec": out_video.codec,
                 "width": out_video.width,
@@ -5187,6 +5218,25 @@ mod tests {
         assert!(30.0 > duration_tolerance(3600.0));
     }
 
+    #[test]
+    fn output_ends_on_the_picture_clock_even_with_reordering() {
+        let mut packets = parse_video_packets(concat!(
+            "pts_time=0.623242|duration_time=0.1|flags=K__\n",
+            "pts_time=3.623242|duration_time=0.1|flags=K__\n",
+            "pts_time=4.523242|duration_time=0.1|flags=___\n",
+            "pts_time=4.423242|duration_time=0.1|flags=___\n",
+            "pts_time=5.223242|duration_time=0.1|flags=_D_\n"
+        ));
+        let sources = [SourcePackets::plain(1, None), SourcePackets::plain(4, None)];
+        let check = |out: &[VideoPacket]| evaluate_segment_check(&sources, &[0., 3.6], None, out);
+        let result = check(&packets);
+        assert_eq!(result.first_video_pts_seconds, Some(0.623242));
+        assert_eq!(result.boundaries[1].2.map(r3), Some(3.0));
+        assert_eq!(result.video_end_seconds.map(r3), Some(4.0));
+        packets[2].duration = None;
+        assert_eq!(check(&packets).video_end_seconds, None);
+    }
+
     fn dts_run(start: f64, count: u64) -> Vec<VideoPacket> {
         (0..count)
             .map(|i| {
@@ -5317,6 +5367,7 @@ mod tests {
                 discard: i < 45,
                 // R6-S6: payload hashes (one key frame per second).
                 key: i % 30 == 0,
+                duration: None,
                 hash: Some(1000 + i),
             })
             .collect();
@@ -5391,6 +5442,7 @@ mod tests {
                 dts: Some(-1.0 + i as f64 / 30.0),
                 discard: i < 30,
                 key: true,
+                duration: None,
                 hash: Some(5000 + i),
             })
             .collect();
@@ -5452,6 +5504,7 @@ mod tests {
                     dts: Some(-1.0 + i as f64 / 30.0),
                     discard: i < discarded,
                     key: true,
+                    duration: None,
                     hash: Some(base + i),
                 })
                 .collect()
@@ -5526,6 +5579,7 @@ mod tests {
                     dts: Some(-1.0 + i as f64 / 30.0),
                     discard: i < discarded,
                     key: true,
+                    duration: None,
                     hash: Some(base + i),
                 })
                 .collect()
@@ -5796,6 +5850,7 @@ mod tests {
                 dts: Some(-1.0 + i as f64 / 30.0),
                 discard: i < 30,
                 key: i % 30 == 0,
+                duration: None,
                 hash: Some(7000 + i),
             })
             .collect();

@@ -142,7 +142,7 @@ artifacts/joined/
   "not_carried": ["data/subtitle streams (e.g. GPS telemetry)"],
   "caveats": ["시각은 장치가 기록한 값이며 장치 시계의 정확성은 검증하지 않았습니다.",
               "겹침 구간은 잘라내지 않았습니다 — 같은 장면이 두 번 나올 수 있습니다.",
-              "출력 내 위치는 ffprobe가 잰 각 원본 길이의 누적합으로 계산했습니다."]
+              "계획 위치(planned_output_*)만 원본 길이를 누적합니다. 실측 위치(output_*)는 출력 첫 화면을 0초로 하며 파일 시각은 output.first_video_pts_seconds를 더해 구합니다. 마지막 화면의 끝을 모르면 null입니다."]
 }
 ```
 
@@ -395,7 +395,7 @@ check(동기, 프로브) → [대화상자] → join(등록) → running{stage: 
 - 컨테이너 선택.
 - concat 목록: `'` 이스케이프, `\`를 `/`로, 한글, 개행 거부, `\\?\` 제거, BOM 없음.
 - `ffmpeg_argv`가 모두 ASCII인지.
-- 출력 내 위치(오프셋) 누적.
+- 계획 위치 누적과 출력 영상 패킷 기준의 실제 위치 측정.
 - plan_id가 같은 입력에 대해 안정적인지, size나 mtime이 바뀌면 달라지는지.
 - `summary_text` 형식: 각 N초, 합계·최대, 1시간 이상, 채널 미확인.
 - 로그 줄이 올바른 JSON이고 체인 검증을 통과하는지.
