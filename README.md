@@ -20,6 +20,10 @@ This first implementation is the local core prototype:
 - Builds a checksummed report/review package directory.
 - Includes a serverless Evidence Viewer GUI prototype for the final viewer-first desktop shell.
 
+## Reviewing and handing over existing cases
+
+- Folder downloads keep occupied filenames and add a numbered suffix. A failed directory lookup stops that copy unless the browser reports that the name is unused.
+
 ## Tech Stack Direction
 
 - Target OS: Windows 10/11 x64.

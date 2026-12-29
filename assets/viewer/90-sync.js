@@ -2071,12 +2071,30 @@ function canFolderSave() {
 function safeFileName(name) {
   return String(name || "evidence").replace(/[\\/:*?"<>|]/g, "_") || "evidence";
 }
+// File System Access has no create-exclusive flag. Only a definite
+// NotFoundError allows creation. Recheck the returned entry before writing.
+async function newDownloadHandle(dir, name) {
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const suffix = name.slice(stem.length);
+  for (let copy = 0; copy < 10000; copy++) {
+    const candidate = copy ? `${stem} (${copy})${suffix}` : name;
+    try {
+      await dir.getFileHandle(candidate, { create: false });
+    } catch (err) {
+      if (err.name !== "NotFoundError") throw err;
+      const file = await dir.getFileHandle(candidate, { create: true });
+      if ((await file.getFile()).size === 0) return file;
+    }
+  }
+  throw new Error(name);
+}
 async function writeRecordTo(dir, record) {
   const href = downloadHref(record);
   if (!href) return false;
   const res = await fetch(href);
   if (!res.ok || !res.body) return false;
-  const handle = await dir.getFileHandle(safeFileName(record.originalName || record.name || record.id), { create: true });
+  const handle = await newDownloadHandle(dir, safeFileName(record.originalName || record.name || record.id));
   const writable = await handle.createWritable();
   await res.body.pipeTo(writable);
   return true;
