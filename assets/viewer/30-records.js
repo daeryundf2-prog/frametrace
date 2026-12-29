@@ -139,7 +139,7 @@ function pairKeyOf(record) {
     .replace(/front|rear|interior|inside|전방|후방|후면|실내|내부/g, "")
     .replace(/[_\-. ][frib](?=$|[_\-. ])/g, "")
     .replace(/^[ _\-.]+|[ _\-.]+$/g, "");
-  return base ? JSON.stringify([record.imagePath || "", record.partitionOffset ?? record.offset ?? "", dir, base]) : "";
+  return base ? JSON.stringify([record.volumeKey || record.imagePath || "", record.partitionOffset ?? record.offset ?? "", dir, base]) : "";
 }
 
 // PERF-06: pair key and channel code are derived from immutable record
@@ -226,14 +226,16 @@ function originalNameFor(record) {
   return record.name || "";
 }
 
-// The listed volume under any path it was inspected at (a moved image).
-function ofListedVolume(image, offset) {
-  return !!image && !!listingOrigin && offset === listingOrigin.partition_offset &&
-    (listingOrigin.image_paths || [listingOrigin.image_path]).includes(image);
+// The listed volume under any path it was inspected at (a moved image), but
+// not another card's image that was at that path before (its key differs).
+function ofListedVolume(image, offset, key) {
+  if (!image || !listingOrigin || offset !== listingOrigin.partition_offset) return false;
+  if (key && listingOrigin.volume_keys?.length) return listingOrigin.volume_keys.includes(key);
+  return (listingOrigin.image_paths || [listingOrigin.image_path]).includes(image);
 }
 function originalPathFor(record) {
   if (record.originalPath) return record.originalPath;
-  if (!["filesystem", "video"].includes(record.kind) || !ofListedVolume(record.imagePath, record.offset)) return "";
+  if (!["filesystem", "video"].includes(record.kind) || !ofListedVolume(record.imagePath, record.offset, record.volumeKey)) return "";
   return listedNames.get(String(record.inode)) || "";
 }
 
@@ -298,7 +300,17 @@ function normalizePath(value) {
 // file:/// URL or a 404 against the server's cwd.
 const caseDirPath = String(DATA.caseDir || "").replace(/[\\\/]+$/, "");
 const caseDirName = caseDirPath.split(/[\\\/]/).filter(Boolean).pop() || "";
+// A case opened on macOS or Linux: BS is a character of a name there.
+const caseDirPosix = caseDirPath.startsWith("/") && !caseDirPath.startsWith("//");
 function absolutizeArtifactPath(path) {
+  if (caseDirPosix || !caseDirPath && String(path || "").startsWith("/")) {
+    const text = String(path || "");
+    if (!text || /^(?:\/|[A-Za-z]:[\\\/]|\\\\)/.test(text)) return text;
+    if (caseDirName && (text === caseDirName || text.startsWith(caseDirName + "/"))) {
+      return caseDirPath.slice(0, caseDirPath.length - caseDirName.length) + text;
+    }
+    return caseDirPath + "/" + text;
+  }
   const norm = String(path || "").split("/").join(BS);
   if (!norm) return norm;
   // Already absolute: "C:\…", "\\?\C:\…", or UNC "\\host\share".
@@ -1253,6 +1265,7 @@ function recoveryRecord(row) {
     size: read && Number.isFinite(read.size_bytes) ? read.size_bytes : row.size_bytes,
     note: [row.note || "-"].concat(read && read.event === "repair-video" && Array.isArray(read.notes) ? read.notes : []).join(" · "),
     imagePath: row.image_path,
+    volumeKey: row.volume_key || undefined,
     partitionOffset: row.partition_offset,
     offset: row.image_offset,
     inode: row.inode || undefined,
@@ -1306,7 +1319,7 @@ function repairedRecord(item) {
   };
 }
 const repairLog = filesystemLog.filter(item => item && item.event === "repair-video" && item.output_path && !recoveryPreviewKeys.has(recoveryKey(item.output_path)));
-const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null && ofListedVolume(row.image_path, row.partition_offset)).map(row => String(row.inode)));
+const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null && ofListedVolume(row.image_path, row.partition_offset, row.volume_key)).map(row => String(row.inode)));
 
 const records = [
   ...videos.map(video => {
@@ -1322,6 +1335,7 @@ const records = [
       name: video.listed_source?.card_path || video.relative_path || video.id,
       originalPath: video.listed_source?.card_path || "",
       imagePath: video.listed_source?.image_path,
+      volumeKey: video.listed_source?.volume_key || undefined,
       offset: video.listed_source?.partition_offset,
       path: rawName ? "" : video.source_path,
       fileUrl: rawName ? "" : video.file_url,
@@ -1399,6 +1413,7 @@ const records = [
       const inode = entry.inode != null ? String(entry.inode) : "";
       return {
         imagePath: listingOrigin?.image_path,
+        volumeKey: listingOrigin?.volume_keys?.[0],
         partitionOffset: listingOrigin?.partition_offset,
         id: entry.record_id || `fls:${listingOrigin?.source_key ? listingOrigin.source_key + ":" : ""}${inode || entry.raw_line || "unknown"}`,
         kind: "candidate",
@@ -1450,6 +1465,7 @@ const records = [
       inode: item.inode,
       originalPath: item.original_path || item.card_path || "",
       imagePath: item.image_path,
+      volumeKey: item.volume_key || undefined,
       warnings: Array.isArray(item.warnings) ? item.warnings : [],
       indexStatus: "active",
       serverProxy: serverProxyOf(item),

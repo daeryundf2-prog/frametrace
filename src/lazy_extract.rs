@@ -248,7 +248,7 @@ pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
         summary["partition_offset"]
             .as_u64()
             .ok_or("missing partition offset")?,
-        summary["volume_key"].as_str().map(str::to_owned),
+        crate::volume_identity::stored(summary["volume_key"].as_str()),
     )?;
     let mut listed = String::with_capacity(text.len());
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
@@ -264,7 +264,7 @@ pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
         listed.push('\n');
     }
     let mut text = listed;
-    text.push_str(&serde_json::json!({"kind":"listing-origin","source_key":volume.scope,"image_path":summary["image_path"],"image_paths":volume.images(),"partition_offset":summary["partition_offset"]}).to_string());
+    text.push_str(&serde_json::json!({"kind":"listing-origin","source_key":volume.scope,"image_path":summary["image_path"],"image_paths":volume.images(),"volume_keys":volume.keys(),"partition_offset":summary["partition_offset"]}).to_string());
     Ok(text)
 }
 
@@ -529,7 +529,7 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
         .ok_or_else(|| format!("{} names no partition_offset", summary_path.display()))?;
     let entries = read_entries(&entries_path, Listed::Allocated)?;
     let items: Vec<SelectionItem> = entries.iter().map(|entry| entry.item.clone()).collect();
-    let volume_key = summary["volume_key"].as_str().map(str::to_owned);
+    let volume_key = crate::volume_identity::stored(summary["volume_key"].as_str());
     let volume = CardVolume::load(case_dir, &image_path, partition_offset, volume_key.clone())?;
     let targets = extraction_plan(case_dir, &volume, &items, true)?;
     let files = entries
@@ -657,7 +657,7 @@ pub(crate) fn extraction_plan(
                 match forensic::last_output_record(candidate, records) {
                     Some(record) => {
                         record.partition_offset == volume.offset
-                            && volume.has_image(&record.image_path)
+                            && volume.holds(&record.image_path, record.volume_key())
                             && (record.inode == inode || reserved == Some(&base))
                             && fs::metadata(candidate)
                                 .is_ok_and(|meta| meta.len() == record.size_bytes)
@@ -683,9 +683,10 @@ pub(crate) fn extraction_plan(
     Ok(plan)
 }
 
-/// A batch of an earlier version could write one card's file at the path
-/// another card's record holds: refuse that file under that record. A file
-/// without an extraction record is not refused for it.
+/// An extracted file stands for the record at its path only while it is what
+/// was read out, and read out of the record's volume: a batch of an earlier
+/// version could write one card's file at the path another card's record
+/// holds. A file without an extraction record is not refused for it.
 fn refuse_foreign_extraction(case: &Path, path: &Path, wanted: &str) -> Result<(), String> {
     // Playback asks for every byte range; a file is checked once.
     static CHECKED: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, String>>> =
@@ -708,20 +709,33 @@ fn refuse_foreign_extraction(case: &Path, path: &Path, wanted: &str) -> Result<(
             owner["image_path"].as_str(),
             owner["partition_offset"].as_u64(),
         )
-        && !(record.partition_offset == offset
-            && CardVolume::load(
-                case,
-                Path::new(image),
-                offset,
-                owner["volume_key"].as_str().map(str::to_owned),
-            )?
-            .has_image(&record.image_path))
     {
-        return Err(format!(
-            "{}: this file was extracted from another image ({}); inspect and index the record's own image again",
-            path.display(),
-            record.image_path
-        ));
+        let volume = CardVolume::load(
+            case,
+            Path::new(image),
+            offset,
+            crate::volume_identity::stored(owner["volume_key"].as_str()),
+        )?;
+        if record.partition_offset != offset
+            || !volume.holds(&record.image_path, record.volume_key())
+        {
+            return Err(format!(
+                "{}: this file was extracted from another image ({}); inspect and index the record's own image again",
+                path.display(),
+                record.image_path
+            ));
+        }
+        // The image may be detached or saved over; the record is then what
+        // there is.
+        let now = crate::card_volume::image_stamp(Path::new(image));
+        let at_hand = now.is_some()
+            && (volume.keys().is_empty()
+                || crate::card_volume::present(case, Path::new(image), offset)
+                    .key
+                    .is_some_and(|key| volume.keys().contains(&key)));
+        record.require_content(path, now.as_deref(), at_hand, || {
+            tsk::recorded_digest(Path::new(image), &record.audit)
+        })?;
     }
     if let Some(stamp) = stamp {
         checked().insert(path.to_owned(), stamp);
@@ -785,6 +799,11 @@ pub fn ensure_materialized(case_dir: &Path, path: &Path) -> Result<bool, String>
         return Ok(true);
     }
     let context = tsk::RecoverContext::new(&listing.image_path, "icat")?;
+    crate::card_volume::require_same(
+        &listing.image_path,
+        listing.volume_key.as_deref(),
+        &context.present(case_dir, listing.partition_offset),
+    )?;
     let options = TskRecoverOptions {
         partition_offset: listing.partition_offset,
         inode: file.inode.clone(),

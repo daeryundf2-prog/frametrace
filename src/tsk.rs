@@ -148,6 +148,9 @@ pub struct TskInspectResult {
     /// then holds a *partial* listing (clearly flagged in warnings,
     /// the summary, and the audit event), not a complete one.
     pub fls_completed: bool,
+    /// Deleted entries the reader saw but leaves to `scan-deleted`
+    /// (`entries` then holds live files only).
+    pub deleted_unlisted: usize,
     /// The listing was cut to `--max-entries` (also partial).
     pub entries_truncated: bool,
     pub warnings: Vec<String>,
@@ -429,6 +432,7 @@ pub fn inspect_image(
         partitions,
         entries,
         fls_completed,
+        deleted_unlisted: 0,
         entries_truncated,
         warnings,
         mmls_log_path,
@@ -448,6 +452,7 @@ pub struct RecoverContext {
     icat: Result<(String, String), String>,
     native: std::sync::OnceLock<Result<NativeFiles, String>>,
     names: std::sync::OnceLock<Option<crate::lazy_extract::ListedNames>>,
+    present: std::sync::OnceLock<(u64, crate::card_volume::Present)>,
 }
 
 type NativeFiles = std::collections::HashMap<String, crate::native_image::NativeFile>;
@@ -462,16 +467,35 @@ impl RecoverContext {
                 .map_err(|err| format!("{err} (install Sleuth Kit and ensure icat is in PATH)")),
             native: std::sync::OnceLock::new(),
             names: std::sync::OnceLock::new(),
+            present: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The volume the image holds now.
+    pub(crate) fn present(&self, case_dir: &Path, offset: u64) -> crate::card_volume::Present {
+        let read = || crate::card_volume::present(case_dir, &self.image_path, offset);
+        let (at, present) = self.present.get_or_init(|| (offset, read()));
+        if *at == offset {
+            present.clone()
+        } else {
+            read()
+        }
     }
 
     fn native_file(
         &self,
         case_dir: &Path,
+        offset: u64,
         inode: &str,
     ) -> Result<&crate::native_image::NativeFile, String> {
         self.native
-            .get_or_init(|| crate::native_image::listed_files(case_dir))
+            .get_or_init(|| {
+                // The places in the listing are those of the listed volume.
+                let key = self.present(case_dir, offset).key;
+                crate::card_volume::CardVolume::load(case_dir, &self.image_path, offset, key)?
+                    .newest_listing(case_dir)?;
+                crate::native_image::listed_files(case_dir)
+            })
             .as_ref()
             .map_err(Clone::clone)?
             .get(inode)
@@ -481,6 +505,100 @@ impl RecoverContext {
     pub fn image_path(&self) -> &Path {
         &self.image_path
     }
+
+    /// SHA-256 of what a recovery with `options` would write now.
+    pub(crate) fn digest(
+        &self,
+        case_dir: &Path,
+        options: &TskRecoverOptions,
+    ) -> Result<String, String> {
+        if crate::native_image::is_native_inode(&options.inode) {
+            let file = self.native_file(case_dir, options.partition_offset, &options.inode)?;
+            return runs_digest(&self.image_path, &file.runs, u64::MAX);
+        }
+        inode_digest(&self.image_path, options)
+    }
+}
+
+fn runs_digest(image: &Path, runs: &[(u64, u64)], bytes: u64) -> Result<String, String> {
+    let image = crate::ewf::open_image(image)?;
+    let reader = crate::ewf::RunReader::new(image, runs.iter().copied(), &|_| {});
+    crate::sha256::digest_reader(std::io::Read::take(reader, bytes))
+        .map_err(|err| format!("failed to read the image: {err}"))
+}
+
+/// SHA-256 of an inode's content in `image`, read with icat.
+pub(crate) fn inode_digest(image: &Path, options: &TskRecoverOptions) -> Result<String, String> {
+    let icat = resolve_tool_binary(&options.icat_bin, &["icat"])?;
+    let mut command = Command::new(icat);
+    command
+        .args(icat_args(image, options))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = crate::util::hide_console(&mut command)
+        .spawn()
+        .map_err(|err| format!("failed to run icat: {err}"))?;
+    let digest = crate::sha256::digest_reader(child.stdout.take().expect("piped icat stdout"));
+    let status = child.wait().map_err(|err| format!("icat: {err}"))?;
+    if !status.success() {
+        return Err(format!("icat failed for inode {}", options.inode));
+    }
+    digest.map_err(|err| format!("failed to read inode {}: {err}", options.inode))
+}
+
+/// SHA-256 of what `image` holds where the read-out of this audit record
+/// was read.
+pub(crate) fn recorded_digest(image: &Path, record: &serde_json::Value) -> Result<String, String> {
+    // The built-in reader's deleted entries and free-space finds; a find is
+    // cut where its container ends.
+    let runs = match record["event"].as_str() {
+        Some("recover-fat-entry") => Some(&record["byte_runs"]),
+        Some("recover-unallocated") => Some(&record["unit_runs"]),
+        _ => None,
+    };
+    if let Some(runs) = runs {
+        if record["event"] == "recover-unallocated" && record["unit_bytes"] != 1 {
+            return Err("read through a block map".into());
+        }
+        let runs: Vec<(u64, u64)> =
+            serde_json::from_value(runs.clone()).map_err(|err| err.to_string())?;
+        let bytes = record["size_bytes"]
+            .as_u64()
+            .ok_or("the record has no size")?;
+        return runs_digest(image, &runs, bytes);
+    }
+    let inode = record["inode"]
+        .as_str()
+        .ok_or("the record names no inode")?;
+    if crate::native_image::is_native_inode(inode) {
+        let runs = record["command_args"]
+            .as_array()
+            .and_then(|args| {
+                args.iter()
+                    .map(|run| {
+                        let (at, bytes) = run.as_str()?.split_once('+')?;
+                        Some((at.parse().ok()?, bytes.parse().ok()?))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or("the record names no places")?;
+        return runs_digest(image, &runs, u64::MAX);
+    }
+    let flag = |name: &str| record[name] == true;
+    inode_digest(
+        image,
+        &TskRecoverOptions {
+            partition_offset: record["partition_offset"].as_u64().unwrap_or(0),
+            inode: inode.to_owned(),
+            output_path: None,
+            recover_deleted: flag("recover_deleted"),
+            include_slack: flag("include_slack"),
+            skip_sparse_holes: flag("skip_sparse_holes"),
+            icat_bin: "icat".to_owned(),
+            timeout_secs: None,
+            extract: true,
+        },
+    )
 }
 
 pub fn recover_inode(
@@ -542,10 +660,12 @@ pub(crate) fn recover_candidate(
         }
     }
 
+    // Before the read: a stamp taken later could be another image's.
+    let present = context.present(case_dir, options.partition_offset);
     // The bytes come from icat, or for a file of the built-in listing from
     // the runs it recorded.
     let native = crate::native_image::is_native_inode(&options.inode)
-        .then(|| context.native_file(case_dir, &options.inode))
+        .then(|| context.native_file(case_dir, options.partition_offset, &options.inode))
         .transpose()?;
     let (icat_bin, tool_version) = match (&native, &context.icat) {
         (Some(_), _) => ("", "built-in FAT32/exFAT reader"),
@@ -721,10 +841,12 @@ pub(crate) fn recover_candidate(
     append_tsk_audit(
         case_dir,
         &format!(
-            "{{\"schema_version\":1,\"event\":\"{}\",\"recovered_unix\":{},\"image_path\":\"{}\",\"partition_offset\":{},\"inode\":\"{}\",\"candidate_id\":{},\"original_path\":{},\"output_path\":\"{}\",\"size_bytes\":{},\"sha256\":\"{}\",\"validation_status\":\"{}\",\"recover_deleted\":{},\"include_slack\":{},\"skip_sparse_holes\":{},\"icat_version\":\"{}\",\"command\":\"{}\",\"command_args\":{},\"warnings\":{}}}",
+            "{{\"schema_version\":1,\"event\":\"{}\",\"recovered_unix\":{},\"image_path\":\"{}\",\"volume_key\":{},\"image_stamp\":{},\"partition_offset\":{},\"inode\":\"{}\",\"candidate_id\":{},\"original_path\":{},\"output_path\":\"{}\",\"size_bytes\":{},\"sha256\":\"{}\",\"validation_status\":\"{}\",\"recover_deleted\":{},\"include_slack\":{},\"skip_sparse_holes\":{},\"icat_version\":\"{}\",\"command\":\"{}\",\"command_args\":{},\"warnings\":{}}}",
             options.audit_event(),
             recovered_unix,
             json_escape(&image_path.to_string_lossy()),
+            crate::audit::optional_string(present.key.as_deref()),
+            crate::audit::optional_string(present.stamp.as_deref()),
             options.partition_offset,
             json_escape(&options.inode),
             crate::audit::optional_string(candidate.map(|c| c.id.as_str())),
@@ -840,11 +962,12 @@ pub(crate) fn inspect_summary_json(input: &InspectSummaryInput<'_>) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\n  \"schema_version\": 1,\n  \"image_path\": \"{}\",\n  \"inspected_unix\": {},\n  \"partition_offset\": {},\n  \"volume_key\": {},\n  \"unscoped_ids\": {},\n  \"partition_count\": {},\n  \"entry_count\": {},\n  \"deleted_count\": {},\n  \"video_candidate_count\": {},\n  \"fls_completed\": {},\n  \"warnings\": {},\n  \"mmls_log_path\": \"{}\",\n  \"fls_log_path\": \"{}\",\n  \"entries_jsonl_path\": \"{}\",\n  \"partitions\": [{}]\n}}\n",
+        "{{\n  \"schema_version\": 1,\n  \"image_path\": \"{}\",\n  \"inspected_unix\": {},\n  \"partition_offset\": {},\n  \"volume_key\": {},\n  \"image_stamp\": {},\n  \"unscoped_ids\": {},\n  \"partition_count\": {},\n  \"entry_count\": {},\n  \"deleted_count\": {},\n  \"video_candidate_count\": {},\n  \"fls_completed\": {},\n  \"warnings\": {},\n  \"mmls_log_path\": \"{}\",\n  \"fls_log_path\": \"{}\",\n  \"entries_jsonl_path\": \"{}\",\n  \"partitions\": [{}]\n}}\n",
         json_escape(&input.image_path.to_string_lossy()),
         input.inspected_unix,
         input.partition_offset,
         input.volume["volume_key"],
+        input.volume["image_stamp"],
         input.volume["unscoped_ids"],
         input.partitions.len(),
         input.entries.len(),
@@ -1718,6 +1841,7 @@ Units are in 512-byte sectors
             partitions: Vec::new(),
             entries: Vec::new(),
             fls_completed,
+            deleted_unlisted: 0,
             entries_truncated,
             warnings: Vec::new(),
             mmls_log_path: Path::new("m").to_path_buf(),

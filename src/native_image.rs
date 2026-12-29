@@ -185,6 +185,7 @@ pub(crate) fn inspect(
     let entries_jsonl_path =
         unique_path(&database.join(format!("tsk-files-{inspected_unix}.jsonl")));
     let summary_path = unique_path(&database.join(format!("tsk-inspection-{inspected_unix}.json")));
+    let deleted = scan.entries.len();
     let summary = crate::tsk::inspect_summary_json(&InspectSummaryInput {
         image_path: &image_path,
         inspected_unix,
@@ -201,6 +202,7 @@ pub(crate) fn inspect(
     let mut summary: serde_json::Value =
         serde_json::from_str(&summary).map_err(|err| err.to_string())?;
     summary["reader"] = serde_json::json!(READER);
+    summary["deleted_count"] = serde_json::json!(deleted);
     let write = |path: &PathBuf, text: &str| {
         write_text(path, text).map_err(|err| format!("failed to write {}: {err}", path.display()))
     };
@@ -210,7 +212,7 @@ pub(crate) fn inspect(
     crate::tsk::append_tsk_audit(
         case_dir,
         &format!(
-            "{{\"schema_version\":1,\"event\":\"inspect-image-filesystem\",\"reader\":\"{READER}\",\"filesystem\":\"{}\",\"inspected_unix\":{inspected_unix},\"image_path\":\"{}\",\"partition_offset\":{partition_offset},\"partition_count\":{},\"entry_count\":{},\"deleted_count\":0,\"video_candidate_count\":{},\"fls_completed\":true,\"entries_jsonl_path\":\"{}\",\"summary_path\":\"{}\",\"warnings\":{}}}",
+            "{{\"schema_version\":1,\"event\":\"inspect-image-filesystem\",\"reader\":\"{READER}\",\"filesystem\":\"{}\",\"inspected_unix\":{inspected_unix},\"image_path\":\"{}\",\"partition_offset\":{partition_offset},\"partition_count\":{},\"entry_count\":{},\"deleted_count\":{deleted},\"video_candidate_count\":{},\"fls_completed\":true,\"entries_jsonl_path\":\"{}\",\"summary_path\":\"{}\",\"warnings\":{}}}",
             volume.kind().label(),
             json_escape(&image_path.to_string_lossy()),
             partitions.len(),
@@ -228,6 +230,7 @@ pub(crate) fn inspect(
         partitions,
         entries,
         fls_completed: true,
+        deleted_unlisted: deleted,
         entries_truncated,
         warnings,
         mmls_log_path: log_path.clone(),
@@ -268,6 +271,10 @@ mod tests {
         let listed = inspect(&case, &image, None, 1000).unwrap();
         assert!(listed_natively(&case));
         assert_eq!(listed.entries.len(), 1, "live files only");
+        assert_eq!(listed.deleted_unlisted, 1);
+        let summary = std::fs::read_to_string(&listed.summary_path).unwrap();
+        let summary: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(summary["deleted_count"], 1);
         assert_eq!(listed.entries[0].path.as_deref(), Some("EVENT/CLIP.MP4"));
         let inode = listed.entries[0].inode.clone().unwrap();
         assert_eq!(listed_files(&case).unwrap()[&inode].runs.len(), 2);

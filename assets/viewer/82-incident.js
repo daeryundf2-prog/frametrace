@@ -39,7 +39,7 @@ function incidentCandidates() {
   const intervals = [];
   for (let i = list.length - 1; i >= 0; i--) {
     const { record, start: origin } = list[i];
-    const lane = JSON.stringify([record.imagePath, record.partitionOffset ?? record.offset, record.dirPath, record.channelCode]);
+    const lane = JSON.stringify([record.volumeKey || record.imagePath, record.partitionOffset ?? record.offset, record.dirPath, record.channelCode]);
     const next = nextOf.get(lane);
     const fallback = Number.isFinite(record.duration) && record.duration > 0 ? record.duration
       : Math.min(INCIDENT_MAX_UNKNOWN_S, next > origin ? next - origin : INCIDENT_MAX_UNKNOWN_S);

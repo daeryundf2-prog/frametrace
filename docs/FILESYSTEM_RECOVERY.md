@@ -121,11 +121,23 @@ names such as `~__src…`. The original path in `listed_source.card_path` suppli
 the recorder name and camera pairing.
 
 A card's volume is recognised by its content: `inspect-image` stores a digest
-of its start, middle and end as `volume_key`. A moved, copied or E01 version of
-an inspected image therefore keeps its records, marks and extracted files, and
-another card with equal file names, or saved over the same path, gets its own.
-Inspections of older versions have no digest. They match by image path, or by
-an identical listing when the image is no longer at that path.
+of it as `volume_key`. On FAT32, exFAT and NTFS it covers the directory of the
+file system (names, sizes, times, places, deleted entries) and up to four
+places inside every recording. Access times and dirty flags are left out, so
+mounting a card does not change it. Another file system is digested whole up
+to 4 GiB; of a larger one the first 8 MiB and 4096 places are read. A moved,
+copied or E01 version of an inspected image therefore keeps its records, marks
+and extracted files. Another card with equal file names, a later image of the
+same card and an image saved over the same path get their own.
+
+The digest does not read every byte. When an image has the digest of an
+inspected volume but is another file, everything already read out of that
+volume is compared with it in full. A difference makes it another volume
+(`<digest>+2`). Extracting from a path whose image was replaced since its
+inspection is refused until it is inspected again.
+
+Inspections of older versions have no such digest. They match by image path,
+or by an identical listing when the image is no longer at that path.
 
 The first inspection keeps `fls:<inode>` IDs. Other volumes use
 `fls:<source key>:<inode>` in the listing, deleted scan and selection.
@@ -161,7 +173,10 @@ Kit or an inspection, the evidence folder is indexed as before.
   `LPT1`-`LPT9`, `LPT¹`-`LPT³` — these get a `_` prefix) are cleaned.
 - **Never overwritten, never confused.** An existing file is kept and the item
   reported `skipped` only when a tsk audit record proves it is this item's own
-  earlier output (same output path, image, partition offset, inode and size).
+  earlier output (same output path, volume, partition offset, inode and size)
+  and its SHA-256 is still the recorded one. When the image is not the very
+  file it was read from, the file is also compared with what the image holds.
+  An item that differs is reported `failed`; the file is not overwritten.
   A different source that maps to the same name — `/DCIM/Clip.MP4` vs
   `/DCIM/clip.mp4` on a case-insensitive Windows volume, `a:b.mp4` vs
   `a_b.mp4` after cleaning, another image or partition in a reused case — is

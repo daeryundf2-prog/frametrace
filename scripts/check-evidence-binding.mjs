@@ -60,4 +60,21 @@ const legacy = {...front, originalPath:"", inode:4};
 assert.equal(originalPathFor(legacy), front.originalPath);
 assert.equal(originalPathFor({...legacy, imagePath:"first/B.img"}), front.originalPath); // before a move
 assert.equal(originalPathFor({...legacy, imagePath:"A.img"}), "");
+// Two cards saved at one path in turn.
+listingOrigin.volume_keys = ["v2:b"];
+assert.equal(originalPathFor({...legacy, volumeKey:"v2:b", imagePath:"moved.img"}), front.originalPath);
+assert.equal(originalPathFor({...legacy, volumeKey:"v2:a"}), "");
+assert.notEqual(pairKeyOf({...front, volumeKey:"v2:a"}), pairKeyOf({...rear, volumeKey:"v2:b"}));
 `, {assert});
+
+// A recovered file is played by its path: the separator is the system's.
+const absolute = (caseDir, path) => vm.runInNewContext(`
+const BS = String.fromCharCode(92), DATA = { caseDir: ${JSON.stringify(caseDir)} };
+${rows.slice(rows.indexOf("const caseDirPath ="), rows.indexOf("function fileUrl("))}
+absolutizeArtifactPath(${JSON.stringify(path)})`);
+assert.equal(absolute("/사건/a", "artifacts/Recovery/x y.mp4"), "/사건/a/artifacts/Recovery/x y.mp4");
+assert.equal(absolute("/사건/a", "a/artifacts/x.mp4"), "/사건/a/artifacts/x.mp4");
+assert.equal(absolute("/사건/a", "/사건/a/artifacts/x.mp4"), "/사건/a/artifacts/x.mp4");
+assert.equal(absolute("C:\\c\\a", "artifacts/Recovery/x.mp4"), "C:\\c\\a\\artifacts\\Recovery\\x.mp4");
+assert.equal(absolute("//host/share/a", "artifacts/x.mp4"), "//host/share/a\\artifacts\\x.mp4");
+assert.equal(absolute("C:\\c\\a", "/media/x.mp4"), "C:\\c\\a\\\\media\\x.mp4");

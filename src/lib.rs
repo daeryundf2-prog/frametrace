@@ -61,6 +61,7 @@ pub mod validation;
 pub mod video_export;
 pub mod video_repair;
 pub mod volume;
+pub(crate) mod volume_identity;
 
 /// Runs `f` on a dedicated worker thread with a large stack and returns its
 /// exit code.

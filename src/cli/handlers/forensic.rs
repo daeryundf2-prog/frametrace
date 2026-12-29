@@ -357,8 +357,13 @@ fn inspect_image_run(
     println!("entries: {}", result.entries.len());
     println!(
         "deleted entries: {}",
-        result.entries.iter().filter(|entry| entry.deleted).count()
+        result.entries.iter().filter(|entry| entry.deleted).count() + result.deleted_unlisted
     );
+    if native {
+        println!(
+            "note: only live files are in the listing; run scan-deleted to grade the deleted videos and search the free space"
+        );
+    }
     println!(
         "video candidates: {}",
         result
@@ -683,6 +688,9 @@ struct RecoverTask {
     action: &'static str,
     detail_folder: &'static str,
     options: TskRecoverOptions,
+    /// Set when the output is taken for this item's earlier one: what to
+    /// report once its content has been checked.
+    kept: Option<String>,
     /// The inspection's `fls -l` size of a live file, when listed.
     size_hint: Option<u64>,
 }
@@ -720,6 +728,7 @@ fn run_recover_tasks(
     case_dir: &Path,
     image_file: &Path,
     image_identity: &str,
+    volume: &CardVolume,
     job_id: &str,
     tasks: &[RecoverTask],
     slots: &mut [Option<BatchOutcome>],
@@ -799,7 +808,39 @@ fn run_recover_tasks(
         *stop = Some(reason.clone());
         Some(reason)
     };
+    let records = outputs_of_volume(case_dir, volume, image_identity);
+    let last_records: std::collections::HashMap<&Path, &InodeOutputRecord> = records
+        .iter()
+        .map(|record| (record.output_path.as_path(), record))
+        .collect();
+    let keep = |task: &RecoverTask, output: &Path, record: Option<&InodeOutputRecord>, detail| {
+        let image = || context.digest(case_dir, &task.options);
+        let checked = match record {
+            Some(record) => {
+                let present = context.present(case_dir, task.options.partition_offset);
+                record.require_content(output, present.stamp.as_deref(), true, image)
+            }
+            // Only the index names the file as this item's.
+            None => crate::media_receipt::review_digest(output)
+                .and_then(|digest| require_image_content(output, &digest, image)),
+        };
+        match checked {
+            Ok(()) => BatchOutcome {
+                selector: task.selector.clone(),
+                action: task.action,
+                status: "skipped",
+                detail,
+            },
+            Err(err) => failed(task, err),
+        }
+    };
     let run_one = |task: &RecoverTask| -> BatchOutcome {
+        if let (Some(detail), Some(output)) = (&task.kept, task.options.output_path.as_deref()) {
+            let record = crate::util::canonicalize_display(output)
+                .ok()
+                .and_then(|path| last_records.get(path.as_path()).copied());
+            return keep(task, output, record, detail.clone());
+        }
         if let Some(reason) = space_refusal(task) {
             return failed(task, reason);
         }
@@ -822,23 +863,23 @@ fn run_recover_tasks(
         };
         if let Some(output) = task.options.output_path.as_deref()
             && output.exists()
-            && proven_own_output(
+        {
+            let records = outputs_of_volume(case_dir, volume, image_identity);
+            if proven_own_output(
                 output,
                 image_identity,
                 task.options.partition_offset,
                 &task.options.inode,
-                &inode_output_records(case_dir),
-            )
-        {
-            return BatchOutcome {
-                selector: task.selector.clone(),
-                action: task.action,
-                status: "skipped",
-                detail: format!(
+                &records,
+            ) {
+                let path = crate::util::canonicalize_display(output).unwrap_or_default();
+                let record = records.iter().rev().find(|r| r.output_path == path);
+                let detail = format!(
                     "already read out of this image (playback/export) at {} (kept, not overwritten)",
                     output.display()
-                ),
-            };
+                );
+                return keep(task, output, record, detail);
+            }
         }
         match tsk::recover_inode_in(case_dir, &context, &task.options, false) {
             Ok(result) => {
@@ -973,6 +1014,98 @@ pub(crate) struct InodeOutputRecord {
     pub(crate) partition_offset: u64,
     pub(crate) inode: String,
     pub(crate) size_bytes: u64,
+    /// The whole audit record.
+    pub(crate) audit: serde_json::Value,
+}
+
+impl InodeOutputRecord {
+    /// The volume it was read out of, when the record says.
+    pub(crate) fn volume_key(&self) -> Option<&str> {
+        self.audit["volume_key"].as_str()
+    }
+
+    /// `path` must hold the bytes that were read out and, when the image is
+    /// not the very file they were read from, the bytes `image` gives now.
+    pub(crate) fn require_content(
+        &self,
+        path: &Path,
+        image_stamp: Option<&str>,
+        image_present: bool,
+        image: impl FnOnce() -> Result<String, String>,
+    ) -> Result<(), String> {
+        let digest = crate::media_receipt::review_digest(path)?;
+        if self.audit["sha256"]
+            .as_str()
+            .is_some_and(|read| read != digest)
+        {
+            return Err(format!(
+                "{}: changed since it was read out of the image (SHA-256 differs from the extraction record); move it away to read it again",
+                path.display()
+            ));
+        }
+        let same_image = image_stamp.is_some() && self.audit["image_stamp"].as_str() == image_stamp;
+        if same_image || !image_present {
+            return Ok(());
+        }
+        require_image_content(path, &digest, image)
+    }
+}
+
+/// `path` (of this digest) must hold the bytes the image gives.
+fn require_image_content(
+    path: &Path,
+    digest: &str,
+    image: impl FnOnce() -> Result<String, String>,
+) -> Result<(), String> {
+    match image() {
+        Ok(now) if now == digest => Ok(()),
+        Ok(_) => Err(format!(
+            "{}: differs from what the image holds for it; move it away to read it again",
+            path.display()
+        )),
+        Err(err) => {
+            eprintln!(
+                "warning: {}: not compared with the image: {err}",
+                path.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+/// SHA-256 of the live files read out of images, by output path. The index
+/// rows of such files were written before anything was read.
+pub(crate) fn extracted_hashes(
+    case_dir: &Path,
+) -> std::collections::HashMap<std::path::PathBuf, String> {
+    inode_output_records(case_dir)
+        .into_iter()
+        .filter(|record| record.audit["event"] == tsk::EXTRACT_EVENT)
+        .filter_map(|record| {
+            Some((
+                record.output_path,
+                record.audit["sha256"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// The recorded outputs as seen from `volume`: what was read out of it, under
+/// any image path, counts as read out of `image`, and what was read out of
+/// another card once saved at that path does not.
+fn outputs_of_volume(case_dir: &Path, volume: &CardVolume, image: &str) -> Vec<InodeOutputRecord> {
+    let mut records = inode_output_records(case_dir);
+    for record in &mut records {
+        if record.partition_offset != volume.offset {
+            continue;
+        }
+        if volume.holds(&record.image_path, record.volume_key()) {
+            record.image_path = image.to_owned();
+        } else if record.image_path == image {
+            record.image_path.clear();
+        }
+    }
+    records
 }
 
 /// Every `recover-inode` / `extract-inode` output the case's
@@ -997,6 +1130,7 @@ pub(crate) fn inode_output_records(case_dir: &Path) -> Vec<InodeOutputRecord> {
                 partition_offset: row.get("partition_offset")?.as_u64()?,
                 inode: row.get("inode")?.as_str()?.to_string(),
                 size_bytes: row.get("size_bytes")?.as_u64()?,
+                audit: row.clone(),
             })
         })
         .collect()
@@ -1252,10 +1386,10 @@ pub fn recover_batch(
     }
     // M1: the identity of every earlier output decides whether an existing
     // file is this item's.
-    let records = inode_output_records(case_dir);
     let image_identity = crate::util::canonicalize_display(image_file)
         .map(|path| path.to_string_lossy().to_string())
         .unwrap_or_default();
+    let records = outputs_of_volume(case_dir, &volume, &image_identity);
     // Live-file sizes from the newest inspection (`fls -l`) size the
     // free-space reserve before the first copy has finished.
     let listed_sizes = entries
@@ -1294,10 +1428,11 @@ pub fn recover_batch(
                 detail,
             })
         };
+        let mut kept = None;
         let (base_path, recover_deleted, detail_folder, alt_suffix) = if let Some(rel) =
             &extract_target
         {
-            let target = extracted_root.join(&rel.relative);
+            let mut target = extracted_root.join(&rel.relative);
             // An older build's extraction under the legacy name is reused
             // only when it is unambiguous AND the audit proves it is this
             // item's own output (M1).
@@ -1307,11 +1442,11 @@ pub fn recover_batch(
                     legacy_extracted_file(&extracted_root, item.notes.as_deref(), &legacy_counts)
                 && proven_own_output(&legacy, &image_identity, partition_offset, &inode, &records)
             {
-                slots.push(skipped(format!(
-                        "already extracted from this image, partition and inode at {} (legacy name, kept)",
-                        legacy.display()
-                    )));
-                continue;
+                kept = Some(format!(
+                    "already extracted from this image, partition and inode at {} (legacy name, kept)",
+                    legacy.display()
+                ));
+                target = legacy;
             }
             (
                 target,
@@ -1352,7 +1487,7 @@ pub fn recover_batch(
         // another source under the same (cleaned / case-folded) name makes
         // this item take a distinct name (M1).
         let choice = if let Some(plan) = extract_target {
-            if plan.existing {
+            if plan.existing || kept.is_some() {
                 OutputChoice::Same(base_path)
             } else {
                 OutputChoice::Fresh(base_path)
@@ -1369,16 +1504,18 @@ pub fn recover_batch(
         };
         let output_path = match choice {
             OutputChoice::Same(existing) => {
-                slots.push(skipped(format!(
-                    "already {} from this image, partition and inode at {} (kept, not overwritten)",
-                    if item_is_extract {
-                        "extracted"
-                    } else {
-                        "recovered"
-                    },
-                    existing.display()
-                )));
-                continue;
+                kept.get_or_insert_with(|| {
+                    format!(
+                        "already {} from this image, partition and inode at {} (kept, not overwritten)",
+                        if item_is_extract {
+                            "extracted"
+                        } else {
+                            "recovered"
+                        },
+                        existing.display()
+                    )
+                });
+                existing
             }
             OutputChoice::Fresh(path) => path,
         };
@@ -1398,6 +1535,7 @@ pub fn recover_batch(
             selector: item.selector.clone(),
             action,
             detail_folder,
+            kept,
             size_hint: listed_sizes.get(&inode).copied(),
             options: TskRecoverOptions {
                 partition_offset,
@@ -1417,6 +1555,7 @@ pub fn recover_batch(
         case_dir,
         image_file,
         &image_identity,
+        &volume,
         &job.job_id,
         &tasks,
         &mut slots,
@@ -1427,7 +1566,8 @@ pub fn recover_batch(
     let failed = outcomes.iter().filter(|o| o.status == "failed").count();
     let skipped = outcomes.iter().filter(|o| o.status == "skipped").count();
     let line = format!(
-        "{{\"schema_version\":1,\"event\":\"recover-batch\",\"selection_path\":\"{}\",\"requested\":{},\"ok\":{},\"failed\":{},\"skipped\":{},\"results\":{}}}",
+        "{{\"schema_version\":1,\"event\":\"recover-batch\",\"logged_unix\":{},\"selection_path\":\"{}\",\"requested\":{},\"ok\":{},\"failed\":{},\"skipped\":{},\"results\":{}}}",
+        crate::util::now_unix()?,
         json_escape(&selection_label),
         outcomes.len(),
         ok,
