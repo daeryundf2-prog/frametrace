@@ -27,6 +27,7 @@ This first implementation is the local core prototype:
 - The workstation hashes the current clip source before reusing an export. A changed indexed digest requires a new review.
 - Single and batch exports use microsecond range values. OUT is exclusive and includes the picture marked by the examiner.
 - Join approval covers the case and the bytes of each source. A changed source requires a new check. Both the movie and manifest must verify for reuse.
+- Rescanning keeps merge provenance, conflict history and earlier file versions in the case index.
 
 ## Tech Stack Direction
 

@@ -1,6 +1,5 @@
 use super::*;
-use crate::model::{ScanResult, VideoRecord};
-use crate::util::path_to_file_url;
+use crate::model::ScanResult;
 use rusqlite::{Transaction, params};
 use std::path::Path;
 
@@ -19,7 +18,12 @@ pub fn write_scan_index(
         upsert_indexed_record(&tx, record, result.scanned_unix)?;
     }
     for record in &result.records {
-        upsert_scanned_record(&tx, record, result.scanned_unix)?;
+        // The merged row is authoritative, including its full version history.
+        tx.execute(
+            "UPDATE videos SET last_scanned_unix = ?1 WHERE id = ?2",
+            params![u64_to_i64(result.scanned_unix), record.id],
+        )
+        .map_err(|e| format!("failed to mark scanned video {}: {e}", record.id))?;
     }
     tx.commit()
         .map_err(|err| format!("failed to commit SQLite index: {err}"))?;
@@ -280,117 +284,5 @@ pub(crate) fn upsert_indexed_record(
         ],
     )
     .map_err(|err| format!("failed to upsert SQLite indexed video {}: {err}", record.id))?;
-    Ok(())
-}
-
-pub(crate) fn upsert_scanned_record(
-    tx: &Transaction<'_>,
-    record: &VideoRecord,
-    scanned_unix: u64,
-) -> Result<(), String> {
-    tx.execute(
-        r#"
-        INSERT INTO videos (
-            id,
-            source_path,
-            file_url,
-            relative_path,
-            extension,
-            size_bytes,
-            modified_unix,
-            sha256,
-            hash_status,
-            confidence,
-            source_profile_json,
-            duration_seconds,
-            format_name,
-            video_codec,
-            audio_codec,
-            width,
-            height,
-            ffprobe_ok,
-            ffprobe_error,
-            ffprobe_json,
-            first_indexed_unix,
-            last_indexed_unix,
-            last_scanned_unix,
-            record_json
-        )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
-        ON CONFLICT(id) DO UPDATE SET
-            source_path = excluded.source_path,
-            file_url = excluded.file_url,
-            relative_path = excluded.relative_path,
-            extension = excluded.extension,
-            size_bytes = excluded.size_bytes,
-            modified_unix = excluded.modified_unix,
-            sha256 = excluded.sha256,
-            hash_status = excluded.hash_status,
-            confidence = excluded.confidence,
-            source_profile_json = excluded.source_profile_json,
-            duration_seconds = excluded.duration_seconds,
-            format_name = excluded.format_name,
-            video_codec = excluded.video_codec,
-            audio_codec = excluded.audio_codec,
-            width = excluded.width,
-            height = excluded.height,
-            ffprobe_ok = excluded.ffprobe_ok,
-            ffprobe_error = excluded.ffprobe_error,
-            ffprobe_json = excluded.ffprobe_json,
-            last_indexed_unix = excluded.last_indexed_unix,
-            last_scanned_unix = excluded.last_scanned_unix,
-            record_json = excluded.record_json
-        ON CONFLICT(source_path) DO UPDATE SET
-            id = excluded.id,
-            file_url = excluded.file_url,
-            relative_path = excluded.relative_path,
-            extension = excluded.extension,
-            size_bytes = excluded.size_bytes,
-            modified_unix = excluded.modified_unix,
-            sha256 = excluded.sha256,
-            hash_status = excluded.hash_status,
-            confidence = excluded.confidence,
-            source_profile_json = excluded.source_profile_json,
-            duration_seconds = excluded.duration_seconds,
-            format_name = excluded.format_name,
-            video_codec = excluded.video_codec,
-            audio_codec = excluded.audio_codec,
-            width = excluded.width,
-            height = excluded.height,
-            ffprobe_ok = excluded.ffprobe_ok,
-            ffprobe_error = excluded.ffprobe_error,
-            ffprobe_json = excluded.ffprobe_json,
-            last_indexed_unix = excluded.last_indexed_unix,
-            last_scanned_unix = excluded.last_scanned_unix,
-            record_json = excluded.record_json
-        "#,
-        params![
-            record.id.as_str(),
-            crate::scan::source_key(&record.source_path),
-            path_to_file_url(&record.source_path),
-            record.relative_path.as_str(),
-            record.extension.as_str(),
-            u64_to_i64(record.size_bytes),
-            record.modified_unix.map(u64_to_i64),
-            record.sha256.as_deref(),
-            record.hash_status.as_str(),
-            record.confidence.as_str(),
-            record.source_profile.to_json(),
-            record.probe.duration_seconds,
-            record.probe.format_name.as_deref(),
-            record.probe.video_codec.as_deref(),
-            record.probe.audio_codec.as_deref(),
-            record.probe.width.map(u32_to_i64),
-            record.probe.height.map(u32_to_i64),
-            bool_to_i64(record.probe.ok),
-            record.probe.error.as_deref(),
-            record.probe.raw_json.as_deref(),
-            u64_to_i64(scanned_unix),
-            u64_to_i64(scanned_unix),
-            u64_to_i64(scanned_unix),
-            record.to_json(),
-        ],
-    )
-    .map_err(|err| format!("failed to upsert SQLite scanned video {}: {err}", record.id))?;
     Ok(())
 }

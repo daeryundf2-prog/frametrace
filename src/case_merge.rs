@@ -425,7 +425,10 @@ pub(crate) fn load_target_lines(case_dir: &Path) -> Result<Vec<String>, String> 
     let mut records_by_path = HashMap::new();
     let mut paths_by_id = HashMap::new();
     let mut lines = Vec::new();
-    for line in stored_lines.into_iter().chain(target_lines) {
+    // Older scanners published history to JSONL, then rewrote the SQLite
+    // row without it. Prefer the full row only for that exact difference.
+    let stored_count = stored_lines.len();
+    for (index, line) in stored_lines.into_iter().chain(target_lines).enumerate() {
         let value: serde_json::Value = serde_json::from_str(&line)
             .map_err(|err| format!("invalid target index record: {err}"))?;
         let id = string_field(&value, "id");
@@ -442,19 +445,35 @@ pub(crate) fn load_target_lines(case_dir: &Path) -> Result<Vec<String>, String> 
                 "merge refuses conflicting target id {id}; repair stores and marks first"
             ));
         }
-        if let Some(prior) = records_by_path.get(&key) {
+        if let Some((prior, position)) = records_by_path.get(&key) {
             if string_field(prior, "id") != id {
                 return Err(format!(
                     "merge refuses conflicting target path {path}; repair stores and marks first"
                 ));
             }
             if prior != &value {
+                if index >= stored_count
+                    && *position < stored_count
+                    && prior.get("previous_versions").is_none()
+                    && value["previous_versions"]
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty())
+                {
+                    let mut current = value.clone();
+                    current.as_object_mut().unwrap().remove("previous_versions");
+                    if &current == prior {
+                        lines[*position] = line;
+                        let pos = *position;
+                        records_by_path.insert(key, (value, pos));
+                        continue;
+                    }
+                }
                 return Err(format!(
                     "merge refuses conflicting target record {id} at {path}; repair stores first"
                 ));
             }
         } else {
-            records_by_path.insert(key, value);
+            records_by_path.insert(key, (value, lines.len()));
             lines.push(line);
         }
     }
@@ -1155,6 +1174,21 @@ mod tests {
             let _ = fs::remove_dir_all(target);
             let _ = fs::remove_dir_all(source);
         }
+    }
+
+    #[test]
+    fn legacy_target_keeps_jsonl_history_when_sqlite_only_has_the_current_row() {
+        let original = row("vid_000007", "/ev/shared.mp4", 10, Some("aa"));
+        let current: serde_json::Value = serde_json::from_str(&original).unwrap();
+        let mut full = current.clone();
+        let previous: serde_json::Value =
+            serde_json::from_str(&row("vid_000006", "/ev/shared.mp4", 11, Some("bb"))).unwrap();
+        full["previous_versions"] = serde_json::json!([previous]);
+        let target = temp_case("legacy-history", Some(&full.to_string()));
+        upsert_indexed_rows(&target, &[row_from_value(&current, &original)], 1).unwrap();
+        let lines = super::load_target_lines(&target).unwrap();
+        assert_eq!(lines, vec![full.to_string()]);
+        fs::remove_dir_all(target).unwrap();
     }
 
     #[test]
