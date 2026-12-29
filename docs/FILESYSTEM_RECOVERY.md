@@ -115,6 +115,17 @@ image's folder tree under:
 artifacts/extracted/<image path>
 ```
 
+An indexed file reserves its extraction path by image, partition offset and
+inode. Bulk and on-demand copies share that reservation, including collision
+names such as `~__src…`. The original path in `listed_source.card_path` supplies
+the recorder name and camera pairing. A moved image can reuse a reservation
+when the former location is missing and its listing uniquely matches.
+
+The first inspection keeps `fls:<inode>` IDs. Other volumes use
+`fls:<source key>:<inode>` in the listing, deleted scan and selection.
+A scoped selection must match the supplied image and partition. Legacy
+unscoped selections still use the explicitly supplied volume.
+
 The workstation's E01 pipeline no longer copies everything up front: after
 `inspect-image` it runs `index-image-files`, which indexes every live video
 of the listing under the path this command would extract it to, and each clip

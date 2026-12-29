@@ -56,3 +56,29 @@ for (let i = 0; i < 30; i++) {
 }
 assert.equal(inspectionWarnings.length, 60);
 console.log("30 reopened case record checks passed");
+
+const sourceKey = "b".repeat(64);
+const scopedId = "fls:" + sourceKey + ":4";
+const origin = { image_path: "second.img", partition_offset: 2048 };
+const listing = [
+  { kind: "listing-origin", source_key: sourceKey, ...origin },
+  { inode: "4", record_id: scopedId, path: "clip.mp4", deleted: true, video_candidate: true }
+];
+const candidate = {
+  kind: "recovery-candidate", source: "deleted-entry", id: scopedId, inode: "4",
+  ...origin, card_path: "clip.mp4", preview_path: "artifacts/Recovery/Filesystem/4_clip.mp4"
+};
+for (const flsEntries of [listing, [...listing, candidate]]) {
+  const view = { ...ctx, scan: { videos: [] }, filesystemLog: [], validationLog: [],
+    DATA: { flsEntries, annotations: { marks: [
+      { record_id: "fls:4", status: "reviewed", note: "first" },
+      { record_id: scopedId, status: "important", note: "second" }
+    ] } }
+  };
+  vm.runInNewContext(script + "\nthis.result = {records, state};", view);
+  const candidates = view.result.records.filter(r => r.kind === "candidate");
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].id, scopedId);
+  assert.equal(view.result.state.notes[candidates[0].id], "second");
+  assert.equal(view.result.state.notes["fls:4"], "first");
+}

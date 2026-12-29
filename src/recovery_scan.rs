@@ -1463,13 +1463,18 @@ fn scope_candidates(
         crate::util::write_text_atomic(&origin, &original.to_string())
             .map_err(|e| e.to_string())?;
     }
-    if offset == first.partition_offset
+    let original_volume = offset == first.partition_offset
         && match (original[2].as_str(), key.as_deref()) {
             (Some(a), Some(b)) => a == b,
             _ => same_path,
-        }
-    {
-        return Ok(());
+        };
+    let mut card = crate::lazy_extract::CardSource::load(
+        case_dir,
+        Path::new(&first.image_path),
+        first.partition_offset,
+    )?;
+    if rows.iter().any(|row| row.source == "deleted-entry") {
+        card.bind_previous(&readable_candidates(case_dir).0);
     }
     let source = crate::sha256::digest_bytes(
         format!(
@@ -1481,7 +1486,18 @@ fn scope_candidates(
     );
     for row in rows {
         let scope = &source[..24];
-        row.id = format!("{}:{scope}", row.id);
+        // The preview directory belongs to the recovery run. A directory
+        // entry's record id belongs to the inspection, even on the first scan.
+        if row.source == "deleted-entry"
+            && let Some(inode) = &row.inode
+        {
+            row.id = card.record_id(inode);
+        } else if !original_volume {
+            row.id = format!("{}:{scope}", row.id);
+        }
+        if original_volume {
+            continue;
+        }
         row.preview_path = row.preview_path.replacen(
             "artifacts/Recovery/",
             &format!("artifacts/Recovery/{scope}/"),
@@ -2796,7 +2812,26 @@ fn read_candidates(
 }
 
 pub(crate) fn viewer_candidates(case_dir: &Path) -> Vec<serde_json::Value> {
-    let (rows, warning) = readable_candidates(case_dir);
+    let (mut rows, warning) = readable_candidates(case_dir);
+    // Reopening a pre-fix case must also display the listing's marks before
+    // another scan. Keep the on-disk scan and its preview receipts intact.
+    if let Some(first) = rows.iter().find(|r| r.source == "deleted-entry")
+        && let Ok(mut source) = crate::lazy_extract::CardSource::load(
+            case_dir,
+            Path::new(&first.image_path),
+            first.partition_offset,
+        )
+    {
+        source.bind_previous(&rows);
+        for row in &mut rows {
+            if row.source == "deleted-entry"
+                && source.matches(&row.image_path, row.partition_offset)
+                && let Some(inode) = &row.inode
+            {
+                row.id = source.record_id(inode);
+            }
+        }
+    }
     let mut entries: Vec<_> = rows
         .into_iter()
         .map(|r| serde_json::to_value(r).expect("candidate"))

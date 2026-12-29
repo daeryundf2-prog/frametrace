@@ -139,7 +139,7 @@ function pairKeyOf(record) {
     .replace(/front|rear|interior|inside|전방|후방|후면|실내|내부/g, "")
     .replace(/[_\-. ][frib](?=$|[_\-. ])/g, "")
     .replace(/^[ _\-.]+|[ _\-.]+$/g, "");
-  return base ? JSON.stringify([record.imagePath || "", record.offset ?? "", dir, base]) : "";
+  return base ? JSON.stringify([record.imagePath || "", record.partitionOffset ?? record.offset ?? "", dir, base]) : "";
 }
 
 // PERF-06: pair key and channel code are derived from immutable record
@@ -228,7 +228,7 @@ function originalNameFor(record) {
 
 function originalPathFor(record) {
   if (record.originalPath) return record.originalPath;
-  if (record.kind !== "filesystem" || !listingOrigin?.image_path ||
+  if (!record.imagePath || !["filesystem", "video"].includes(record.kind) || !listingOrigin?.image_path ||
       record.imagePath !== listingOrigin.image_path || record.offset !== listingOrigin.partition_offset) return "";
   return listedNames.get(String(record.inode)) || "";
 }
@@ -1244,6 +1244,8 @@ function recoveryRecord(row) {
     probeOk: undefined,
     size: read && Number.isFinite(read.size_bytes) ? read.size_bytes : row.size_bytes,
     note: [row.note || "-"].concat(read && read.event === "repair-video" && Array.isArray(read.notes) ? read.notes : []).join(" · "),
+    imagePath: row.image_path,
+    partitionOffset: row.partition_offset,
     offset: row.image_offset,
     inode: row.inode || undefined,
     originalPath: entry ? row.card_path || "" : "",
@@ -1309,7 +1311,10 @@ const records = [
     return {
       id: video.id,
       kind: "video",
-      name: video.relative_path || video.id,
+      name: video.listed_source?.card_path || video.relative_path || video.id,
+      originalPath: video.listed_source?.card_path || "",
+      imagePath: video.listed_source?.image_path,
+      offset: video.listed_source?.partition_offset,
       path: rawName ? "" : video.source_path,
       fileUrl: rawName ? "" : video.file_url,
       rawName,
@@ -1331,7 +1336,7 @@ const records = [
       note: needsCheck ? "현재 파일과 검증 해시가 일치하지 않습니다. 재검증 필요" : validation?.validation_note || video.source_profile?.recommended_action || "-",
       indexStatus: video.index_status || "active",
       modifiedUnix: video.modified_unix,
-      inode: video.inode,
+      inode: video.listed_source?.inode ?? video.inode,
       fps: videoFps(video),
       pictureSpan: pictureSpan(video),
       sourceStart: Number(rawProbe(video)?.format?.start_time),
@@ -1385,7 +1390,9 @@ const records = [
     .map(entry => {
       const inode = entry.inode != null ? String(entry.inode) : "";
       return {
-        id: `fls:${listingOrigin?.source_key ? listingOrigin.source_key + ":" : ""}${inode || entry.raw_line || "unknown"}`,
+        imagePath: listingOrigin?.image_path,
+        partitionOffset: listingOrigin?.partition_offset,
+        id: entry.record_id || `fls:${listingOrigin?.source_key ? listingOrigin.source_key + ":" : ""}${inode || entry.raw_line || "unknown"}`,
         kind: "candidate",
         name: entry.path || entry.raw_line || `inode ${inode}`,
         path: "",

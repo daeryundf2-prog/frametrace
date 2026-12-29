@@ -5,8 +5,8 @@ use crate::case_db;
 use crate::checkpoint::ResumeMode;
 use crate::e01::{self, E01Options};
 use crate::lazy_extract::{
-    allocated_video_selectors, deleted_video_selectors, legacy_extracted_file,
-    legacy_extracted_relative_path, path_key, plan_extract_targets, published_entries_jsonl,
+    CardSource, allocated_video_selectors, deleted_video_selectors, legacy_extracted_file,
+    legacy_extracted_relative_path, path_key,
 };
 use crate::tsk::{self, TskInspectOptions, TskRecoverOptions};
 use crate::util::json_escape;
@@ -384,6 +384,10 @@ pub fn recover_inode(
     image_file: &Path,
     options: TskRecoverOptions,
 ) -> Result<(), String> {
+    let mut options = options;
+    let mut source = CardSource::load(case_dir, image_file, options.partition_offset)?;
+    source.bind_previous(&crate::recovery_scan::readable_candidates(case_dir).0);
+    options.inode = source.inode(&options.inode)?.to_owned();
     run_recover_inode(case_dir, image_file, options).map(|_| ())
 }
 
@@ -503,11 +507,7 @@ pub fn index_image_files(case_dir: &Path) -> Result<(), String> {
         .files
         .iter()
         .map(|file| crate::scan::ListedVideo {
-            origin: crate::lazy_extract::listed_origin(
-                &listing.image_path,
-                listing.partition_offset,
-                &file.inode,
-            ),
+            origin: file.origin(&listing.image_path, listing.partition_offset),
             path: root.join(&file.relative),
             relative_path: file.relative.to_string_lossy().to_string(),
             size_bytes: file.size_bytes.unwrap_or(0),
@@ -1044,27 +1044,36 @@ pub(crate) fn choose_output_path(
     inode: &str,
     records: &[InodeOutputRecord],
 ) -> OutputChoice {
-    choose_output_path_by(base, alt_suffix, |candidate| {
-        proven_own_output(candidate, image_path, partition_offset, inode, records)
+    choose_available_output(
+        base,
+        alt_suffix,
+        |_| true,
+        |candidate| proven_own_output(candidate, image_path, partition_offset, inode, records),
+    )
+    .unwrap_or_else(|_| {
+        OutputChoice::Fresh(crate::util::unique_available_path(&with_name_suffix(
+            base, alt_suffix,
+        )))
     })
 }
 
 /// [`choose_output_path`] with the audit proof supplied by the caller
 /// (`is_own(candidate)`: the tsk audit proves an existing regular file at
 /// `candidate` is this source's output).
-pub(crate) fn choose_output_path_by(
+pub(crate) fn choose_available_output(
     base: &Path,
     alt_suffix: &str,
-    is_own: impl Fn(&Path) -> bool,
-) -> OutputChoice {
+    available: impl Fn(&Path) -> bool,
+    mut is_own: impl FnMut(&Path) -> bool,
+) -> Result<OutputChoice, String> {
     let alt = with_name_suffix(base, alt_suffix);
     let candidates = [base.to_path_buf(), alt.clone()]
         .into_iter()
         .chain((1..1000).map(|n| with_name_suffix(&alt, &format!("_{n:03}"))));
-    for candidate in candidates {
+    for candidate in candidates.into_iter().filter(|p| available(p)) {
         let meta = match std::fs::symlink_metadata(&candidate) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return OutputChoice::Fresh(candidate);
+                return Ok(OutputChoice::Fresh(candidate));
             }
             Err(_) => continue,
             Ok(meta) => meta,
@@ -1073,10 +1082,10 @@ pub(crate) fn choose_output_path_by(
             continue;
         }
         if is_own(&candidate) {
-            return OutputChoice::Same(candidate);
+            return Ok(OutputChoice::Same(candidate));
         }
     }
-    OutputChoice::Fresh(crate::util::unique_available_path(&alt))
+    Err(format!("no available output for {}", base.display()))
 }
 
 /// M1: the tsk audit proves the file at `path` is the output of this image,
@@ -1097,13 +1106,16 @@ fn proven_own_output(
     let Ok(canonical) = crate::util::canonicalize_display(path) else {
         return false;
     };
-    records.iter().any(|record| {
-        record.output_path == canonical
-            && record.image_path == image_path
-            && record.partition_offset == partition_offset
-            && record.inode == inode
-            && record.size_bytes == meta.len()
-    })
+    records
+        .iter()
+        .rev()
+        .find(|record| record.output_path == canonical)
+        .is_some_and(|record| {
+            record.image_path == image_path
+                && record.partition_offset == partition_offset
+                && record.inode == inode
+                && record.size_bytes == meta.len()
+        })
 }
 
 /// [`inode_output_records`] keyed by canonical output path, for callers
@@ -1167,12 +1179,14 @@ pub fn recover_batch(
     timeout_secs: Option<u64>,
 ) -> Result<(), String> {
     ensure_case(case_dir)?;
+    let mut source = CardSource::load(case_dir, image_file, partition_offset)?;
+    let entries = source.entries(case_dir);
+    if !allocated_videos && !deleted_videos {
+        source.bind_previous(&crate::recovery_scan::readable_candidates(case_dir).0);
+    }
     let (selection, selection_label) = if allocated_videos {
-        let entries_jsonl = published_entries_jsonl(case_dir).ok_or_else(|| {
-            "no filesystem inspection entries found; run inspect-image or inspect-e01 --filesystem first"
-                .to_string()
-        })?;
-        let items = allocated_video_selectors(&entries_jsonl)?;
+        let entries_jsonl = entries.as_ref().map_err(String::clone)?;
+        let items = allocated_video_selectors(entries_jsonl)?;
         if items.is_empty() {
             println!(
                 "latest inspection {} lists no allocated video candidates",
@@ -1189,11 +1203,8 @@ pub fn recover_batch(
             entries_jsonl.display().to_string(),
         )
     } else if deleted_videos {
-        let entries_jsonl = published_entries_jsonl(case_dir).ok_or_else(|| {
-            "no filesystem inspection entries found; run inspect-image or inspect-e01 --filesystem first"
-                .to_string()
-        })?;
-        let items = deleted_video_selectors(&entries_jsonl)?;
+        let entries_jsonl = entries.as_ref().map_err(String::clone)?;
+        let items = deleted_video_selectors(entries_jsonl)?;
         if items.is_empty() {
             return Err(format!(
                 "latest inspection {} lists no deleted video candidates",
@@ -1222,6 +1233,12 @@ pub fn recover_batch(
         )?;
         (parsed, selection_path.display().to_string())
     };
+    let mut normalized = selection.items.clone();
+    for item in &mut normalized {
+        item.selector = source.inode(&item.selector)?.to_owned();
+    }
+    let extract_targets =
+        crate::lazy_extract::extraction_plan(case_dir, &source, &normalized, allocated_videos)?;
     let job = case_db::start_job(
         case_dir,
         "recover-batch",
@@ -1233,9 +1250,7 @@ pub fn recover_batch(
         ),
     )?;
 
-    let is_extract = allocated_videos;
     let extracted_root = crate::lazy_extract::extracted_root(case_dir);
-    let extract_targets = plan_extract_targets(&selection.items, is_extract);
     let mut legacy_counts = std::collections::HashMap::new();
     for (item, target) in selection.items.iter().zip(&extract_targets) {
         if let (Some(_), Some(note)) = (target, item.notes.as_deref()) {
@@ -1252,7 +1267,8 @@ pub fn recover_batch(
         .unwrap_or_default();
     // Live-file sizes from the newest inspection (`fls -l`) size the
     // free-space reserve before the first copy has finished.
-    let listed_sizes = published_entries_jsonl(case_dir)
+    let listed_sizes = entries
+        .ok()
         .and_then(|entries| crate::lazy_extract::listed_sizes(&entries).ok())
         .unwrap_or_default();
     // L1: `.part` files a killed extraction left anywhere in the tree
@@ -1269,14 +1285,10 @@ pub fn recover_batch(
     let mut slots: Vec<Option<BatchOutcome>> = Vec::with_capacity(selection.items.len());
     let mut tasks: Vec<RecoverTask> = Vec::new();
     let mut claimed = std::collections::HashSet::new();
-    for (item, extract_target) in selection.items.iter().zip(extract_targets) {
-        let inode = item
-            .selector
-            .trim()
-            .strip_prefix("fls:")
-            .unwrap_or(item.selector.trim())
-            .to_string();
-
+    for ((item, normalized), extract_target) in
+        selection.items.iter().zip(normalized).zip(extract_targets)
+    {
+        let inode = normalized.selector;
         let item_is_extract = extract_target.is_some();
         let action = if item_is_extract {
             "extract"
@@ -1292,13 +1304,14 @@ pub fn recover_batch(
             })
         };
         let (base_path, recover_deleted, detail_folder, alt_suffix) = if let Some(rel) =
-            extract_target
+            &extract_target
         {
-            let target = extracted_root.join(rel);
+            let target = extracted_root.join(&rel.relative);
             // An older build's extraction under the legacy name is reused
             // only when it is unambiguous AND the audit proves it is this
             // item's own output (M1).
-            if !target.is_file()
+            if !rel.reserved
+                && !rel.existing
                 && let Some(legacy) =
                     legacy_extracted_file(&extracted_root, item.notes.as_deref(), &legacy_counts)
                 && proven_own_output(&legacy, &image_identity, partition_offset, &inode, &records)
@@ -1347,14 +1360,23 @@ pub fn recover_batch(
         // the audit proves it is this item's own earlier output; a file of
         // another source under the same (cleaned / case-folded) name makes
         // this item take a distinct name (M1).
-        let output_path = match choose_output_path(
-            &base_path,
-            &alt_suffix,
-            &image_identity,
-            partition_offset,
-            &inode,
-            &records,
-        ) {
+        let choice = if let Some(plan) = extract_target {
+            if plan.existing {
+                OutputChoice::Same(base_path)
+            } else {
+                OutputChoice::Fresh(base_path)
+            }
+        } else {
+            choose_output_path(
+                &base_path,
+                &alt_suffix,
+                &image_identity,
+                partition_offset,
+                &inode,
+                &records,
+            )
+        };
+        let output_path = match choice {
             OutputChoice::Same(existing) => {
                 slots.push(skipped(format!(
                     "already {} from this image, partition and inode at {} (kept, not overwritten)",
@@ -1473,6 +1495,7 @@ pub fn recover_batch(
 #[cfg(test)]
 mod extract_tests {
     use super::*;
+    use crate::lazy_extract::plan_extract_targets;
     use crate::selection::SelectionItem;
     use std::path::PathBuf;
 
