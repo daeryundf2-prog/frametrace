@@ -175,7 +175,7 @@ pub fn run_queue(
             result
         );
         let line = format!(
-            "{{\"schema_version\":1,\"event\":\"transcode-queue-item\",\"unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"why\":\"{}\",\"result\":\"{}\",\"output_path\":{},\"error\":{}}}",
+            "{{\"schema_version\":1,\"event\":\"transcode-queue-item\",\"processed_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"why\":\"{}\",\"result\":\"{}\",\"output_path\":{},\"error\":{}}}",
             now_unix()?,
             json_escape(&item.selector),
             json_escape(&item.source_path),
@@ -193,7 +193,7 @@ pub fn run_queue(
         audit::append_chained_jsonl(&log_path, &line)?;
     }
     let summary_line = format!(
-        "{{\"schema_version\":1,\"event\":\"transcode-queue\",\"unix\":{},\"total\":{},\"proxied\":{},\"skipped_existing\":{},\"failed\":{}}}",
+        "{{\"schema_version\":1,\"event\":\"transcode-queue\",\"processed_unix\":{},\"total\":{},\"proxied\":{},\"skipped_existing\":{},\"failed\":{}}}",
         now_unix()?,
         summary.total,
         summary.proxied,

@@ -1973,7 +1973,7 @@ pub(crate) fn api_export_selected_with(
     let audit_result = audit::append_chained_jsonl(
         &audit_log,
         &format!(
-            "{{\"event\":\"selection-export\",\"export_dir\":{},\"items\":{items_total},\"items_done\":{items_done},\"cancelled\":{cancelled},\"copied\":{copied},\"skipped\":{skipped},\"unix\":{stamp}}}",
+            "{{\"event\":\"selection-export\",\"export_dir\":{},\"items\":{items_total},\"items_done\":{items_done},\"cancelled\":{cancelled},\"copied\":{copied},\"skipped\":{skipped},\"exported_unix\":{stamp}}}",
             json_string(&export_dir.to_string_lossy()),
         ),
     );

@@ -520,7 +520,15 @@ fn audit_log_events(
             let Some((ts_key, ts)) = object.iter().find_map(|(key, value)| {
                 if key.ends_with("_unix")
                     || (key == "unix"
-                        && object.get("event").and_then(|v| v.as_str()) == Some("frame-capture"))
+                        && matches!(
+                            object.get("event").and_then(|v| v.as_str()),
+                            Some(
+                                "frame-capture"
+                                    | "transcode-queue"
+                                    | "transcode-queue-item"
+                                    | "selection-export"
+                            )
+                        ))
                 {
                     value.as_u64().map(|ts| (key.clone(), ts))
                 } else {
