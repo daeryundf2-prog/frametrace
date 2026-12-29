@@ -935,7 +935,8 @@ document.getElementById("btnTelemetry").addEventListener("click", async (ev) => 
       record.telemetry = data.report;
       if (DATA.telemetry) DATA.telemetry[String(record.id).replace(/[:\\\/]/g, "_")] = data.report;
       renderDetails();
-      toast(tf("toast.telemetryDone", { n: data.report.point_count || 0 }));
+      if (data.report.unparsed_streams?.length) toast(data.report.note);
+      else toast(tf("toast.telemetryDone", { n: data.report.point_count || 0 }));
     } else {
       toast(tf("toast.telemetryFail", { err: data.error || "" }));
     }

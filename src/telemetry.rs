@@ -348,7 +348,7 @@ fn demux_timeout(path: &Path) -> u64 {
 /// Data/other stream indexes from ffprobe, split by payload kind:
 /// `nmea` = generic data/other streams worth a free-scan, `camm` =
 /// Camera Motion Metadata tracks decoded per the public spec.
-fn telemetry_streams(path: &Path) -> (Vec<u32>, Vec<u32>) {
+fn telemetry_streams(path: &Path) -> Result<(Vec<u32>, Vec<u32>), String> {
     let probe = crate::ffprobe::probe(path);
     let mut nmea = Vec::new();
     let mut camm = Vec::new();
@@ -373,8 +373,12 @@ fn telemetry_streams(path: &Path) -> (Vec<u32>, Vec<u32>) {
                 nmea.push(idx);
             }
         }
+    } else {
+        return Err(probe
+            .error
+            .unwrap_or_else(|| "ffprobe stream list unavailable".into()));
     }
-    (nmea, camm)
+    Ok((nmea, camm))
 }
 
 /// Seconds between the GPS epoch (1980-01-06T00:00:00Z) and the Unix
@@ -600,8 +604,11 @@ fn parse_camm_dump(dump: &[u8], sizes: &[usize], points: &mut PointSink, stats: 
 
 /// Extracts a telemetry report for one video file.
 pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
-    let (stream_indexes, camm_indexes) = telemetry_streams(path);
     let mut unparsed = Vec::new();
+    let (stream_indexes, camm_indexes) = telemetry_streams(path).unwrap_or_else(|e| {
+        unparsed.push(format!("NMEA/CAMM stream inspection failed: {e}"));
+        Default::default()
+    });
     let mut points = PointSink::default();
     let mut sources: Vec<&str> = Vec::new();
     let mut camm_stats: Option<CammStats> = None;
@@ -628,6 +635,9 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
             Ok(bytes) => {
                 let before = points.total;
                 scan_nmea_bytes(&bytes, &mut points);
+                if points.total == before {
+                    unparsed.push(format!("stream #{idx} — no decoded NMEA points"));
+                }
                 if points.total > before && !sources.contains(&"nmea-data-stream") {
                     sources.push("nmea-data-stream");
                 }
@@ -709,16 +719,22 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
         last_ts_unix: tss.last().copied(),
         max_speed_kmh: max_speed,
         points,
-        unparsed_streams: unparsed,
+        unparsed_streams: unparsed.clone(),
         camm: camm_stats,
-        note: build_note(
-            &source,
-            has_camm,
-            truncated.then_some(total_points),
-            bad_checksum,
-            unchecked,
-            file_scan_stopped.as_deref(),
-        ),
+        note: [
+            build_note(
+                &source,
+                has_camm,
+                truncated.then_some(total_points),
+                bad_checksum,
+                unchecked,
+                file_scan_stopped.as_deref(),
+            ),
+            unparsed.join(" · "),
+        ]
+        .join(" ")
+        .trim()
+        .to_string(),
     })
 }
 

@@ -156,7 +156,7 @@ function renderDetails() {
   if (teleTitle && telePane) {
     teleTitle.hidden = !mediaSrc;
     const tele = record.telemetry;
-    if (tele && Array.isArray(tele.points) && tele.points.length) {
+    if (tele && (tele.trust_note || tele.note || tele.unparsed_streams?.length || tele.points?.length)) {
       telePane.hidden = false;
       // Redraw only when the report (or locale of its caption) changes.
       const teleKey = record.id + "|" + state.locale;

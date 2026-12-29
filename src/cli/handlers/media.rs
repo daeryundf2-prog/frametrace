@@ -451,7 +451,14 @@ pub fn transcode_queue(case_dir: &Path, only: Option<&str>, force: bool) -> Resu
 pub fn extract_telemetry(case_dir: &Path, selector: &str) -> Result<(), String> {
     ensure_case(case_dir)?;
     let (artifact, report) = telemetry::extract_telemetry(case_dir, selector)?;
-    println!("telemetry extracted");
+    if report.unparsed_streams.is_empty() {
+        println!("telemetry extracted");
+    } else {
+        eprintln!(
+            "warning: telemetry incomplete: {}",
+            report.unparsed_streams.join(" · ")
+        );
+    }
     println!("source: {}", report.source_path);
     println!("points: {}", report.point_count);
     println!("lane: {}", report.source);

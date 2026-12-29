@@ -40,6 +40,7 @@ This first implementation is the local core prototype:
 - The recording date in a filename takes priority over dates in its parent folders.
 - Join manifests store measured boundaries in `output_offset_seconds` and `output_end_seconds`. Unavailable measurements are null. The corresponding `planned_output_*` fields preserve the plan.
 - Known-hash reports distinguish skipped index rows from ignored hash list lines and accept UTF-8 lists with a BOM.
+- A zero-point GPS result includes probe failures and undecoded data streams when extraction is incomplete.
 
 ## Tech Stack Direction
 
