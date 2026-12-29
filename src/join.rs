@@ -4109,8 +4109,10 @@ fn run_inner(
                     "source": start.as_ref().map(|s| s.source),
                 },
                 "duration_seconds": segment.probe.duration_seconds.map(r3),
-                "output_offset_seconds": r3(segment.output_offset_seconds),
-                "output_end_seconds": r3(segment.output_offset_seconds + segment.duration()),
+                "planned_output_offset_seconds": r3(segment.output_offset_seconds),
+                "planned_output_end_seconds": r3(segment.output_offset_seconds + segment.duration()),
+                "output_offset_seconds": segment_check.boundaries.get(index).and_then(|b|b.2).map(r3),
+                "output_end_seconds": segment_check.boundaries.get(index+1).map_or(observed,|b|b.2).map(r3),
             })
         })
         .collect::<Vec<_>>();
