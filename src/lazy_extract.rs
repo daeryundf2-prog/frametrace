@@ -201,9 +201,30 @@ pub(crate) fn same_listing(case_dir: &Path, a: &str, b: &str, offset: u64) -> bo
                 .flatten()
         })
     };
+    // The tool's own lines: what we read out of one (`deleted`) may differ
+    // between the versions that wrote the two listings.
+    let lines = |text: String| -> Vec<String> {
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .and_then(|row| Some(row["raw_line"].as_str()?.to_string()))
+                    .unwrap_or_else(|| line.to_string())
+            })
+            .collect()
+    };
     newest(a)
-        .zip(newest(b))
-        .is_some_and(|(a, b)| !a.trim().is_empty() && a == b)
+        .map(lines)
+        .zip(newest(b).map(lines))
+        .is_some_and(|(a, b)| !a.is_empty() && a == b)
+}
+
+/// The image listed at `from` is no longer there, and `to` lists exactly
+/// the same files: the examiner's copy moved (another drive letter).
+fn image_moved(case_dir: &Path, from: &str, to: &Path, offset: u64) -> bool {
+    matches!(Path::new(from).try_exists(), Ok(false))
+        && same_listing(case_dir, from, &to.to_string_lossy(), offset)
 }
 
 #[derive(Default)]
@@ -282,8 +303,15 @@ pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
         .and_then(|path| crate::util::read_to_string(&path).ok())
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .is_some_and(|row| {
-            row["image_path"] == summary["image_path"]
-                && row["partition_offset"] == summary["partition_offset"]
+            row["partition_offset"] == summary["partition_offset"]
+                && (row["image_path"] == summary["image_path"]
+                    || row["image_path"]
+                        .as_str()
+                        .zip(summary["image_path"].as_str())
+                        .zip(summary["partition_offset"].as_u64())
+                        .is_some_and(|((from, to), offset)| {
+                            image_moved(case_dir, from, Path::new(to), offset)
+                        }))
         });
     let source_key = (!original).then_some(source_key);
     text.push_str(&serde_json::json!({"kind":"listing-origin","source_key":source_key,"image_path":summary["image_path"],"partition_offset":summary["partition_offset"]}).to_string());
@@ -489,9 +517,14 @@ fn legacy_reservations(
         if path == current || missing.is_empty() {
             continue;
         }
-        let summary: serde_json::Value =
-            serde_json::from_str(&crate::util::read_to_string(&path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+        // An unreadable old inspection proves no owner; it must not stop
+        // the current one from being listed or played.
+        let Some(summary) = crate::util::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        else {
+            continue;
+        };
         let (Some(image), Some(offset), Some(listing)) = (
             summary["image_path"].as_str(),
             summary["partition_offset"].as_u64(),
@@ -499,10 +532,10 @@ fn legacy_reservations(
         ) else {
             continue;
         };
-        let items: Vec<_> = read_entries(&listing, Listed::Allocated)?
-            .into_iter()
-            .map(|entry| entry.item)
-            .collect();
+        let Ok(entries) = read_entries(&listing, Listed::Allocated) else {
+            continue;
+        };
+        let items: Vec<_> = entries.into_iter().map(|entry| entry.item).collect();
         for (item, target) in items.iter().zip(plan_extract_targets(&items, true)) {
             if let Some(target) = target {
                 let key = path_key(&root.join(target));
@@ -558,10 +591,7 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
         .unwrap_or_else(|_| image_path.clone())
         .to_string_lossy()
         .to_string();
-    let (rows, skipped) = crate::scan::index_values(case_dir)?;
-    if skipped != 0 {
-        return Err(format!("{skipped} unreadable index reservations"));
-    }
+    let (rows, _) = crate::scan::index_values(case_dir)?;
     let mut reservations = HashMap::new();
     let mut missing = std::collections::HashSet::new();
     for row in rows {
@@ -577,16 +607,28 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
     }
     legacy_reservations(case_dir, &root, &summary_path, missing, &mut reservations)?;
     let mut proofs = None;
+    let mut origin = listed_origin(&image_path, partition_offset, "");
+    let mut moved = HashMap::new();
     let files = entries
         .into_iter()
         .zip(targets)
         .filter_map(|(entry, target)| {
             let mut planned = target?;
-            let origin = listed_origin(&image_path, partition_offset, &entry.item.selector);
-            let occupied = |p: &Path| {
-                reservations
-                    .get(&path_key(&root.join(p)))
-                    .is_some_and(|old| *old != origin)
+            origin["inode"] = entry.item.selector.as_str().into();
+            let mut occupied = |p: &Path| {
+                let Some(old) = reservations.get(&path_key(&root.join(p))) else {
+                    return false;
+                };
+                if *old == origin {
+                    return false;
+                }
+                // The same card under the image's new location.
+                let from = old["image_path"].as_str().unwrap_or_default();
+                old["inode"] != origin["inode"]
+                    || old["partition_offset"] != origin["partition_offset"]
+                    || !*moved.entry(from.to_string()).or_insert_with(|| {
+                        image_moved(case_dir, from, &image_path, partition_offset)
+                    })
             };
             if occupied(&planned) {
                 let tag = crate::sha256::digest_bytes(origin.to_string().as_bytes());
@@ -798,7 +840,20 @@ mod tests {
             r#"{"image_path":"B.img","partition_offset":2048}"#,
         )
         .unwrap();
+        // The same files under a new image path, the old one gone: moved.
         fs::write(dir.join("tsk-files-101.jsonl"), entry).unwrap();
+        assert_eq!(
+            allocated_listing(&case).unwrap().unwrap().files[0].relative,
+            path
+        );
+        // Another card with a file of that name, and an old inspection
+        // that can no longer be read beside it.
+        fs::write(dir.join("tsk-inspection-099.json"), "{").unwrap();
+        fs::write(
+            dir.join("tsk-files-101.jsonl"),
+            entry.replace("\"32\"", "\"75\"").replace(":10}", ":20}"),
+        )
+        .unwrap();
         assert_ne!(
             allocated_listing(&case).unwrap().unwrap().files[0].relative,
             path
