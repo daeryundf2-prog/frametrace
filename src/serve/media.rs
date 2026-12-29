@@ -232,7 +232,7 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     );
     // Dedupe first: an identical request joins the existing job even while
     // another job holds `busy` (it is the same, already-approved export).
-    if let Some(existing) = find_reusable_clip_job(state, &key) {
+    if let Some(existing) = find_reusable_clip_job(state, &key, &case_dir) {
         return clip_response(&existing, true);
     }
     if let Some(refusal) = busy {
@@ -425,7 +425,7 @@ fn admit_clip_job(guard: &JobState, key: &str, case_dir: &Path) -> ClipAdmission
 
 /// A running (not cancel-pending) job with `key`, or a finished one whose clip is still on disk
 /// with the recorded size (so a deleted/replaced clip is exported anew).
-fn find_reusable_clip_job(state: &SharedState, key: &str) -> Option<ClipJob> {
+fn find_reusable_clip_job(state: &SharedState, key: &str, case_dir: &Path) -> Option<ClipJob> {
     // Candidates are cloned under the lock; the on-disk check runs after
     // it is released (no file I/O while holding the state lock).
     let candidates: Vec<ClipJob> = state_lock(state)
@@ -445,6 +445,19 @@ fn find_reusable_clip_job(state: &SharedState, key: &str) -> Option<ClipJob> {
         .cloned()
         .collect();
     candidates.into_iter().find(|job| {
+        if job.state == "done"
+            && let Some(join) = &job.join
+        {
+            return read_join_log(case_dir)
+                .ok()
+                .and_then(|entries| logged_join_entry(&entries, &join.tag, &join.plan_id))
+                .and_then(|entry| verify_logged_join(case_dir, &entry).ok())
+                .is_some_and(|done| {
+                    done.output == job.output
+                        && Some(done.manifest_rel) == join.manifest_rel
+                        && Some(done.sha256) == job.sha256
+                });
+        }
         job.state == "running"
             || (std::fs::metadata(&job.output).is_ok_and(|meta| Some(meta.len()) == job.size_bytes)
                 && job.sha256.as_deref().is_some_and(|expected| {
@@ -913,7 +926,20 @@ pub(crate) fn join_with_exe(request: &Request, state: &SharedState, exe: &Path) 
         sorted.join("\u{1e}"),
         parsed.tolerance
     );
-    if let Some(existing) = find_reusable_clip_job(state, &key) {
+    if let Some(existing) = find_reusable_clip_job(state, &key, &case_dir) {
+        if existing.state == "done"
+            && (body_value(&request.body, "caseBinding").is_some()
+                || case_dir
+                    .join("db/videos.jsonl")
+                    .try_exists()
+                    .unwrap_or(true))
+        {
+            match crate::join::plan(&case_dir, &parsed.ids, parsed.tolerance) {
+                Ok(current) if current.plan_id == plan_id => (),
+                Ok(_) => return api_err(crate::join::PLAN_CHANGED_MESSAGE),
+                Err(err) => return api_err(&err),
+            }
+        }
         return clip_response(&existing, true);
     }
     if let Some(refusal) = busy {

@@ -1511,6 +1511,8 @@ pub struct Issue {
 
 #[derive(Debug, Clone)]
 pub struct JoinPlan {
+    /// Live digests taken at approval, including for unhashed indexes.
+    approved_hashes: Vec<String>,
     pub plan_id: String,
     pub order_basis: OrderBasis,
     pub tolerance_seconds: f64,
@@ -1957,10 +1959,25 @@ pub fn plan_with_tools(
             segment.probe = facts;
         }
     }
-    Ok(build_plan(
-        inputs.into_iter().flatten().collect(),
-        tolerance,
-    ))
+    let mut result = build_plan(inputs.into_iter().flatten().collect(), tolerance);
+    // A plan is an approval of this case and these bytes. Coarse timestamps
+    // and identical probe output are common on camera media.
+    let case = crate::util::canonicalize_display(case_dir).map_err(|e| e.to_string())?;
+    for segment in &result.segments {
+        result
+            .approved_hashes
+            .push(crate::audit::digest_file(&segment.source_path)?);
+    }
+    result.plan_id = crate::sha256::digest_bytes(
+        serde_json::to_string(&(
+            crate::scan::source_key(&case),
+            &result.plan_id,
+            &result.approved_hashes,
+        ))
+        .map_err(|e| e.to_string())?
+        .as_bytes(),
+    );
+    Ok(result)
 }
 
 fn probe_parallel(ffprobe: &str, jobs: &[(usize, PathBuf)]) -> Vec<ProbeFacts> {
@@ -2613,6 +2630,7 @@ pub fn build_plan(inputs: Vec<SegmentInput>, tolerance: f64) -> JoinPlan {
         .unwrap_or(Container::Mkv);
 
     let mut plan = JoinPlan {
+        approved_hashes: Vec::new(),
         plan_id: String::new(),
         order_basis,
         tolerance_seconds: tolerance,
@@ -2640,6 +2658,7 @@ fn compute_plan_id(plan: &JoinPlan, not_indexed: &[(String, String)]) -> String 
                 "path": s.source_path.to_string_lossy(),
                 "size": s.size_bytes,
                 "mtime": s.modified_unix,
+                "modified_nanos":s.modified_nanos.map(|n|n.to_string()),
                 "sha256_indexed": s.sha256_indexed,
                 "duration": s.probe.duration_seconds.map(|d| format!("{d:.6}")),
                 "probe_ok": s.probe.ok,
@@ -3916,7 +3935,25 @@ fn run_inner(
     for (index, segment) in plan.segments.iter().enumerate() {
         write_progress(&temps.progress, "hash", index as u64, n);
         stat_matches(segment)?;
-        live_hashes.push(audit::digest_file(&segment.source_path)?);
+        let hash = audit::digest_file(&segment.source_path)?;
+        if plan
+            .approved_hashes
+            .get(index)
+            .is_some_and(|expected| expected != &hash)
+        {
+            return Err(PLAN_CHANGED_MESSAGE.to_string());
+        }
+        if segment
+            .sha256_indexed
+            .as_deref()
+            .is_some_and(|expected| !expected.eq_ignore_ascii_case(&hash))
+        {
+            return Err(format!(
+                "{}: 색인과 원본 SHA-256이 다릅니다. 원본을 재확인하십시오.",
+                segment.id
+            ));
+        }
+        live_hashes.push(hash);
     }
     write_progress(&temps.progress, "hash", n, n);
 
@@ -4756,6 +4793,9 @@ mod tests {
         let mut sized = make();
         sized[0].size_bytes += 1;
         assert_ne!(plan_of(sized).plan_id, base);
+        let mut precise = make();
+        precise[0].modified_nanos = Some(100_000_001);
+        assert_ne!(plan_of(precise).plan_id, base);
         let mut touched = make();
         touched[1].modified_unix = Some(2);
         assert_ne!(plan_of(touched).plan_id, base);

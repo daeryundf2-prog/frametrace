@@ -26,6 +26,7 @@ This first implementation is the local core prototype:
 - After switching cases, reload any older viewer before exporting, joining or requesting media. A failed annotation refresh retains the pending review until the same case can be read.
 - The workstation hashes the current clip source before reusing an export. A changed indexed digest requires a new review.
 - Single and batch exports use microsecond range values. OUT is exclusive and includes the picture marked by the examiner.
+- Join approval covers the case and the bytes of each source. A changed source requires a new check. Both the movie and manifest must verify for reuse.
 
 ## Tech Stack Direction
 
