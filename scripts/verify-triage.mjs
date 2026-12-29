@@ -28,7 +28,6 @@ import { startIsolatedServer } from './lib/isolated-server.mjs';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const at = process.argv.indexOf('--shots');
 const shots = at > 0 ? process.argv[at + 1] : '';
-const { chromium } = createRequire(import.meta.url)('playwright');
 let failed = 0;
 const check = (name, ok, detail = '') => { if (!ok) failed++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`); };
 const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) { const v = await fn().catch(() => null); if (v) return v; if (Date.now() > end) return null; await new Promise((r) => setTimeout(r, 100)); } };
@@ -76,6 +75,15 @@ const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) 
   check('u. a Matroska track tag bounds the picture', span([tagged, audio]).end === 10 && !span([tagged, audio]).guessed);
   check('u. the only track is as long as its file', span([video]).end === 60 && !span([video]).guessed);
   check('u. with sound beside it that length is a guess', span([video, audio]).end === null && span([video, audio]).guessed);
+  const picture = (start, duration) => ({ ...video, start_time: String(start), duration: String(duration) });
+  const cover = { ...picture(0, 60), disposition: { attached_pic: 1 } };
+  context.records = [
+    record('dual', '20261222_235959.mp4', { pictureSpan: span([cover, picture(0, 1), picture(0, 3), picture(5, 1), audio]) })
+  ];
+  check('u. overlapping cameras yield one file', find('2026-12-22', '23:59:59') === '=dual');
+  check('u. longer camera past midnight', find('2026-12-23', '00:00:01') === '=dual');
+  check('u. covers and audio do not fill a gap', find('2026-12-23', '00:00:02') === '~dual');
+  check('u. later camera retains its offset', find('2026-12-23', '00:00:04') === '=dual');
   context.records = records;
   const channels = vm.createContext({ t: (k) => k });
   vm.runInContext(src30.slice(src30.indexOf('// BlackVue:'), src30.indexOf('function channelLabel')) + src30.slice(src30.indexOf('function pairKeyOf'), src30.indexOf('// PERF-06: pair key')), channels);
@@ -109,6 +117,8 @@ const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) 
   check('u. a date that does not exist breaks nothing', context.incidentCandidates().every((i) => Number.isFinite(i.start)));
 }
 
+if (process.argv.includes('--unit-only')) process.exit(failed ? 1 : 0);
+const { chromium } = createRequire(import.meta.url)('playwright');
 const work = mkdtempSync(join(tmpdir(), 'ft-triage-'));
 const src = join(work, 'CARD');
 mkdirSync(src);

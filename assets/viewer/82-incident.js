@@ -36,20 +36,23 @@ function incidentCandidates() {
   const list = records.map(record => ({ record, start: wallStart(record) })).filter(item => item.start !== null);
   list.sort((a, b) => a.start - b.start);
   const nextOf = new Map(); // folder + channel → start of the following video
+  const intervals = [];
   for (let i = list.length - 1; i >= 0; i--) {
-    const { record, start } = list[i];
-    const lane = `${record.dirPath || ""}|${record.channelCode || ""}`;
+    const { record, start: origin } = list[i];
+    const lane = JSON.stringify([record.imagePath, record.partitionOffset ?? record.offset, record.dirPath, record.channelCode]);
     const next = nextOf.get(lane);
-    const span = record.pictureSpan;
-    list[i].origin = start;
-    list[i].start += span?.start || 0;
-    list[i].guessed = span?.guessed ?? true;
-    list[i].end = start + (span?.end ?? (Number.isFinite(record.duration) && record.duration > 0 ? record.duration
-      : Math.min(INCIDENT_MAX_UNKNOWN_S, next > start ? next - start : INCIDENT_MAX_UNKNOWN_S)));
-    nextOf.set(lane, start);
+    const fallback = Number.isFinite(record.duration) && record.duration > 0 ? record.duration
+      : Math.min(INCIDENT_MAX_UNKNOWN_S, next > origin ? next - origin : INCIDENT_MAX_UNKNOWN_S);
+    const spans = Array.isArray(record.pictureSpan) ? record.pictureSpan : [record.pictureSpan];
+    for (const span of spans) {
+      intervals.push({ record, origin, start: origin + (span?.start ?? 0),
+        end: origin + (span?.end ?? fallback), guessed: span?.guessed ?? true });
+    }
+    nextOf.set(lane, origin);
   }
-  incidentStarts = { of: records, list };
-  return list;
+  intervals.reverse();
+  incidentStarts = { of: records, list: intervals };
+  return intervals;
 }
 // The videos covering the moment, else the one that starts closest to it.
 function findIncident(at) {
@@ -58,7 +61,13 @@ function findIncident(at) {
   const order = (a, b) => a.guessed - b.guessed || live(b) - live(a) || (b.record.channelCode === channel) - (a.record.channelCode === channel) || nameCollator.compare(String(a.record.name), String(b.record.name));
   const list = incidentCandidates();
   const covering = list.filter(item => item.start <= at && at < item.end).sort(order);
-  if (covering.length) return { hits: covering, exact: true };
+  if (covering.length) {
+    // Overlapping cameras yield one file. The best measured interval
+    // sorts first, while disjoint intervals leave their gap uncovered.
+    const seen = new Set();
+    const hits = covering.filter(({ record }) => !seen.has(record) && seen.add(record));
+    return { hits, exact: true };
+  }
   let best = null;
   for (const item of list) {
     const gap = at < item.start ? item.start - at : at - item.end;

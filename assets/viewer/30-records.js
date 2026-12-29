@@ -909,8 +909,12 @@ function rawProbe(video) {
 function pictureSpan(video) {
   const probe = rawProbe(video);
   const streams = Array.isArray(probe?.streams) ? probe.streams : [];
-  const track = streams.find(s => s?.codec_type === "video" && !s.disposition?.attached_pic);
-  if (!track) return video.ffprobe_ok && (streams.length || (video.audio_codec && !video.video_codec)) ? false : null;
+  const tracks = streams.filter(s => s?.codec_type === "video" && !Number(s.disposition?.attached_pic));
+  if (!tracks.length) return video.ffprobe_ok && streams.length ? false : null;
+  const spans = tracks.map(track => trackSpan(probe, track));
+  return spans.length === 1 ? spans[0] : spans;
+}
+function trackSpan(probe, track) {
   const offset = track.start_time != null && probe.format?.start_time != null
     ? Number(track.start_time) - Number(probe.format.start_time) : NaN;
   const start = Number.isFinite(offset) ? offset : 0;
@@ -919,7 +923,7 @@ function pictureSpan(video) {
   const tag = /^(\d+):(\d\d):(\d\d(?:\.\d+)?)$/.exec(track.tags?.DURATION || "");
   const end = [start + Number(track.duration),
     tag ? tag[1] * 3600 + tag[2] * 60 + Number(tag[3]) - Number(probe.format?.start_time || 0) : NaN,
-    streams.length === 1 ? Number(probe.format?.duration) : NaN].find(at => Number.isFinite(at) && at > start) ?? null;
+    probe.streams.length === 1 ? Number(probe.format?.duration) : NaN].find(at => Number.isFinite(at) && at > start) ?? null;
   return { start: Math.max(0, start), end, guessed: !Number.isFinite(offset) || end === null };
 }
 function streamRate(video, key) {

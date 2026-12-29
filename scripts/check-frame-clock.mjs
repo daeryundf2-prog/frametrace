@@ -7,7 +7,7 @@ const records = source("30-records"), player = source("70-player");
 const part = (s, a, b) => s.slice(s.indexOf(a), s.indexOf(b, s.indexOf(a)));
 const ctx = vm.createContext({ assert, clearTimeout, console });
 await vm.runInContext(`
-${part(records, "const TIME_PATTERNS", "// Footage found")}
+${part(records, "const TIME_PATTERNS", "function recordingTimeFor")}
 ${source("82-incident")}
 ${part(player,"function frameDuration","// Frame steps, IN")}
 ${part(player,"function finestFrame","// Null = moved")}
