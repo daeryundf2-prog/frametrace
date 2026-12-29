@@ -819,15 +819,30 @@ fn run_recover_tasks(
         .collect();
     let keep = |task: &RecoverTask, output: &Path, record: Option<&InodeOutputRecord>, detail| {
         let image = || context.digest(case_dir, &task.options);
+        let present = context.present(case_dir, task.options.partition_offset);
         let checked = match record {
-            Some(record) => {
-                let present = context.present(case_dir, task.options.partition_offset);
-                record.require_content(output, present.stamp.as_deref(), true, image)
-            }
+            Some(record) => record.require_content(output, present.stamp.as_deref(), true, image),
             // Only the index names the file as this item's.
             None => crate::media_receipt::review_digest(output)
                 .and_then(|digest| require_image_content(output, &digest, image)),
         };
+        // What was compared needs no second comparison, and the record of an
+        // older version now says which volume the file is of.
+        let checked = checked.and_then(|Compared(sha256)| match sha256 {
+            Some(sha256) if task.options.extract => crate::read_out::log_confirmed(
+                case_dir,
+                record.map(|record| &record.audit),
+                &serde_json::json!({
+                    "image_path": image_identity,
+                    "partition_offset": task.options.partition_offset,
+                    "inode": task.options.inode,
+                }),
+                &present,
+                output,
+                &sha256,
+            ),
+            _ => Ok(()),
+        });
         match checked {
             Ok(()) => BatchOutcome {
                 selector: task.selector.clone(),
@@ -1036,7 +1051,7 @@ impl InodeOutputRecord {
         image_stamp: Option<&str>,
         image_present: bool,
         image: impl FnOnce() -> Result<String, String>,
-    ) -> Result<(), String> {
+    ) -> Result<Compared, String> {
         let digest = crate::media_receipt::review_digest(path)?;
         if self.audit["sha256"]
             .as_str()
@@ -1049,22 +1064,25 @@ impl InodeOutputRecord {
         }
         let same_image = image_stamp.is_some() && self.audit["image_stamp"].as_str() == image_stamp;
         if same_image || !image_present {
-            return Ok(());
+            return Ok(Compared(None));
         }
         require_image_content(path, &digest, image)
     }
 }
+
+/// SHA-256 of a file that was compared with the image just now.
+pub(crate) struct Compared(Option<String>);
 
 /// `path` (of this digest) must hold the bytes the image gives.
 fn require_image_content(
     path: &Path,
     digest: &str,
     image: impl FnOnce() -> Result<String, String>,
-) -> Result<(), String> {
+) -> Result<Compared, String> {
     match image() {
-        Ok(now) if now == digest => Ok(()),
+        Ok(now) if now == digest => Ok(Compared(Some(now))),
         Ok(_) => Err(format!(
-            "{}: differs from what the image holds for it; move it away to read it again",
+            "{}: differs from what the image holds for it; run confirm-read-outs to read it again",
             path.display()
         )),
         Err(err) => {
@@ -1072,7 +1090,7 @@ fn require_image_content(
                 "warning: {}: not compared with the image: {err}",
                 path.display()
             );
-            Ok(())
+            Ok(Compared(None))
         }
     }
 }
@@ -1107,7 +1125,7 @@ pub(crate) fn inode_output_records(case_dir: &Path) -> Vec<InodeOutputRecord> {
         .filter(|row| {
             matches!(
                 row.get("event").and_then(|v| v.as_str()),
-                Some(tsk::RECOVER_EVENT | tsk::EXTRACT_EVENT)
+                Some(tsk::RECOVER_EVENT | tsk::EXTRACT_EVENT | crate::read_out::CONFIRM_EVENT)
             )
         })
         .filter_map(|row| {
@@ -1280,6 +1298,57 @@ pub(crate) fn extraction_space_check(free: u64, largest_so_far: u64) -> Result<(
             crate::diskspace::human_bytes(free),
             crate::diskspace::human_bytes(needed)
         ));
+    }
+    Ok(())
+}
+
+/// Compares every file read out of an image that is not confirmed to be its
+/// record's with the image ([`crate::read_out::confirm`]).
+pub fn confirm_read_outs(case_dir: &Path, ids: &[String]) -> Result<(), String> {
+    ensure_case(case_dir)?;
+    let job = case_db::start_job(case_dir, "confirm-read-outs", case_dir, None, "{}")?;
+    let mut last = None::<std::time::Instant>;
+    let mut progress = |done: usize, total: usize| {
+        if done < total && last.is_some_and(|at| at.elapsed().as_secs() < 1) {
+            return;
+        }
+        last = Some(std::time::Instant::now());
+        let _ =
+            case_db::report_job_progress(case_dir, &job.job_id, Some(total as u64), done as u64);
+    };
+    let done = crate::read_out::confirm(case_dir, ids, &mut progress).inspect_err(|err| {
+        let _ = case_db::fail_job(case_dir, &job.job_id, err);
+    })?;
+    let count = done.confirmed.len() + done.read_again.len();
+    case_db::complete_job(
+        case_dir,
+        &job.job_id,
+        count as u64,
+        "confirm-read-outs completed",
+    )?;
+    println!(
+        "이미지와 견주어 확인: {}건, 이미지에서 다시 꺼냄: {}건, 확인 못 함: {}건",
+        done.confirmed.len(),
+        done.read_again.len(),
+        done.left.len()
+    );
+    // One line for each reason.
+    let mut reasons: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (id, why) in &done.left {
+        match reasons.iter_mut().find(|(known, _)| known == why) {
+            Some((_, ids)) => ids.push(id),
+            None => reasons.push((why, vec![id])),
+        }
+    }
+    for (why, ids) in reasons {
+        let more = ids.len().saturating_sub(3);
+        let more = if more > 0 {
+            format!(" 외 {more}건")
+        } else {
+            String::new()
+        };
+        let ids = ids[..ids.len().min(3)].join(", ");
+        crate::util::print_result_warning(&format!("{ids}{more}: 확인 못 함 — {why}"));
     }
     Ok(())
 }

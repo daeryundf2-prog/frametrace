@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "source_path": "@ROOT@/case/artifacts/extracted",
+  "scanned_unix": 1798560592,
+  "video_count": 1,
+  "total_bytes": 10486,
+  "unchanged_files": 0,
+  "warnings": [
+  ],
+  "options": {
+    "hash_files": false,
+    "use_ffprobe": false,
+    "incremental": false,
+    "max_depth": null
+  },
+  "videos": [
+    {"id":"vid_000001","source_path":"@ROOT@/case/artifacts/extracted/REC_0001.AVI","file_url":"file://@ROOT@/case/artifacts/extracted/REC_0001.AVI","relative_path":"REC_0001.AVI","extension":"avi","size_bytes":10486,"modified_unix":null,"sha256":null,"hash_status":"skipped","confidence":"extension-candidate","source_profile":{"lane":"generic-video","vendor":"Generic media","parser":"generic_media","confidence":"medium","recommended_action":"Use ffprobe/FFmpeg first; preserve original and export derived clips only when requested.","evidence":["standard media extension: .avi"]},"duration_seconds":null,"format_name":null,"video_codec":null,"audio_codec":null,"width":null,"height":null,"ffprobe_ok":false,"ffprobe_error":"ffprobe skipped","ffprobe":null,"listed_source":{"image_path":"@ROOT@/card.img","partition_offset":0,"inode":"fat576544"}}
+  ]
+}

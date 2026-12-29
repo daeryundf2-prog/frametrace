@@ -101,7 +101,7 @@ for (const flsEntries of [listing, [...listing, candidate]]) {
   assert.equal(own.sha256, sha);
   assert.equal(own.duration, 4);
   for (const video of [row, { ...row, sha256: sha, duration_seconds: 4, video_codec: "h264", ffprobe_ok: true }]) {
-    const other = show({ vid_1: { unconfirmed: "another image" } }, video);
+    const other = show({ vid_1: { unconfirmed: "another image", foreign: true } }, video);
     assert.equal(other.sha256, "-");
     assert.equal(other.hashStatus, "unconfirmed");
     assert.equal(other.duration, null);
@@ -110,5 +110,12 @@ for (const flsEntries of [listing, [...listing, candidate]]) {
     assert.equal(other.status, "candidate-unvalidated");
     assert.match(other.note, /another image/);
   }
+  // Read out by an older version: shown as before, without the hash.
+  const older = show({ vid_1: { unconfirmed: "older" } });
+  assert.equal(older.sha256, "-");
+  assert.equal(older.hashStatus, "unconfirmed");
+  assert.equal(older.duration, 4);
+  assert.equal(older.status, "ffprobe-confirmed");
+  assert.match(older.note, /older/);
   console.log("image read-out checks passed");
 }

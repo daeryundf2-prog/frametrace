@@ -376,7 +376,7 @@ pub fn make_review(case_dir: &Path, redact_paths: bool, build_proxies: bool) -> 
         .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
     // R6-S1: both files are embedded into scripts of trusted pages; only
     // a JSON value ever gets there (re-serialized), anything else is null.
-    let index_json = page_index(case_dir, &index_json);
+    let index_json = page_index(case_dir, &index_json, false);
     let manifest_json = page_json_input("case.json", &manifest_json);
     let redactor = crate::redact::Redactor::new(case_dir);
     let redact = |text: &str| -> String {
@@ -823,7 +823,7 @@ pub fn make_report(
     let manifest_json = read_to_string(&manifest_path)
         .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
     // R6-S1: embedded into the report's script — JSON values only.
-    let index_json = page_index(case_dir, &index_json);
+    let index_json = page_index(case_dir, &index_json, true);
     let manifest_json = page_json_input("case.json", &manifest_json);
     let index_json = with_image_warnings(case_dir, index_json);
     // D11: a log that exists but cannot be read is named in the report
@@ -1644,12 +1644,12 @@ pub fn inspect(case_dir: &Path) -> Result<(), String> {
 
 /// `db/video_index.json` for the generated pages: what a file at the path
 /// of an image's video says counts for the row only when it is that video.
-fn page_index(case_dir: &Path, text: &str) -> String {
+fn page_index(case_dir: &Path, text: &str, report: bool) -> String {
     let text = page_json_input("db/video_index.json", text);
     let Ok(mut index) = serde_json::from_str::<serde_json::Value>(&text) else {
         return text;
     };
-    crate::read_out::ReadOuts::load(case_dir).annotate(&mut index);
+    crate::read_out::ReadOuts::load(case_dir).annotate(&mut index, report);
     index.to_string()
 }
 
@@ -1726,8 +1726,11 @@ fn build_unplayable_proxies(
         let event = item.get("event").and_then(|v| v.as_str());
         // Merge review M2: an `extract-inode` output is a live file the
         // scan indexed — the indexed queue above already covers it.
-        let is_recover = event != Some(crate::tsk::EXTRACT_EVENT)
-            && (event == Some(crate::tsk::RECOVER_EVENT) || item.get("output_path").is_some());
+        let is_recover = !matches!(
+            event,
+            Some(crate::tsk::EXTRACT_EVENT | crate::read_out::CONFIRM_EVENT)
+        ) && (event == Some(crate::tsk::RECOVER_EVENT)
+            || item.get("output_path").is_some());
         let Some(path) = item.get("output_path").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -1848,7 +1851,7 @@ fn generate_review_thumbnails(
         let (Some(id), Some(source)) = (row["id"].as_str(), row["source_path"].as_str()) else {
             continue;
         };
-        if read_outs.unconfirmed(id) {
+        if read_outs.foreign(id) {
             stats.skipped += 1;
             continue;
         }

@@ -1621,6 +1621,7 @@ pub(crate) fn route(request: &Request, state: &SharedState) -> Vec<u8> {
         ("POST", "/api/join-check") => json(api_join_check(request, state)),
         ("POST", "/api/join") => json(api_join(request, state)),
         ("POST", "/api/audio-measure") => json(api_audio_measure(request, state)),
+        ("POST", "/api/confirm-read-outs") => json(jobs::api_confirm_read_outs(state)),
         ("GET", "/api/recent-cases") => json(api_recent_cases()),
         ("POST", "/api/recent-cases/forget") => json(api_recent_cases_forget(request)),
         ("GET", "/api/tools") => json(tools::api_tools(request, state)),

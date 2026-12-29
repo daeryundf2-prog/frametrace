@@ -143,14 +143,24 @@ with both at hand. Each decision is an `identify-image-volume` entry of
 Extracting, `recover-inode` and `scan-deleted` refuse a path whose image was
 replaced since its inspection until it is inspected again.
 An image file counts as unchanged by its size, file number and time of change.
-FAT and exFAT drives have no time of change; there the volume is read again.
+FAT and exFAT drives have no time of change; there the volume is read again
+before anything is read out of the image. An image that only got another time is
+the same image, compared by what was read out of it, without a warning.
 
-A file at the path of an image's video states facts about that video (hash,
-length, codec, pictures, sound, checks) only when its extraction record names
-the same volume and file, and the image, when it is at hand, holds the same
-bytes. Otherwise the report and the viewer show `확인 안 됨`. That includes
-files read out by versions that did not record the volume: move the file away,
-inspect and index the image, and it is read again.
+The hash of a file at the path of an image's video, and what the report says of
+that file, count only when its extraction record names the same volume and
+file, and the image, when it is at hand, holds the same bytes. Otherwise the
+report and the viewer show `확인 안 됨` with the reason. A file read out by a
+version that did not record the volume is still played, with its proxy,
+picture and length. A file known to be another image's gives none of these.
+
+`다시 확인` under the video (`confirm-read-outs <CASE_DIR>`) compares every such
+file with its image at once. One that is equal gets a `confirm-read-out` entry in
+the tsk audit lane and counts from then on; `recover-batch` writes the same entry
+for a file it compared and kept. One that differs is renamed to
+`<name>__aside_<hash>.<ext>` (`set-aside-read-out`) and the video is read out of
+the image again, provided the image was inspected by a version that records the
+volume; else the command asks for a new inspection first.
 
 Inspections of older versions have no such digest. They match by image path,
 or by an identical listing when the image is no longer at that path.

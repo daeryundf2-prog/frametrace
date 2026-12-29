@@ -1069,7 +1069,7 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
                 Some(format!("{}:{nanos}", row["size_bytes"].as_u64()?))
             });
             if index.is_err()
-                || read_outs.unconfirmed(&stem)
+                || read_outs.foreign(&stem)
                 || (stem.starts_with("vid_") && current.is_none())
                 || current.is_some_and(|row| {
                     crate::model::record_os_path(row)

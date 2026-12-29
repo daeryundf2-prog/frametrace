@@ -34,6 +34,8 @@ pub mod lazy_extract;
 mod media_receipt;
 pub mod model;
 pub mod native_image;
+#[cfg(test)]
+mod old_case_tests;
 pub mod package;
 pub mod paste_path;
 pub mod place_history;

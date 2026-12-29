@@ -1088,7 +1088,7 @@ const audioLevelsError = DATA.audioLevelsError ? String(DATA.audioLevelsError) :
 function audioInfoFor(record) {
   const codec = String(record.audioCodec || "").toLowerCase();
   const hasTrack = !!codec && codec !== "none" && codec !== "-";
-  const level = !record.unconfirmed && Object.prototype.hasOwnProperty.call(audioLevels, record.id) ? audioLevels[record.id] : null;
+  const level = !record.foreign && Object.prototype.hasOwnProperty.call(audioLevels, record.id) ? audioLevels[record.id] : null;
   const r = level && typeof level === "object" ? String(level.r || "") : "";
   // R8 (track I P1/P2): `sc: true` = measured on a PC without audit keys —
   // the level is shown, labelled "자기 일관성만(인증 아님)"; `pc: "<key id>"`
@@ -1327,9 +1327,12 @@ const records = [
     const rawName = !!video.source_path_raw_hex;
     // The file at an image video's path counts only when it is that video.
     const read = scan.read_outs?.[video.id];
-    const foreign = read && !read.sha256 ? read.unconfirmed || "-" : "";
-    if (foreign) video = { ...video, sha256: null, hash_status: "unconfirmed", ffprobe: null, ffprobe_ok: null, duration_seconds: null, video_codec: null, audio_codec: null };
-    const knownHash = read?.sha256 || video.sha256 || (!rawName && !video.listed_source && !foreign && extractedShaByKey.get(normalizePath(video.source_path)));
+    // One that is not confirmed is shown, without a hash.
+    const unconfirmed = read && !read.sha256 ? read.unconfirmed || "-" : "";
+    const foreign = !!read?.foreign;
+    if (unconfirmed) video = { ...video, sha256: null, hash_status: "unconfirmed" };
+    if (foreign) video = { ...video, ffprobe: null, ffprobe_ok: null, duration_seconds: null, video_codec: null, audio_codec: null };
+    const knownHash = read?.sha256 || video.sha256 || (!rawName && !video.listed_source && !unconfirmed && extractedShaByKey.get(normalizePath(video.source_path)));
     const validation = rawName || foreign ? null : boundValidation(video.source_path, knownHash, video);
     const needsCheck = !foreign && !validation && validationsByPath.has(normalizePath(video.source_path));
     const st = recordStatusOf(null, validation, foreign ? null : untrustedValidationsByPath.get(normalizePath(video.source_path)), !needsCheck && video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
@@ -1359,8 +1362,9 @@ const records = [
       container: video.format_name || "",
       probeOk: validation?.ffprobe_ok ?? video.ffprobe_ok,
       size: video.size_bytes,
-      unconfirmed: foreign,
-      note: foreign ? t("rec.unconfirmed") + " — " + foreign : needsCheck ? "현재 파일과 검증 해시가 일치하지 않습니다. 재검증 필요" : validation?.validation_note || video.source_profile?.recommended_action || "-",
+      unconfirmed,
+      foreign,
+      note: unconfirmed ? t("rec.unconfirmed") + " — " + unconfirmed : needsCheck ? "현재 파일과 검증 해시가 일치하지 않습니다. 재검증 필요" : validation?.validation_note || video.source_profile?.recommended_action || "-",
       indexStatus: video.index_status || "active",
       modifiedUnix: video.modified_unix,
       inode: video.listed_source?.inode ?? video.inode,
@@ -1617,7 +1621,7 @@ records.forEach(record => {
   record.thumb = DATA.thumbs?.[record.id] || null;
   // Artifact filenames sanitize record ids (inode:<off>:<ino> →
   // inode_<off>_<ino>) — mirror the same mapping for the lookup.
-  const report = record.unconfirmed ? null : DATA.deepfake?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
+  const report = record.foreign ? null : DATA.deepfake?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
   const historical = report?.frametrace_legacy === true && report.frametrace_target_sha256 == null;
   record.dfl = report && report.frametrace_target_path === record.path &&
     (historical || (/^[0-9a-f]{64}$/i.test(report.frametrace_target_sha256 || "") &&

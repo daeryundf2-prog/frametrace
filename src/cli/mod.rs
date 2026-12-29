@@ -546,6 +546,16 @@ pub enum Commands {
         #[arg(long, overrides_with = "resume")]
         no_resume: bool,
     },
+    /// Compare the videos read out of images whose origin is not confirmed
+    /// (read out by an older version) with those images, and record the
+    /// ones that are equal. A file that is another image's is set aside and
+    /// the video read again
+    ConfirmReadOuts {
+        case_dir: PathBuf,
+        /// Only these index ids (vid_*), comma-separated or repeated
+        #[arg(long, num_args = 1..)]
+        ids: Vec<String>,
+    },
     /// Merge other cases' video indexes into this case's index with
     /// merged_from provenance; sha256 duplicates are kept and marked
     /// duplicate_of (candidate-grade; no re-verification)
@@ -1203,6 +1213,9 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             all,
             crate::checkpoint::ResumeMode::from_flags(resume, no_resume),
         ),
+        Commands::ConfirmReadOuts { case_dir, ids } => {
+            confirm_read_outs(&case_dir, &split_ids(&ids))
+        }
         Commands::KnownHashFilter {
             case_dir,
             hash_list,

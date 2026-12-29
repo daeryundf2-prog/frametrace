@@ -358,11 +358,23 @@ fn scope_key(image: &str, offset: u64, key: Option<&str>) -> String {
 ///
 /// A copy brings the modification time along and leaves the creation time of
 /// the file it overwrites: only the time of change tells. FAT and exFAT have
-/// none (macOS repeats the modification time there), nor do some network
-/// drives. The volumes in the image are then read, as for their digest.
+/// none, nor do some network drives. The volumes in the image are then read,
+/// as for their digest.
 pub(crate) fn image_stamp(image: &Path) -> Option<String> {
+    // One request asks many times.
+    stamp_read_within(image, std::time::Duration::from_secs(2))
+}
+
+/// [`image_stamp`] to show what is recorded: an image that was read once is
+/// not read again while the system reports the same file. Whatever reads
+/// from the image asks [`image_stamp`].
+pub(crate) fn known_image_stamp(image: &Path) -> Option<String> {
+    stamp_read_within(image, std::time::Duration::MAX)
+}
+
+fn stamp_read_within(image: &Path, age: std::time::Duration) -> Option<String> {
     use std::sync::{LazyLock, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     type Read = HashMap<PathBuf, (Instant, String, String)>;
     static READ: LazyLock<Mutex<Read>> = LazyLock::new(Default::default);
     if !image.is_file() {
@@ -373,13 +385,12 @@ pub(crate) fn image_stamp(image: &Path) -> Option<String> {
     #[cfg(test)]
     let identity = tests::as_seen_by_the_system(identity);
     let stamp = identity.stamp();
-    if identity.changed_after_modification() {
+    if identity.shows_every_change() {
         return Some(stamp);
     }
-    // One page asks many times; two seconds do not hide a replaced image.
     let read = || READ.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, seen, known)) = read().get(image)
-        && at.elapsed() < Duration::from_secs(2)
+        && at.elapsed() < age
         && *seen == stamp
     {
         return Some(known.clone());
@@ -657,6 +668,33 @@ fn at_hand(
     found
 }
 
+/// Whether the image file last read at `path` held all footage of `key`.
+fn was_verified(
+    history: &[Inspection],
+    identified: &Identified,
+    offset: u64,
+    key: &str,
+    path: &str,
+) -> bool {
+    let logged = identified.rows().rev().find(|row| {
+        row["partition_offset"] == offset
+            && row["image_path"] == path
+            && row["image_stamp"].is_string()
+    });
+    let last = match logged {
+        Some(row) => (row["volume_key"].as_str(), row["image_stamp"].as_str()),
+        None => match history
+            .iter()
+            .rev()
+            .find(|seen| seen.offset == offset && seen.image == path)
+        {
+            Some(seen) => (seen.key.as_deref(), seen.stamp.as_deref()),
+            None => return false,
+        },
+    };
+    last.0 == Some(key) && identified.verified(offset, key, last.1)
+}
+
 struct Found {
     key: String,
     event: serde_json::Value,
@@ -731,6 +769,17 @@ fn tell_apart(
             }
             false
         });
+        // The same file with another time (touched, connected elsewhere):
+        // there is no second image to compare it with.
+        if !differs
+            && equal.len() == read.len()
+            && was_verified(history, identified, offset, key, &path)
+        {
+            return Found {
+                key: key.clone(),
+                event: serde_json::json!({"result": SAME, "read_outs": equal}),
+            };
+        }
         if !differs
             && likely
                 .as_ref()
@@ -804,16 +853,18 @@ pub(crate) fn not_compared(case: &Path) -> Vec<String> {
         else {
             continue;
         };
-        let verified = seen
-            .key
-            .as_deref()
-            .is_some_and(|key| identified.verified(seen.offset, key, seen.stamp.as_deref()));
+        let event = identified.of(seen.offset, seen.stamp.as_deref());
+        // In full, with an image that has a line of its own if it needs one.
+        let compared = event.is_some_and(|row| row["compared_with"].is_string());
+        let verified = event.is_some_and(|row| row["result"] != NOT_COMPARED);
         let other = history.iter().enumerate().find(|(i, other)| {
             volume.members.contains(i)
+                && other.image != seen.image
+                && !compared
                 && match (&other.stamp, &seen.stamp) {
                     (Some(a), Some(b)) => a != b && !verified,
                     // By an older version: which bytes it saw is not known.
-                    _ => other.image != seen.image || seen.stamp.is_some(),
+                    _ => true,
                 }
         });
         if let Some((_, other)) = other {

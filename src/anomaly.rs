@@ -1336,7 +1336,7 @@ fn dav_frame_gap_findings(case_dir: &Path, rows: &[IndexedRow]) -> Vec<Finding> 
         let os_path = row.os_path();
         let path = os_path.as_path();
         // Another image's file at this path says nothing about the row.
-        if read_outs.unconfirmed(&row.id) || !path.is_file() {
+        if read_outs.foreign(&row.id) || !path.is_file() {
             continue;
         }
         if path

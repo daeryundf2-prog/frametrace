@@ -537,7 +537,7 @@ fn measurement_index(case_dir: &Path) -> Result<(Vec<IndexRow>, usize), String> 
     let skipped = skipped + values.len() - rows.len();
     // Another image's file at a row's path has another sound.
     let read_outs = crate::read_out::ReadOuts::load(case_dir);
-    rows.retain(|row| !read_outs.unconfirmed(&row.id));
+    rows.retain(|row| !read_outs.foreign(&row.id));
     Ok((rows, skipped))
 }
 

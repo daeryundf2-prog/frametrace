@@ -86,6 +86,7 @@ const EXPECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/join-check"),
     ("POST", "/api/join"),
     ("POST", "/api/audio-measure"),
+    ("POST", "/api/confirm-read-outs"),
     ("GET", "/api/recent-cases"),
     ("POST", "/api/recent-cases/forget"),
     // R5-S6.

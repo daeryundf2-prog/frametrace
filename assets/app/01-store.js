@@ -231,6 +231,7 @@ function hWireHostedViewer(v) {
   v.on("locale", () => syncLangBtn());
   v.on("popout", e => hSetPopped(!!d(e).open));
   v.on("request-popout", () => hPopoutOpen());
+  v.on("request-confirm", () => runCaseJob("confirm"));
   v.on("error", e => { if (d(e).stage === "load") toast("검토 데이터를 불러오지 못했습니다: " + (d(e).message || ""), "err"); });
   // The viewer's own toasts (a failed save, …) would land in its host
   // inside the inert #main while the modal deliverables sheet is open:

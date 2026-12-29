@@ -41,6 +41,14 @@ const CASE_JOBS = {
     url: () => "/api/recover-deleted?admin=1",
     confirm: null,
   },
+  // Videos an older version read out of an image: compared with the image,
+  // all at once (the viewer's 다시 확인 button).
+  confirm: {
+    serverKind: "confirm-read-outs",
+    title: "이미지와 다시 확인",
+    url: () => "/api/confirm-read-outs",
+    confirm: null,
+  },
   carve: {
     serverKind: "carve",
     title: "이미지 카빙",

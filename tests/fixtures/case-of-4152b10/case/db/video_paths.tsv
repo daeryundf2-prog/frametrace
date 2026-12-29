@@ -1,0 +1,2 @@
+id	source_path	relative_path	extension	size_bytes	sha256	vendor	parser	parser_confidence
+vid_000001	@ROOT@/case/artifacts/extracted/REC_0001.AVI	REC_0001.AVI	avi	10486		Generic media	generic_media	medium

@@ -1571,12 +1571,16 @@ impl FileIdentity {
         )
     }
 
-    /// Whether the time of change is one: later than what a program can set.
-    /// Equal times are also what a file has right after it was written.
-    pub(crate) fn changed_after_modification(&self) -> bool {
-        self.changed
-            .zip(self.modified_nanos)
-            .is_some_and(|(changed, modified)| changed > modified as i128)
+    /// Whether the time of change is one the file system keeps, so that every
+    /// write shows. FAT counts in 2 s and exFAT in 10 ms, and what is given
+    /// for them is the modification time, which a program can set.
+    pub(crate) fn shows_every_change(&self) -> bool {
+        self.changed.is_some_and(|changed| {
+            changed % 10_000_000 != 0
+                || self
+                    .modified_nanos
+                    .is_some_and(|modified| changed > modified as i128)
+        })
     }
 
     /// What is left where the system keeps neither a file number nor the

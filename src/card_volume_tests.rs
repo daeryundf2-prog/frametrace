@@ -270,11 +270,11 @@ fn a_file_of_another_image_gives_no_facts_to_the_record_at_its_path() {
         lines.len() == 1 && lines[0].contains("전체를 비교하지 않음"),
         "{lines:?}"
     );
-    assert!(
-        crate::lazy_extract::viewer_listing(&desk.case)
-            .unwrap()
-            .contains(&lines[0])
-    );
+    let listing = crate::lazy_extract::viewer_listing(&desk.case).unwrap();
+    let listed = listing
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+    assert!(listed.into_iter().any(|row| row["message"] == lines[0]));
     assert_eq!(desk.read(&first).unwrap(), new);
     assert_eq!(rehashed(&desk, &first), "match");
     let digest = crate::sha256::digest_bytes(&new);
@@ -289,12 +289,24 @@ fn a_file_of_another_image_gives_no_facts_to_the_record_at_its_path() {
     assert_eq!(rehashed(&desk, &row), "no-recorded-hash");
     assert_eq!(hashes().get(id), None);
     let read_outs = crate::read_out::ReadOuts::load(&desk.case);
-    assert!(read_outs.unconfirmed(id));
+    assert!(read_outs.foreign(id));
     let mut index = serde_json::json!({"videos": desk.rows()});
     index["videos"][0]["duration_seconds"] = 4.into();
-    read_outs.annotate(&mut index);
+    read_outs.annotate(&mut index, false);
     assert!(index["videos"][0]["duration_seconds"].is_null());
     assert!(!index.to_string().contains(&digest));
+
+    // Checked again, the other file is set aside and its own one read.
+    let done = crate::read_out::confirm(&desk.case, &[], &mut |_, _| {}).unwrap();
+    assert_eq!(done.read_again, [id], "{done:?}");
+    assert_eq!(desk.read(&row).unwrap(), old);
+    assert_eq!(rehashed(&desk, &row), "match");
+    let path = Path::new(row["source_path"].as_str().unwrap());
+    let beside: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    assert!(beside.len() == 2 && beside.contains(&new));
 
     // Both are at hand now: the second one is told apart when inspected.
     let second = desk.index(&b);
@@ -311,10 +323,42 @@ fn a_read_out_of_an_older_version_is_not_confirmed() {
     let row = desk.index(&image);
     desk.read(&row).unwrap();
     assert_eq!(rehashed(&desk, &row), "match");
+    let id = row["id"].as_str().unwrap();
+    as_an_older_version_wrote(&desk);
+    assert_eq!(rehashed(&desk, &row), "no-recorded-hash");
+    let read_outs = crate::read_out::ReadOuts::load(&desk.case);
+    // Shown and played as before.
+    assert!(read_outs.sha256(id).is_none() && !read_outs.foreign(id));
+    assert_eq!(desk.read(&row).unwrap(), video);
+
+    // Compared with the image, by a batch or on request; once is enough.
+    desk.batch(&image).unwrap();
+    assert_eq!(rehashed(&desk, &row), "match");
+    as_an_older_version_wrote(&desk);
+    let confirm = || crate::read_out::confirm(&desk.case, &[], &mut |_, _| {}).unwrap();
+    assert_eq!(confirm().confirmed, [id]);
+    assert_eq!(rehashed(&desk, &row), "match");
+    assert!(confirm().confirmed.is_empty());
+
+    // Nothing is said of a file that the image does not hold, and nothing
+    // of an image that is away.
+    as_an_older_version_wrote(&desk);
+    let away = image.with_file_name("away.img");
+    fs::rename(&image, &away).unwrap();
+    let left = confirm().left;
+    assert!(left[0].1.contains("제자리에 없음"), "{left:?}");
+    assert_eq!(rehashed(&desk, &row), "no-recorded-hash");
+}
+
+/// Takes from the records what versions without volume digests did not write.
+fn as_an_older_version_wrote(desk: &Desk) {
     let lane = desk.case.join("evidence/logs/tsk-audit.jsonl");
     let rows = crate::audit::read_lane_rows(&lane).unwrap().usable_values();
     fs::remove_file(&lane).unwrap();
     for mut row in rows {
+        if row["event"] == IDENTIFY_EVENT || row["event"] == crate::read_out::CONFIRM_EVENT {
+            continue;
+        }
         let row = row.as_object_mut().unwrap();
         for field in [
             "volume_key",
@@ -327,7 +371,31 @@ fn a_read_out_of_an_older_version_is_not_confirmed() {
         let line = serde_json::to_string(row).unwrap();
         crate::audit::append_chained_jsonl(&lane, &line).unwrap();
     }
-    assert_eq!(rehashed(&desk, &row), "no-recorded-hash");
+}
+
+/// An image that was touched is not another image to compare it with, and a
+/// comparison that found two images equal leaves no warning.
+#[test]
+fn an_image_is_not_told_to_be_compared_with_itself() {
+    let desk = Desk::new("touched");
+    let video = mp4_bytes(3, 90_000);
+    let image = desk.image("card.img", &card(&video));
+    let row = desk.index(&image);
+    let touch = || {
+        let file = fs::File::options().write(true).open(&image).unwrap();
+        file.set_modified(std::time::SystemTime::now()).unwrap();
+    };
+    touch();
+    assert_eq!(desk.index(&image)["id"], row["id"]);
+    assert_eq!(not_compared(&desk.case), Vec::<String>::new());
+    desk.read(&row).unwrap();
+    touch();
+    desk.index(&image);
+    assert_eq!(not_compared(&desk.case), Vec::<String>::new());
+    let copy = desk.image("copy.img", &card(&video));
+    assert_eq!(desk.index(&copy)["id"], row["id"]);
+    assert_eq!(not_compared(&desk.case), Vec::<String>::new());
+    assert_eq!(rehashed(&desk, &row), "match");
 }
 
 #[test]
@@ -412,6 +480,8 @@ fn a_copy_over_an_image_is_seen_without_a_time_of_change() {
     if let (Ok(before), Ok(after)) = (before.created(), after.created()) {
         assert_eq!(before, after);
     }
+    // What is only shown does not read the image again.
+    assert_eq!(known_image_stamp(&image).as_ref(), Some(&stamp));
     assert_ne!(image_stamp(&image), Some(stamp));
     assert!(desk.batch(&image).unwrap_err().contains("inspect it again"));
     let second = desk.index(&image);

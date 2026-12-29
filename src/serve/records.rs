@@ -727,7 +727,7 @@ fn review_media(case_dir: &Path, index: Option<&serde_json::Value>) -> ReviewMed
         .collect();
     let read_outs = crate::read_out::ReadOuts::load(case_dir);
     for stem in cached_thumb_stems(case_dir).iter() {
-        if read_outs.unconfirmed(stem) {
+        if read_outs.foreign(stem) {
             continue;
         }
         if let Some(row) = by_id.get(stem.as_str())

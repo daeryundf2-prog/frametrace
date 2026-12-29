@@ -921,7 +921,7 @@ function techniqueRows() {{
     kind: listedIn(video) ? "이미지 속 영상" : "원본 (논리 파일)",
     indexed: true,
     unconfirmed: video.unconfirmed,
-    how: listedIn(video) ? `이미지의 파일 목록 — ${{video.listed_source.card_path || "-"}} @ ${{listedIn(video)}}${{video.read_out || video.unconfirmed ? "" : " · 아직 꺼내지 않음"}}` : "논리 파일 스캔 — 확장자·매직바이트 판별 후 색인",
+    how: listedIn(video) ? `이미지의 파일 목록 — ${{video.listed_source.card_path || video.relative_path || "-"}} @ ${{listedIn(video)}}${{video.read_out || video.unconfirmed ? "" : " · 아직 꺼내지 않음"}}` : "논리 파일 스캔 — 확장자·매직바이트 판별 후 색인",
     parser: `${{video.source_profile?.vendor || "-"}} / ${{video.source_profile?.parser || "-"}} (${{video.source_profile?.confidence || "-"}})`,
     where: video.source_path || video.relative_path || "-",
     when: video.modified_unix,
@@ -1144,7 +1144,7 @@ joinLog.forEach(item => chainEvents.push({{
   log: "join"
 }}));
 filesystemLog.forEach(item => chainEvents.push({{
-  ts: item.recovered_unix ?? item.inspected_unix ?? item.scanned_unix ?? item.repaired_unix ?? item.identified_unix,
+  ts: item.recovered_unix ?? item.inspected_unix ?? item.scanned_unix ?? item.repaired_unix ?? item.identified_unix ?? item.confirmed_unix ?? item.set_aside_unix,
   name: item.event || "filesystem",
   detail: `inode ${{item.inode ?? "-"}} @ ${{item.partition_offset ?? "-"}} → ${{item.output_path || item.summary_path || `${{item.entry_count ?? "-"}} entries`}}`,
   chain: item.entry_sha256 || "-",

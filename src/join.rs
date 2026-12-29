@@ -1928,9 +1928,9 @@ pub fn plan_with_tools(
         // non-Unicode name resolves to its own file, not to the lossy
         // display spelling.
         let raw_path = crate::model::record_os_path(row).unwrap_or_default();
-        if read_outs.unconfirmed(id) {
+        if read_outs.foreign(id) {
             inputs.push(not_indexed(
-                "이 자리의 파일이 색인된 이미지에서 꺼낸 것인지 확인되지 않았습니다",
+                "이 자리의 파일은 색인된 이미지에서 꺼낸 영상이 아닙니다",
             ));
             continue;
         }
