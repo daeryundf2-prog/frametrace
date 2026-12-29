@@ -654,7 +654,10 @@ fn mark_conflicts_page_at(
     limit: usize,
     after: Option<u64>,
 ) -> String {
-    let case_dir = state_lock(state).case_dir.clone();
+    let (case_dir, binding) = {
+        let guard = state_lock(state);
+        (guard.case_dir.clone(), guard.case_binding())
+    };
     let open = match case_dir.as_deref().map(open_queue_conflicts).transpose() {
         Ok(open) => open.unwrap_or_default(),
         Err(err) => return api_err(&err),
@@ -699,7 +702,7 @@ fn mark_conflicts_page_at(
         "after": after,
         "next_offset": (end < total).then_some(end),
         "next_after": next_after,
-        "conflicts": conflicts,
+        "caseBinding":binding, "conflicts": conflicts,
     })
     .to_string()
 }
@@ -715,12 +718,18 @@ const MARKS_PENDING_READ_CAP: u64 = 64 * 1024 * 1024;
 /// that could not be read or parsed are listed in `unreadable` (never
 /// skipped silently).
 pub(crate) fn api_marks_pending(request: &Request, state: &SharedState) -> String {
-    let case_dir = state_lock(state).case_dir.clone();
+    let (case_dir, binding) = {
+        let guard = state_lock(state);
+        (guard.case_dir.clone(), guard.case_binding())
+    };
     let Some(case_dir) = case_dir else {
         return api_err("열린 케이스가 없습니다.");
     };
     let (offset, limit) = page_params(&request.query);
-    marks_pending_json_at(&case_dir, offset, limit, pending_page_after(&request.query)).to_string()
+    let mut body =
+        marks_pending_json_at(&case_dir, offset, limit, pending_page_after(&request.query));
+    body["caseBinding"] = binding.into();
+    body.to_string()
 }
 
 /// R6-S2: a `/api/marks-pending` cursor — the position `(file_seq,

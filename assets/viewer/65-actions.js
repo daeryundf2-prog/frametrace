@@ -330,6 +330,8 @@ async function viewerPost(url, body, opts = {}) {
   }
   let data = null;
   try { data = await res.json(); } catch { data = null; }
+  if (ftSignal.aborted || (body.caseBinding && (body.caseBinding !== DATA.caseBinding ||
+      (data?.caseBinding && data.caseBinding !== body.caseBinding)))) return { ok: false, error: "케이스가 바뀌었습니다. 다시 불러오십시오." };
   return data && typeof data === "object" ? data : { ok: false, error: `HTTP ${res.status}` };
 }
 

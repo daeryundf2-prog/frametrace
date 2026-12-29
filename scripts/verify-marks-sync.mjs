@@ -665,9 +665,13 @@ try {
       base_revisions: Object.fromEntries(ids.map((id) => [id, 0])), marks: ids.map((id) => ({ id, status: 'reviewed', marked_unix: 1, note: '', examiner: 'q', tags: [], range: { in: null, out: null } })), tags: [], deleted_ids: [] }));
     writeFileSync(bad, '{"schema_version":2,"marks":[{"id":"vid_qbroken"'); // cut short: unreadable
     try {
-      const fnSrc = viewerBundleJs(root).match(/^async function readPagedList\([^]*?^}/m)[0];
+      const bundle = viewerBundleJs(root);
+      const fnSrc = bundle.match(/^function sameViewerCase\([^]*?^}/m)[0] + '\n' +
+        bundle.match(/^async function readPagedList\([^]*?^}/m)[0];
       const queries = [];
-      const ctx = { get: async (path) => { queries.push(path); return srv.getJson(path); } };
+      const { caseBinding } = await srv.getJson('/api/status');
+      check('⑯ pending pages belong to the open case', !!caseBinding);
+      const ctx = { DATA: { caseBinding }, get: async (path) => { queries.push(path); return srv.getJson(path); } };
       const list = await runInNewContext(fnSrc + '\nvar CONFLICT_PAGE = 500, CONFLICT_PAGES_MAX = 2000;\nreadPagedList(get, "/api/marks-pending", (d) => Array.isArray(d.entries) ? d.entries : null);', ctx);
       const got = new Set((list || []).map((e) => e && e.id).filter((id) => id && id.startsWith('vid_qpage_')));
       const unread = (list && list.unreadable) || [];

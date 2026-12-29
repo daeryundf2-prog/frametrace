@@ -23,6 +23,7 @@ This first implementation is the local core prototype:
 ## Reviewing and handing over existing cases
 
 - Folder downloads keep occupied filenames and add a numbered suffix. A failed directory lookup stops that copy unless the browser reports that the name is unused.
+- After switching cases, reload any older viewer before exporting, joining or requesting media. A failed annotation refresh retains the pending review until the same case can be read.
 
 ## Tech Stack Direction
 

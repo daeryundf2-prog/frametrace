@@ -602,7 +602,10 @@ try {
     // F4: a failed join-check request or a plan without unknown_junctions fails.
     let plan = null;
     let planErr = '';
-    try { plan = await backend.srv.postJson('/api/join-check', { ids: backend.notime, tolerance: 1 }); } catch (err) { planErr = String(err && err.message || err); }
+    try {
+      const { caseBinding } = await backend.srv.getJson('/api/status');
+      plan = await backend.srv.postJson('/api/join-check', { caseBinding, ids: backend.notime, tolerance: 1 });
+    } catch (err) { planErr = String(err && err.message || err); }
     const totals = plan && plan.plan && plan.plan.totals;
     check('server plan counts unknown_junctions for a filename-order join', !!totals && 'unknown_junctions' in totals && Number(totals.unknown_junctions) > 0, planErr || JSON.stringify(totals || plan));
   }

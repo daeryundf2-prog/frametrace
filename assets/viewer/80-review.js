@@ -930,7 +930,7 @@ document.getElementById("btnTelemetry").addEventListener("click", async (ev) => 
   const record = selectedRecord();
   if (!record) return;
   await withBusy(ev.currentTarget, async () => {
-    const data = await viewerPost("/api/telemetry", { id: record.id, path: record.path || "" });
+    const data = await viewerPost("/api/telemetry", { caseBinding: DATA.caseBinding, id: record.id, path: record.path || "" });
     if (data.ok && data.report) {
       record.telemetry = data.report;
       if (DATA.telemetry) DATA.telemetry[String(record.id).replace(/[:\\\/]/g, "_")] = data.report;
@@ -949,7 +949,7 @@ document.getElementById("btnRepair").addEventListener("click", async (ev) => {
   const record = selectedRecord();
   if (!record || !record.path) { toast(t("toast.repairNoFile")); return; }
   await withBusy(ev.currentTarget, async () => {
-    const data = await viewerPost("/api/repair-video", { id: record.id, path: record.path });
+    const data = await viewerPost("/api/repair-video", { caseBinding: DATA.caseBinding, id: record.id, path: record.path });
     if (!data.ok || !data.entry) {
       toast(tf("toast.repairFail", { err: data.error || "" }));
       return;
@@ -1079,7 +1079,7 @@ document.getElementById("btnSetOut").addEventListener("click", () => setRangePoi
 // fallback when the selected record's container can't decode in-browser.
 // Returns the proxy path on success; throws with the server error text.
 async function requestReviewProxy(record) {
-  const data = await viewerPost("/api/proxy", { id: record.id, path: record.path || "" });
+  const data = await viewerPost("/api/proxy", { caseBinding: DATA.caseBinding, id: record.id, path: record.path || "" });
   if (!data.ok) throw new Error(data.error || "proxy failed");
   state.proxies[record.id] = data.path;
   record.proxyPath = data.path;
@@ -1487,7 +1487,7 @@ function joinDialogContent(plan) {
 async function postJoinJson(url, body) {
   let data;
   try {
-    data = await viewerPost(url, body);
+    data = await viewerPost(url, { ...body, caseBinding: DATA.caseBinding });
   } catch (err) {
     if (err && err.ftAuth) throw err;
     throw new Error(t("toast.clipOffline"));
