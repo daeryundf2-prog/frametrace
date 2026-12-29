@@ -418,7 +418,8 @@ fn telemetry_streams(path: &Path) -> Result<(Vec<u32>, Vec<u32>), String> {
                 .unwrap_or("");
             if codec_name == "camm" || tag == "camm" {
                 camm.push(idx);
-            } else if codec_type == "data" || codec_type == "other" {
+            } else if (codec_type == "data" || codec_type == "other") && tag != "tmcd" {
+                // `tmcd` is QuickTime's timecode track, one frame number.
                 nmea.push(idx);
             }
         }
@@ -594,6 +595,7 @@ fn extract_camm_stream(
                 };
                 let mut data = BufReader::new(data);
                 let mut prefix = [0; CAMM_CASE6_LEN];
+                let mut ended = false;
                 for line in BufReader::new(sizes).lines() {
                     let line = line.map_err(|e| e.to_string())?;
                     if line.trim().is_empty() {
@@ -607,14 +609,26 @@ fn extract_camm_stream(
                         .parse::<u64>()
                         .map_err(|e| e.to_string())?;
                     let keep = size.min(prefix.len() as u64) as usize;
-                    data.read_exact(&mut prefix[..keep])
-                        .map_err(|e| e.to_string())?;
-                    let tail = size - keep as u64;
-                    if std::io::copy(&mut data.by_ref().take(tail), &mut std::io::sink())
-                        .map_err(|e| e.to_string())?
-                        != tail
-                    {
-                        return Err("incomplete CAMM packet".into());
+                    // The payload may end before the packet table does (a
+                    // cut-off recording): what was read stays read, and the
+                    // sizes are drained so ffprobe can finish.
+                    if ended {
+                        continue;
+                    }
+                    let whole = match data.read_exact(&mut prefix[..keep]) {
+                        Ok(()) => {
+                            let tail = size - keep as u64;
+                            std::io::copy(&mut data.by_ref().take(tail), &mut std::io::sink())
+                                .map_err(|e| e.to_string())?
+                                == tail
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    if !whole {
+                        stats.unknown_packets += 1;
+                        ended = true;
+                        continue;
                     }
                     parse_camm_dump(&prefix[..keep], &[keep], points, &mut stats);
                 }
@@ -652,6 +666,7 @@ fn parse_camm_dump(dump: &[u8], sizes: &[usize], points: &mut PointSink, stats: 
 pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
     let mut unparsed = Vec::new();
     let (stream_indexes, camm_indexes) = telemetry_streams(path).unwrap_or_else(|e| {
+        let e = e.lines().next().unwrap_or_default();
         unparsed.push(format!("NMEA/CAMM stream inspection failed: {e}"));
         Default::default()
     });
