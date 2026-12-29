@@ -200,9 +200,18 @@ impl DavFrameSummary {
 /// an error — a DAV whose frames cannot all be walked must not be logged
 /// as "0 frames" or as a partial count.
 pub fn summarize_frames(path: &Path) -> Result<DavFrameSummary, String> {
+    let (summary, error) = inspect_channels(path)?;
+    error.map_or(Ok(summary), Err)
+}
+
+/// Retain channel evidence even when no complete count can be certified.
+pub(crate) fn inspect_channels(path: &Path) -> Result<(DavFrameSummary, Option<String>), String> {
     let mut summary = DavFrameSummary::default();
     for frame in frames(path)? {
-        let frame = frame?;
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(error) => return Ok((summary, Some(error))),
+        };
         if is_video_frame(frame.stream_type) {
             *summary
                 .video_frames_by_channel
@@ -213,7 +222,7 @@ pub fn summarize_frames(path: &Path) -> Result<DavFrameSummary, String> {
             summary.audio_frames += 1;
         }
     }
-    Ok(summary)
+    Ok((summary, None))
 }
 
 impl DavFrames {
@@ -222,8 +231,14 @@ impl DavFrames {
         let file = &mut self.file;
         loop {
             let pos = self.pos;
-            if pos + 20 > file_len {
+            if pos == file_len {
                 return Ok(None);
+            }
+            if pos + 20 > file_len {
+                return Err(format!(
+                    "incomplete DAV header at offset {pos}: {} bytes left",
+                    file_len.saturating_sub(pos)
+                ));
             }
             match Self::read_frame(file, file_len, pos)? {
                 FrameStep::End => return Ok(None),
@@ -336,14 +351,7 @@ fn is_video_frame(stream_type: u8) -> bool {
 /// Video channels seen by a streaming walk that stops at the first frame
 /// error: what a decoder fed the whole file would mix.
 fn video_channels_seen(path: &Path) -> Result<BTreeMap<u16, u64>, String> {
-    let mut channels = BTreeMap::new();
-    for frame in frames(path)? {
-        let Ok(frame) = frame else { break };
-        if is_video_frame(frame.stream_type) {
-            *channels.entry(frame.channel).or_insert(0u64) += 1;
-        }
-    }
-    Ok(channels)
+    Ok(inspect_channels(path)?.0.video_frames_by_channel)
 }
 
 /// `channel 0: 10 frames, channel 1: 10 frames`.
@@ -861,6 +869,14 @@ mod tests {
         assert_eq!(summary.audio_frames, 1);
         assert_eq!(summary.channels_json(), r#"{"1":1,"2":3}"#);
 
+        for n in [16, 20] {
+            let mut cut = bytes.clone();
+            cut.extend(&build_frame(STREAM_VIDEO_I, 3, b"F")[..n]);
+            std::fs::write(&path, cut).unwrap();
+            let (seen, error) = super::inspect_channels(&path).unwrap();
+            assert_eq!(seen, summary);
+            assert!(error.is_some());
+        }
         // Same file with a corrupted last footer: an error, never a count.
         let last = bytes.len() - 8;
         bytes[last] = 0xFF;

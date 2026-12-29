@@ -92,9 +92,15 @@ fn export_dav_with(
     // E10/R5-P4: the frame count is a side measurement. A frame walk that
     // fails is recorded as a warning with null counts (never as 0) — it
     // must not stop ffmpeg's own demuxer from exporting the recording.
-    let (summary, frame_count_error) = match crate::dav::summarize_frames(dav_file) {
-        Ok(summary) => (Some(summary), None),
-        Err(err) => {
+    let (summary, frame_count_error) = match crate::dav::inspect_channels(dav_file) {
+        Ok((summary, None)) => (Some(summary), None),
+        Ok((summary, Some(error))) if summary.video_frames_by_channel.len() > 1 => {
+            return Err(format!(
+                "damaged multi-camera DAV ({}): {error}",
+                crate::dav::describe_channels(&summary.video_frames_by_channel)
+            ));
+        }
+        Ok((_, Some(err))) | Err(err) => {
             eprintln!(
                 "warning: DAV frame count could not be verified ({err}); the export continues and the log records the counts as unknown"
             );

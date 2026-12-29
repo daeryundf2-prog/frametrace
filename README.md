@@ -29,6 +29,7 @@ This first implementation is the local core prototype:
 - Join approval covers the case and the bytes of each source. A changed source requires a new check. Both the movie and manifest must verify for reuse.
 - Rescanning keeps merge provenance, conflict history and earlier file versions in the case index.
 - If a previously unhashed recording changes modification time, its marks stay on the earlier version.
+- An incomplete DAV reports the channels already observed. A damaged multi-camera walk cannot fall back to an interleaved export.
 
 ## Tech Stack Direction
 
