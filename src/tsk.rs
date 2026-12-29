@@ -395,6 +395,7 @@ pub fn inspect_image(
         mmls_log_path: &mmls_log_path,
         fls_log_path: &fls_log_path,
         entries_jsonl_path: &entries_jsonl_path,
+        volume: crate::card_volume::summary_fields(case_dir, &image_path, partition_offset)?,
     });
     write_text(&summary_path, &summary)
         .map_err(|err| format!("failed to write filesystem inspection summary: {err}"))?;
@@ -827,6 +828,8 @@ pub(crate) struct InspectSummaryInput<'a> {
     pub mmls_log_path: &'a Path,
     pub fls_log_path: &'a Path,
     pub entries_jsonl_path: &'a Path,
+    /// `card_volume::summary_fields`.
+    pub volume: serde_json::Value,
 }
 
 pub(crate) fn inspect_summary_json(input: &InspectSummaryInput<'_>) -> String {
@@ -837,10 +840,12 @@ pub(crate) fn inspect_summary_json(input: &InspectSummaryInput<'_>) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\n  \"schema_version\": 1,\n  \"image_path\": \"{}\",\n  \"inspected_unix\": {},\n  \"partition_offset\": {},\n  \"partition_count\": {},\n  \"entry_count\": {},\n  \"deleted_count\": {},\n  \"video_candidate_count\": {},\n  \"fls_completed\": {},\n  \"warnings\": {},\n  \"mmls_log_path\": \"{}\",\n  \"fls_log_path\": \"{}\",\n  \"entries_jsonl_path\": \"{}\",\n  \"partitions\": [{}]\n}}\n",
+        "{{\n  \"schema_version\": 1,\n  \"image_path\": \"{}\",\n  \"inspected_unix\": {},\n  \"partition_offset\": {},\n  \"volume_key\": {},\n  \"unscoped_ids\": {},\n  \"partition_count\": {},\n  \"entry_count\": {},\n  \"deleted_count\": {},\n  \"video_candidate_count\": {},\n  \"fls_completed\": {},\n  \"warnings\": {},\n  \"mmls_log_path\": \"{}\",\n  \"fls_log_path\": \"{}\",\n  \"entries_jsonl_path\": \"{}\",\n  \"partitions\": [{}]\n}}\n",
         json_escape(&input.image_path.to_string_lossy()),
         input.inspected_unix,
         input.partition_offset,
+        input.volume["volume_key"],
+        input.volume["unscoped_ids"],
         input.partitions.len(),
         input.entries.len(),
         input.entries.iter().filter(|entry| entry.deleted).count(),

@@ -8,6 +8,7 @@
 //! [`ensure_materialized`] copies just that inode out with icat — the same
 //! audited, hashed recovery a bulk extraction runs.
 
+use crate::card_volume::{CardVolume, Inspection};
 use crate::selection::SelectionItem;
 use crate::tsk::{self, TskRecoverOptions};
 use std::collections::{HashMap, HashSet};
@@ -134,7 +135,10 @@ pub(crate) fn legacy_extracted_file(
 
 /// A listing is published by its inspection summary. Never guess from
 /// the newest file: the following run may still be writing its list.
-fn inspection_entries(summary_path: &Path, summary: &serde_json::Value) -> Option<PathBuf> {
+pub(crate) fn inspection_entries(
+    summary_path: &Path,
+    summary: &serde_json::Value,
+) -> Option<PathBuf> {
     let name = if let Some(path) = summary["entries_jsonl_path"].as_str() {
         path.rsplit(['/', '\\']).next()?.to_owned()
     } else {
@@ -167,57 +171,6 @@ fn published_listing(case_dir: &Path) -> Option<(PathBuf, serde_json::Value)> {
     let path = newest_in_filesystem_dir(case_dir, "tsk-inspection-", ".json")?;
     let summary = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
     Some((inspection_entries(&path, &summary)?, summary))
-}
-
-/// Whether the newest inspections of two image locations listed exactly the
-/// same files.
-pub(crate) fn same_listing(case_dir: &Path, a: &str, b: &str, offset: u64) -> bool {
-    let newest = |image: &str| {
-        let mut found: Vec<PathBuf> = fs::read_dir(case_dir.join("db/filesystem"))
-            .ok()?
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| {
-                        name.starts_with("tsk-inspection-") && name.ends_with(".json")
-                    })
-            })
-            .collect();
-        found.sort();
-        found.iter().rev().find_map(|path| {
-            let summary: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
-            (summary["image_path"] == image && summary["partition_offset"] == offset)
-                .then(|| fs::read_to_string(inspection_entries(path, &summary)?).ok())
-                .flatten()
-        })
-    };
-    // The tool's own lines: what we read out of one (`deleted`) may differ
-    // between the versions that wrote the two listings.
-    let lines = |text: String| -> Vec<String> {
-        text.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                serde_json::from_str::<serde_json::Value>(line)
-                    .ok()
-                    .and_then(|row| Some(row["raw_line"].as_str()?.to_string()))
-                    .unwrap_or_else(|| line.to_string())
-            })
-            .collect()
-    };
-    newest(a)
-        .map(lines)
-        .zip(newest(b).map(lines))
-        .is_some_and(|(a, b)| !a.is_empty() && a == b)
-}
-
-/// The image listed at `from` is no longer there, and `to` lists exactly
-/// the same files: the examiner's copy moved (another drive letter).
-fn image_moved(case_dir: &Path, from: &str, to: &Path, offset: u64) -> bool {
-    matches!(Path::new(from).try_exists(), Ok(false))
-        && same_listing(case_dir, from, &to.to_string_lossy(), offset)
 }
 
 #[derive(Default)]
@@ -270,170 +223,6 @@ pub(crate) fn checked_listing(case_dir: &Path) -> Result<Option<CheckedListing>,
     }))
 }
 
-/// One inspected volume. Storage paths never determine card identity.
-/// Keep the first spelling of a confirmed move for existing selectors.
-pub(crate) struct CardSource {
-    pub image: String,
-    pub offset: u64,
-    previous: HashSet<String>,
-    scope: Option<String>,
-    legacy_ids: HashMap<String, String>,
-}
-
-impl CardSource {
-    pub(crate) fn load(case: &Path, image: &Path, offset: u64) -> Result<Self, String> {
-        let image = crate::util::canonicalize_display(image).unwrap_or_else(|_| image.to_owned());
-        let image = crate::scan::source_key(&image);
-        let mut previous = HashSet::new();
-        let mut checked = HashSet::new();
-        let mut first = None;
-        let mut original = image.clone();
-        for (index, path) in inspection_history(case)?.into_iter().enumerate() {
-            let Some(row) = crate::util::read_to_string(&path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            else {
-                continue;
-            };
-            if row["partition_offset"] != offset {
-                continue;
-            }
-            let Some(from) = row["image_path"].as_str() else {
-                continue;
-            };
-            if index == 0 {
-                first = Some(from.to_owned());
-            }
-            if from != image
-                && checked.insert(from.to_owned())
-                && image_moved(case, from, Path::new(&image), offset)
-            {
-                if previous.is_empty() {
-                    original = from.to_owned();
-                }
-                previous.insert(from.to_owned());
-            }
-        }
-        if previous.len() > 1 {
-            eprintln!(
-                "warning: multiple missing images match {image}, keeping their reservations separate"
-            );
-            previous.clear();
-            original = image.clone();
-        }
-        let scope = (first.as_ref() != Some(&original)).then(|| Self::key(&original, offset));
-        Ok(Self {
-            image,
-            offset,
-            previous,
-            scope,
-            legacy_ids: HashMap::new(),
-        })
-    }
-
-    fn proven_output(
-        &self,
-        path: &Path,
-        inode: &str,
-        proofs: &HashMap<PathBuf, Vec<crate::cli::handlers::forensic::InodeOutputRecord>>,
-    ) -> bool {
-        std::iter::once(&self.image)
-            .chain(&self.previous)
-            .any(|image| {
-                crate::cli::handlers::forensic::proven_own_output_in(
-                    path,
-                    image,
-                    self.offset,
-                    inode,
-                    proofs,
-                )
-            })
-    }
-
-    // Return the exact list that was checked. A concurrent inspection
-    // must not swap a different card's entries into this batch.
-    pub(crate) fn entries(&self, case: &Path) -> Result<PathBuf, String> {
-        let (path, row) = published_listing(case).ok_or(
-            "no filesystem inspection entries found; run inspect-image or inspect-e01 --filesystem first"
-        )?;
-        if row["image_path"] != self.image || row["partition_offset"] != self.offset {
-            return Err(
-                "latest inspection does not match the requested image and partition".into(),
-            );
-        }
-        Ok(path)
-    }
-
-    fn key(image: &str, offset: u64) -> String {
-        crate::sha256::digest_bytes(serde_json::json!([image, offset]).to_string().as_bytes())
-    }
-
-    pub(crate) fn matches(&self, image: &str, offset: u64) -> bool {
-        offset == self.offset && (image == self.image || self.previous.contains(image))
-    }
-
-    /// A previous scan could append its own volume token after the inode.
-    /// Only a stored candidate of this volume can bind such a selector.
-    pub(crate) fn bind_previous(&mut self, rows: &[crate::recovery_scan::RecoveryCandidate]) {
-        for row in rows {
-            if row.source == "deleted-entry"
-                && self.matches(&row.image_path, row.partition_offset)
-                && let Some(inode) = row.inode.as_ref()
-                && row
-                    .id
-                    .strip_prefix(&format!("fls:{inode}:"))
-                    .is_some_and(|s| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
-                self.legacy_ids.insert(inode.clone(), row.id.clone());
-            }
-        }
-    }
-
-    pub(crate) fn record_id(&self, inode: &str) -> String {
-        if let Some(id) = self.legacy_ids.get(inode) {
-            return id.clone();
-        }
-        match &self.scope {
-            None => format!("fls:{inode}"),
-            Some(key) => format!("fls:{key}:{inode}"),
-        }
-    }
-
-    /// Bare inodes and legacy fls:<inode> refer to the explicitly supplied
-    /// image. Never pass a scope (or a malformed selector) through to icat.
-    pub(crate) fn inode<'a>(&self, selector: &'a str) -> Result<&'a str, String> {
-        let raw = selector.trim();
-        let value = raw.strip_prefix("fls:").unwrap_or(raw);
-        if let Some((inode, _)) = value.split_once(':')
-            && self.legacy_ids.get(inode).is_some_and(|id| id == raw)
-        {
-            return Ok(inode);
-        }
-        let inode = match value.split_once(':') {
-            Some((key, inode))
-                if raw.starts_with("fls:")
-                    && (key == Self::key(&self.image, self.offset)
-                        || self
-                            .previous
-                            .iter()
-                            .any(|path| key == Self::key(path, self.offset))) =>
-            {
-                inode
-            }
-            Some(_) => {
-                return Err(format!(
-                    "selector {selector} does not match the image and partition"
-                ));
-            }
-            None => value,
-        };
-        if inode.is_empty() || inode.contains(':') {
-            return Err(format!("invalid inode selector: {selector}"));
-        }
-        Ok(inode)
-    }
-}
-
 pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
     let Some(CheckedListing {
         mut text,
@@ -449,7 +238,7 @@ pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
         );
     }
     text.push('\n');
-    let mut source = CardSource::load(
+    let volume = CardVolume::load(
         case_dir,
         Path::new(
             summary["image_path"]
@@ -459,15 +248,15 @@ pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
         summary["partition_offset"]
             .as_u64()
             .ok_or("missing partition offset")?,
+        summary["volume_key"].as_str().map(str::to_owned),
     )?;
-    source.bind_previous(&crate::recovery_scan::readable_candidates(case_dir).0);
     let mut listed = String::with_capacity(text.len());
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let mut row: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
         if row["deleted"] == true
             && let Some(inode) = row["inode"].as_str().filter(|s| !s.is_empty())
         {
-            row["record_id"] = source.record_id(inode).into();
+            row["record_id"] = volume.record_id(inode).into();
             listed.push_str(&row.to_string());
         } else {
             listed.push_str(line);
@@ -475,8 +264,7 @@ pub(crate) fn viewer_listing(case_dir: &Path) -> Result<String, String> {
         listed.push('\n');
     }
     let mut text = listed;
-    let source_key = source.scope;
-    text.push_str(&serde_json::json!({"kind":"listing-origin","source_key":source_key,"image_path":summary["image_path"],"partition_offset":summary["partition_offset"]}).to_string());
+    text.push_str(&serde_json::json!({"kind":"listing-origin","source_key":volume.scope,"image_path":summary["image_path"],"image_paths":volume.images(),"partition_offset":summary["partition_offset"]}).to_string());
     Ok(text)
 }
 
@@ -635,9 +423,10 @@ pub struct ListedFile {
 }
 
 impl ListedFile {
-    pub(crate) fn origin(&self, image: &Path, offset: u64) -> serde_json::Value {
-        let mut origin = listed_origin(image, offset, &self.inode);
+    pub(crate) fn origin(&self, listing: &AllocatedListing) -> serde_json::Value {
+        let mut origin = listed_origin(&listing.image_path, listing.partition_offset, &self.inode);
         origin["card_path"] = self.card_path.as_str().into();
+        origin["volume_key"] = listing.volume_key.clone().into();
         origin
     }
 }
@@ -646,6 +435,7 @@ impl ListedFile {
 pub struct AllocatedListing {
     pub image_path: PathBuf,
     pub partition_offset: u64,
+    pub volume_key: Option<String>,
     pub files: Vec<ListedFile>,
 }
 
@@ -654,72 +444,58 @@ pub(crate) fn listed_origin(image: &Path, offset: u64, inode: &str) -> serde_jso
     serde_json::json!({"image_path":crate::scan::source_key(&image),"partition_offset":offset,"inode":inode})
 }
 
-/// Earlier indexes only reserved a path. Recover its original owner from
-/// the first published listing which planned that path, before consulting
-/// the current listing (which may be a different card).
-fn inspection_history(case_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut paths = Vec::new();
-    let entries = match fs::read_dir(case_dir.join("db/filesystem")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
-        other => other.map_err(|e| e.to_string())?,
-    };
-    for entry in entries {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.starts_with("tsk-inspection-") && s.ends_with(".json"))
-        {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    Ok(paths)
-}
-
+/// Rows of older versions only reserved a path; the last listing that
+/// planned it with the row's size wrote the row. `missing`: path key → size.
 fn legacy_reservations(
-    case_dir: &Path,
+    history: &[Inspection],
     root: &Path,
-    current: &Path,
-    mut missing: std::collections::HashSet<String>,
+    mut missing: HashMap<String, u64>,
     owners: &mut HashMap<String, serde_json::Value>,
-) -> Result<(), String> {
-    if missing.is_empty() {
-        return Ok(());
-    }
-    for path in inspection_history(case_dir)? {
-        if path == current || missing.is_empty() {
-            continue;
-        }
-        // An unreadable old inspection proves no owner; it must not stop
-        // the current one from being listed or played.
-        let Some(summary) = crate::util::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        else {
-            continue;
-        };
-        let (Some(image), Some(offset), Some(listing)) = (
-            summary["image_path"].as_str(),
-            summary["partition_offset"].as_u64(),
-            inspection_entries(&path, &summary),
-        ) else {
-            continue;
-        };
-        let Ok(entries) = read_entries(&listing, Listed::Allocated) else {
-            continue;
-        };
-        let items: Vec<_> = entries.into_iter().map(|entry| entry.item).collect();
-        for (item, target) in items.iter().zip(plan_extract_targets(&items, true)) {
-            if let Some(target) = target {
-                let key = path_key(&root.join(target));
-                if missing.remove(&key) {
-                    owners.insert(key, listed_origin(Path::new(image), offset, &item.selector));
-                }
+) {
+    for exact in [true, false] {
+        for seen in history.iter().rev() {
+            if missing.is_empty() {
+                return;
+            }
+            let Some(entries) = seen
+                .listing
+                .as_ref()
+                .and_then(|path| read_entries(path, Listed::Allocated).ok())
+            else {
+                continue;
+            };
+            let (items, sizes): (Vec<_>, Vec<_>) = entries
+                .into_iter()
+                .map(|entry| (entry.item, entry.size_bytes.unwrap_or(0)))
+                .unzip();
+            for ((item, size), target) in items
+                .iter()
+                .zip(sizes)
+                .zip(plan_extract_targets(&items, true))
+            {
+                let Some(target) = target else { continue };
+                // The second name is for a path another card's file had.
+                let inode = crate::util::sanitize_filename(&item.selector);
+                let tagged = crate::cli::handlers::forensic::with_name_suffix(
+                    &target,
+                    &format!("__ino{inode}"),
+                );
+                let Some(key) = [target, tagged].iter().find_map(|name| {
+                    let key = path_key(&root.join(name));
+                    let indexed = missing.get(&key)?;
+                    (!exact || *indexed == size).then_some(key)
+                }) else {
+                    continue;
+                };
+                missing.remove(&key);
+                let mut owner =
+                    crate::card_volume::owner(&seen.image, seen.offset, seen.key.as_deref());
+                owner["inode"] = item.selector.as_str().into();
+                owner["card_path"] = item.notes.clone().into();
+                owners.insert(key, owner);
             }
         }
     }
-    Ok(())
 }
 
 /// The newest inspection's live videos with their planned paths (the same
@@ -753,8 +529,9 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
         .ok_or_else(|| format!("{} names no partition_offset", summary_path.display()))?;
     let entries = read_entries(&entries_path, Listed::Allocated)?;
     let items: Vec<SelectionItem> = entries.iter().map(|entry| entry.item.clone()).collect();
-    let source = CardSource::load(case_dir, &image_path, partition_offset)?;
-    let targets = extraction_plan(case_dir, &source, &items, true)?;
+    let volume_key = summary["volume_key"].as_str().map(str::to_owned);
+    let volume = CardVolume::load(case_dir, &image_path, partition_offset, volume_key.clone())?;
+    let targets = extraction_plan(case_dir, &volume, &items, true)?;
     let files = entries
         .into_iter()
         .zip(targets)
@@ -770,6 +547,7 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
     Ok(Some(AllocatedListing {
         image_path,
         partition_offset,
+        volume_key,
         files,
     }))
 }
@@ -785,7 +563,7 @@ pub(crate) struct Extraction {
 /// all reservations, including paths that have never been materialized.
 pub(crate) fn extraction_plan(
     case: &Path,
-    source: &CardSource,
+    volume: &CardVolume,
     items: &[SelectionItem],
     all: bool,
 ) -> Result<Vec<Option<Extraction>>, String> {
@@ -797,7 +575,7 @@ pub(crate) fn extraction_plan(
     }
     let root = extracted_root(&crate::util::canonicalize_display(case).map_err(|e| e.to_string())?);
     let mut reservations = HashMap::new();
-    let mut missing = HashSet::new();
+    let mut missing = HashMap::new();
     let mut paths = Vec::new();
     for row in crate::scan::index_values(case)?.0 {
         let Some(path) = crate::model::record_os_path(&row) else {
@@ -820,23 +598,30 @@ pub(crate) fn extraction_plan(
         if let Some(owner) = row.get("listed_source") {
             reservations.insert(key.clone(), owner.clone());
         } else if row["modified_unix"].is_null() {
-            missing.insert(key.clone());
+            missing.insert(key.clone(), row["size_bytes"].as_u64().unwrap_or(0));
         }
         paths.push((key, relative.to_owned()));
     }
-    let current = newest_in_filesystem_dir(case, "tsk-inspection-", ".json").unwrap_or_default();
-    legacy_reservations(case, &root, &current, missing, &mut reservations)?;
+    if !missing.is_empty() {
+        legacy_reservations(
+            &crate::card_volume::history(case)?,
+            &root,
+            missing,
+            &mut reservations,
+        );
+    }
+    // By inode, and by card path for a listing of another reader.
     let mut owned = HashMap::new();
     for (key, relative) in paths {
         if let Some(owner) = reservations.get(&key)
-            && let (Some(image), Some(offset), Some(inode)) = (
-                owner["image_path"].as_str(),
-                owner["partition_offset"].as_u64(),
-                owner["inode"].as_str(),
-            )
-            && source.matches(image, offset)
+            && volume.owns(owner)
         {
-            owned.insert(inode.to_owned(), relative);
+            if let Some(name) = owner["card_path"].as_str().filter(|name| !name.is_empty()) {
+                owned.insert(("path", name.to_owned()), relative.clone());
+            }
+            if let Some(inode) = owner["inode"].as_str() {
+                owned.insert(("inode", inode.to_owned()), relative);
+            }
         }
     }
     let mut proofs = None;
@@ -844,7 +629,10 @@ pub(crate) fn extraction_plan(
     for ((item, target), slot) in items.iter().zip(targets).zip(&mut plan) {
         let Some(mut base) = target else { continue };
         let inode = item.selector.as_str();
-        let reserved = owned.get(inode);
+        let reserved = owned.get(&("inode", inode.to_owned())).or_else(|| {
+            let name = item.notes.clone()?;
+            owned.get(&("path", name))
+        });
         let available = |path: &Path| {
             let key = path_key(path);
             !claimed.contains(&key)
@@ -854,7 +642,7 @@ pub(crate) fn extraction_plan(
         if let Some(path) = reserved {
             base = path.clone();
         } else if !available(&root.join(&base)) {
-            let origin = listed_origin(Path::new(&source.image), source.offset, inode);
+            let origin = listed_origin(Path::new(&volume.images()[0]), volume.offset, inode);
             let tag = crate::sha256::digest_bytes(origin.to_string().as_bytes());
             base = with_name_tag(&base, &format!("__src{}", &tag[..16]));
         }
@@ -866,7 +654,17 @@ pub(crate) fn extraction_plan(
             |candidate| {
                 let records =
                     proofs.get_or_insert_with(|| forensic::inode_output_records_by_path(case));
-                source.proven_output(candidate, inode, records)
+                match forensic::last_output_record(candidate, records) {
+                    Some(record) => {
+                        record.partition_offset == volume.offset
+                            && volume.has_image(&record.image_path)
+                            && (record.inode == inode || reserved == Some(&base))
+                            && fs::metadata(candidate)
+                                .is_ok_and(|meta| meta.len() == record.size_bytes)
+                    }
+                    // No record either way: the index still names this file.
+                    None => reserved.is_some_and(|own| root.join(own) == candidate),
+                }
             },
         )?;
         let existing = matches!(choice, OutputChoice::Same(_));
@@ -885,38 +683,50 @@ pub(crate) fn extraction_plan(
     Ok(plan)
 }
 
-// Earlier batches could have written a second card at a stale first
-// card's path. Existence alone is not an extraction receipt.
-fn verify_extraction(case: &Path, path: &Path, wanted: &str) -> Result<(), String> {
-    let (rows, _) = crate::scan::index_values(case)?;
-    let Some(owner) = rows
-        .iter()
-        .find(|row| {
-            crate::model::record_os_path(row).is_some_and(|p| {
-                path_key(&crate::util::strip_windows_extended_prefix(&p)) == wanted
-            })
-        })
-        .and_then(|row| row.get("listed_source"))
-    else {
+/// A batch of an earlier version could write one card's file at the path
+/// another card's record holds: refuse that file under that record. A file
+/// without an extraction record is not refused for it.
+fn refuse_foreign_extraction(case: &Path, path: &Path, wanted: &str) -> Result<(), String> {
+    // Playback asks for every byte range; a file is checked once.
+    static CHECKED: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let checked = || CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    let stamp = crate::media_receipt::stamp(path);
+    if stamp.is_some() && checked().get(path) == stamp.as_ref() {
         return Ok(());
-    };
-    let image = owner["image_path"]
-        .as_str()
-        .ok_or("missing extraction image")?;
-    let offset = owner["partition_offset"]
-        .as_u64()
-        .ok_or("missing extraction partition")?;
-    let inode = owner["inode"].as_str().ok_or("missing extraction inode")?;
-    let source = CardSource::load(case, Path::new(image), offset)?;
-    let proofs = crate::cli::handlers::forensic::inode_output_records_by_path(case);
-    if source.proven_output(path, inode, &proofs) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{}: extraction source unverified for inode {inode}",
-            path.display()
-        ))
     }
+    let (rows, _) = crate::scan::index_values(case)?;
+    let owner = rows.iter().find_map(|row| {
+        let row_path = crate::model::record_os_path(row)?;
+        (path_key(&crate::util::strip_windows_extended_prefix(&row_path)) == wanted)
+            .then(|| row.get("listed_source"))?
+    });
+    let records = crate::cli::handlers::forensic::inode_output_records_by_path(case);
+    if let Some(owner) = owner
+        && let Some(record) = crate::cli::handlers::forensic::last_output_record(path, &records)
+        && let (Some(image), Some(offset)) = (
+            owner["image_path"].as_str(),
+            owner["partition_offset"].as_u64(),
+        )
+        && !(record.partition_offset == offset
+            && CardVolume::load(
+                case,
+                Path::new(image),
+                offset,
+                owner["volume_key"].as_str().map(str::to_owned),
+            )?
+            .has_image(&record.image_path))
+    {
+        return Err(format!(
+            "{}: this file was extracted from another image ({}); inspect and index the record's own image again",
+            path.display(),
+            record.image_path
+        ));
+    }
+    if let Some(stamp) = stamp {
+        checked().insert(path.to_owned(), stamp);
+    }
+    Ok(())
 }
 
 /// Makes `path` exist when it is a live file this case listed but has not
@@ -949,7 +759,7 @@ pub fn ensure_materialized(case_dir: &Path, path: &Path) -> Result<bool, String>
         return Ok(path.is_file());
     }
     if path.is_file() {
-        verify_extraction(case_dir, path, &wanted)?;
+        refuse_foreign_extraction(case_dir, path, &wanted)?;
         return Ok(true);
     }
     let Some(listing) = allocated_listing(case_dir)? else {
@@ -971,7 +781,7 @@ pub fn ensure_materialized(case_dir: &Path, path: &Path) -> Result<bool, String>
         &inode_lock_key(listing.partition_offset, &file.inode),
     )?;
     if target.is_file() {
-        verify_extraction(case_dir, &target, &wanted)?;
+        refuse_foreign_extraction(case_dir, &target, &wanted)?;
         return Ok(true);
     }
     let context = tsk::RecoverContext::new(&listing.image_path, "icat")?;
@@ -990,7 +800,7 @@ pub fn ensure_materialized(case_dir: &Path, path: &Path) -> Result<bool, String>
     match tsk::recover_inode_in(case_dir, &context, &options, true) {
         Ok(_) => Ok(true),
         Err(err) if target.is_file() => {
-            verify_extraction(case_dir, &target, &wanted)?;
+            refuse_foreign_extraction(case_dir, &target, &wanted)?;
             eprintln!("warning: {err} (the file was read meanwhile)");
             Ok(true)
         }
@@ -1075,59 +885,70 @@ mod tests {
         let dir = case.join("db/filesystem");
         fs::create_dir_all(&dir).unwrap();
         let case = crate::util::canonicalize_display(&case).unwrap();
-        let a = case.join("a.img");
-        let b = case.join("b.img");
-        let moved = case.join("이동 (2).img");
-        fs::write(&a, b"a").unwrap();
-        fs::write(&b, b"b").unwrap();
-        let inspect = |run: u8, image: &Path| {
+        let (a, b) = (case.join("a.img"), case.join("b.img"));
+        fs::write(&a, vec![1; 4096]).unwrap();
+        fs::write(&b, vec![2; 4096]).unwrap();
+        // `prefix`: how a reader spells inodes.
+        let inspect = |run: u8, image: &Path, prefix: &str| {
+            let mut summary = crate::card_volume::summary_fields(&case, image, 0).unwrap();
+            summary["image_path"] = image.to_string_lossy().into();
+            summary["partition_offset"] = 0.into();
             fs::write(
                 dir.join(format!("tsk-inspection-{run}.json")),
-                serde_json::json!({"image_path":image,"partition_offset":0}).to_string(),
+                summary.to_string(),
             )
             .unwrap();
             fs::write(
                 dir.join(format!("tsk-files-{run}.jsonl")),
-                r#"{"inode":"4","path":"20260131_235959_NF.MP4","video_candidate":true}
-{"inode":"5","path":"gone.mp4","deleted":true,"video_candidate":true}"#,
+                [
+                    serde_json::json!({"inode":format!("{prefix}4"),"path":"20260131_235959_NF.MP4","video_candidate":true}).to_string(),
+                    serde_json::json!({"inode":"5","path":"gone.mp4","deleted":true,"video_candidate":true}).to_string(),
+                ]
+                .join("\n"),
             )
             .unwrap();
-            allocated_listing(&case).unwrap().unwrap().files.remove(0)
+            let mut listing = allocated_listing(&case).unwrap().unwrap();
+            let file = listing.files.remove(0);
+            let row = serde_json::json!({
+                "id": format!("vid_{run:06}"),
+                "listed_source": file.origin(&listing),
+                "source_path": extracted_root(&case).join(&file.relative)
+            });
+            (file.relative, row.to_string())
         };
-        let reserve = |file: &ListedFile, image: &Path, id: &str| {
-            serde_json::json!({
-            "id":id,"listed_source":file.origin(image,0),"source_path":extracted_root(&case).join(&file.relative)
-        }).to_string()
-        };
-        let first = inspect(1, &a);
-        let first_row = reserve(&first, &a, "vid_000001");
+        let volume = |image: &Path, offset| CardVolume::open(&case, image, offset).unwrap();
+        let (first, first_row) = inspect(1, &a, "");
         fs::write(case.join("db/videos.jsonl"), &first_row).unwrap();
-        let second = inspect(2, &b);
-        assert_ne!(first.relative, second.relative);
-        assert_eq!(first.card_path, second.card_path);
-        let source = CardSource::load(&case, &b, 0).unwrap();
-        let id = source.record_id("5");
+        assert_eq!(volume(&a, 0).record_id("5"), "fls:5");
+        // An equal listing is no proof: the other card was only detached.
+        let away = case.join("away.img");
+        fs::rename(&a, &away).unwrap();
+        let (second, second_row) = inspect(2, &b, "");
+        assert_ne!(first, second);
+        let id = volume(&b, 0).record_id("5");
+        assert_ne!(id, "fls:5");
         assert!(viewer_listing(&case).unwrap().contains(&id));
-        assert_eq!(source.inode(&id).unwrap(), "5");
-        assert_eq!(source.inode("fls:4").unwrap(), "4");
-        assert_eq!(source.inode("100-128-1").unwrap(), "100-128-1");
-        assert!(CardSource::load(&case, &a, 0).unwrap().inode(&id).is_err());
-        assert!(CardSource::load(&case, &b, 1).unwrap().inode(&id).is_err());
+        assert_eq!(volume(&b, 0).inode(&id).unwrap(), "5");
+        assert_eq!(volume(&b, 0).inode("fls:4").unwrap(), "4");
+        assert_eq!(volume(&b, 0).inode("100-128-1").unwrap(), "100-128-1");
+        assert!(volume(&away, 0).inode(&id).is_err());
+        assert!(volume(&b, 1).inode(&id).is_err());
         fs::write(
             case.join("db/videos.jsonl"),
-            format!("{first_row}\n{}", reserve(&second, &b, "vid_000002")),
+            format!("{first_row}\n{second_row}"),
         )
         .unwrap();
-        fs::rename(&b, &moved).unwrap();
-        assert_eq!(inspect(3, &moved).relative, second.relative);
-        assert_eq!(
-            CardSource::load(&case, &moved, 0).unwrap().record_id("5"),
-            id
-        );
-        fs::create_dir_all(extracted_root(&case)).unwrap();
-        let foreign = extracted_root(&case).join(first.relative);
-        fs::write(&foreign, b"b").unwrap();
-        assert!(ensure_materialized(&case, &foreign).is_err());
+        // Moved twice, then read by a tool that names inodes differently.
+        let (once, twice) = (case.join("이동 (2).img"), case.join("c.img"));
+        fs::rename(&b, &once).unwrap();
+        assert_eq!(inspect(3, &once, "").0, second);
+        fs::rename(&once, &twice).unwrap();
+        assert_eq!(inspect(4, &twice, "fat").0, second);
+        assert_eq!(volume(&twice, 0).record_id("5"), id);
+        // Another card saved over a known path is that other card.
+        fs::copy(&away, &twice).unwrap();
+        assert_eq!(inspect(5, &twice, "").0, first);
+        assert_eq!(volume(&twice, 0).record_id("5"), "fls:5");
         fs::remove_dir_all(case).unwrap();
     }
 

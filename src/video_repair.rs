@@ -243,19 +243,16 @@ fn reference_avi_header(
     origin: Option<(&str, u64)>,
 ) -> Option<(PathBuf, Vec<u8>)> {
     let text = fs::read_to_string(case_dir.join("db/videos.jsonl")).ok()?;
-    let wanted = origin
-        .map(|(image, offset)| crate::lazy_extract::listed_origin(Path::new(image), offset, ""));
+    let wanted = origin.and_then(|(image, offset)| {
+        crate::card_volume::CardVolume::load(case_dir, Path::new(image), offset, None).ok()
+    });
     let mut rows: Vec<_> = text
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|row| row["extension"] == "avi" && row["index_status"] != "stale")
         .filter(|row| {
             let source = &row["listed_source"];
-            source.is_null()
-                || wanted.as_ref().is_none_or(|expected| {
-                    source["image_path"] == expected["image_path"]
-                        && source["partition_offset"] == expected["partition_offset"]
-                })
+            source.is_null() || wanted.as_ref().is_none_or(|volume| volume.owns(source))
         })
         .collect();
     rows.sort_by_key(|row| row["listed_source"].is_null());

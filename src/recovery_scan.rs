@@ -1394,25 +1394,10 @@ fn volume_key(reader: &mut (impl Read + std::io::Seek), base: u64) -> Option<Str
     Some(crate::sha256::digest_bytes(&sample))
 }
 
-fn image_key(path: &str, offset: u64) -> Option<String> {
-    let mut reader = crate::ewf::open_image(Path::new(path)).ok()?;
+/// The volume of an image, whatever its path or container.
+pub(crate) fn image_key(path: &Path, offset: u64) -> Option<String> {
+    let mut reader = crate::ewf::open_image(path).ok()?;
     volume_key(&mut reader, offset.checked_mul(512)?)
-}
-
-/// The same finds at the same places: the image of an earlier scan whose
-/// recorded location no longer exists.
-fn same_finds(previous: &[RecoveryCandidate], rows: &[RecoveryCandidate], origin: &str) -> bool {
-    let keys = |rows: &[RecoveryCandidate]| {
-        let mut keys: Vec<_> = rows
-            .iter()
-            .map(|r| (r.id.clone(), r.name.clone(), r.size_bytes, r.image_offset))
-            .collect();
-        keys.sort();
-        keys
-    };
-    !previous.is_empty()
-        && previous.iter().all(|row| row.image_path == origin)
-        && keys(previous) == keys(rows)
 }
 
 fn scope_candidates(
@@ -1423,6 +1408,12 @@ fn scope_candidates(
     let Some(first) = rows.first() else {
         return Ok(());
     };
+    let card = crate::card_volume::CardVolume::load(
+        case_dir,
+        Path::new(&first.image_path),
+        first.partition_offset,
+        key.clone(),
+    )?;
     let dir = case_dir.join("db/filesystem");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let origin = dir.join("recovery-origin.json");
@@ -1445,18 +1436,10 @@ fn scope_candidates(
         let known = if same_path && offset == first.partition_offset {
             key.clone()
         } else {
-            image_key(&path, offset).or_else(|| {
-                (offset == first.partition_offset
-                    && crate::lazy_extract::same_listing(
-                        case_dir,
-                        &path,
-                        &first.image_path,
-                        offset,
-                    )
-                    && checked_candidates(case_dir)
-                        .is_ok_and(|previous| same_finds(&previous, rows, &path)))
-                .then(|| key.clone())
-                .flatten()
+            image_key(Path::new(&path), offset).or_else(|| {
+                (offset == first.partition_offset && card.has_image(&path))
+                    .then(|| key.clone())
+                    .flatten()
             })
         };
         original = serde_json::json!([path, offset, known]);
@@ -1468,14 +1451,6 @@ fn scope_candidates(
             (Some(a), Some(b)) => a == b,
             _ => same_path,
         };
-    let mut card = crate::lazy_extract::CardSource::load(
-        case_dir,
-        Path::new(&first.image_path),
-        first.partition_offset,
-    )?;
-    if rows.iter().any(|row| row.source == "deleted-entry") {
-        card.bind_previous(&readable_candidates(case_dir).0);
-    }
     let source = crate::sha256::digest_bytes(
         format!(
             "{}:{}",
@@ -2656,7 +2631,7 @@ fn scan_deleted_tsk(
     scope_candidates(
         case_dir,
         &mut candidates,
-        image_key(&target.image, target.offset),
+        image_key(Path::new(&target.image), target.offset),
     )?;
     for row in &mut candidates {
         row.map_run = Some(run.clone());
@@ -2811,24 +2786,64 @@ fn read_candidates(
     Ok(rows)
 }
 
+/// `(image, partition offset, inode, id)` of the deleted entries an older
+/// version gave an id of its own (`fls:<inode>:<24 hex>`), in any search.
+pub(crate) fn searched_ids(case_dir: &Path) -> Vec<(String, u64, String, String)> {
+    let Ok(entries) = fs::read_dir(case_dir.join("db/filesystem")) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("recovery-candidates-"))
+        })
+        .collect();
+    paths.sort();
+    let mut found = Vec::new();
+    for text in paths
+        .iter()
+        .filter_map(|path| fs::read_to_string(path).ok())
+    {
+        for line in text.lines().filter(|line| line.contains("deleted-entry")) {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+            if let (Some(image), Some(offset), Some(inode), Some(id)) = (
+                row["image_path"].as_str(),
+                row["partition_offset"].as_u64(),
+                row["inode"].as_str(),
+                row["id"].as_str(),
+            ) && id
+                .strip_prefix(&format!("fls:{inode}:"))
+                .is_some_and(|tag| tag.len() == 24 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                found.push((image.into(), offset, inode.into(), id.into()));
+            }
+        }
+    }
+    found
+}
+
 pub(crate) fn viewer_candidates(case_dir: &Path) -> Vec<serde_json::Value> {
     let (mut rows, warning) = readable_candidates(case_dir);
     // Reopening a pre-fix case must also display the listing's marks before
     // another scan. Keep the on-disk scan and its preview receipts intact.
     if let Some(first) = rows.iter().find(|r| r.source == "deleted-entry")
-        && let Ok(mut source) = crate::lazy_extract::CardSource::load(
+        && let Ok(volume) = crate::card_volume::CardVolume::load(
             case_dir,
             Path::new(&first.image_path),
             first.partition_offset,
+            None,
         )
     {
-        source.bind_previous(&rows);
         for row in &mut rows {
             if row.source == "deleted-entry"
-                && source.matches(&row.image_path, row.partition_offset)
+                && row.partition_offset == volume.offset
+                && volume.has_image(&row.image_path)
                 && let Some(inode) = &row.inode
             {
-                row.id = source.record_id(inode);
+                row.id = volume.record_id(inode);
             }
         }
     }
@@ -2905,7 +2920,7 @@ pub(crate) fn verify_preview(
                 origin[0] == old
                     && origin[1] == row.partition_offset
                     && origin[2].is_string()
-                    && image_key(&row.image_path, row.partition_offset).as_deref()
+                    && image_key(Path::new(&row.image_path), row.partition_offset).as_deref()
                         == origin[2].as_str()
             }))
             && entry["partition_offset"] == row.partition_offset

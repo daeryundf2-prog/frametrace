@@ -1,11 +1,12 @@
 use super::*;
 use crate::audit;
+use crate::card_volume::CardVolume;
 use crate::carve::{self, CarveOptions};
 use crate::case_db;
 use crate::checkpoint::ResumeMode;
 use crate::e01::{self, E01Options};
 use crate::lazy_extract::{
-    CardSource, allocated_video_selectors, deleted_video_selectors, legacy_extracted_file,
+    allocated_video_selectors, deleted_video_selectors, legacy_extracted_file,
     legacy_extracted_relative_path, path_key,
 };
 use crate::tsk::{self, TskInspectOptions, TskRecoverOptions};
@@ -385,9 +386,9 @@ pub fn recover_inode(
     options: TskRecoverOptions,
 ) -> Result<(), String> {
     let mut options = options;
-    let mut source = CardSource::load(case_dir, image_file, options.partition_offset)?;
-    source.bind_previous(&crate::recovery_scan::readable_candidates(case_dir).0);
-    options.inode = source.inode(&options.inode)?.to_owned();
+    options.inode = CardVolume::open(case_dir, image_file, options.partition_offset)?
+        .inode(&options.inode)?
+        .to_owned();
     run_recover_inode(case_dir, image_file, options).map(|_| ())
 }
 
@@ -507,7 +508,7 @@ pub fn index_image_files(case_dir: &Path) -> Result<(), String> {
         .files
         .iter()
         .map(|file| crate::scan::ListedVideo {
-            origin: file.origin(&listing.image_path, listing.partition_offset),
+            origin: file.origin(&listing),
             path: root.join(&file.relative),
             relative_path: file.relative.to_string_lossy().to_string(),
             size_bytes: file.size_bytes.unwrap_or(0),
@@ -1013,7 +1014,7 @@ pub(crate) enum OutputChoice {
 
 /// `base` with `suffix` before its extension (`clip.mp4` + `__ino7` →
 /// `clip__ino7.mp4`).
-fn with_name_suffix(base: &Path, suffix: &str) -> std::path::PathBuf {
+pub(crate) fn with_name_suffix(base: &Path, suffix: &str) -> std::path::PathBuf {
     let stem = base
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -1133,20 +1134,13 @@ pub(crate) fn inode_output_records_by_path(
     by_path
 }
 
-/// [`proven_own_output`] over [`inode_output_records_by_path`].
-pub(crate) fn proven_own_output_in(
+/// The last read-out recorded for the file at `path`.
+pub(crate) fn last_output_record<'a>(
     path: &Path,
-    image_path: &str,
-    partition_offset: u64,
-    inode: &str,
-    by_path: &std::collections::HashMap<std::path::PathBuf, Vec<InodeOutputRecord>>,
-) -> bool {
-    let Ok(canonical) = crate::util::canonicalize_display(path) else {
-        return false;
-    };
-    by_path.get(&canonical).is_some_and(|records| {
-        proven_own_output(path, image_path, partition_offset, inode, records)
-    })
+    by_path: &'a std::collections::HashMap<std::path::PathBuf, Vec<InodeOutputRecord>>,
+) -> Option<&'a InodeOutputRecord> {
+    let canonical = crate::util::canonicalize_display(path).ok()?;
+    by_path.get(&canonical)?.last()
 }
 
 /// Free space kept on the case volume while extracting (hunch: refuse
@@ -1179,11 +1173,8 @@ pub fn recover_batch(
     timeout_secs: Option<u64>,
 ) -> Result<(), String> {
     ensure_case(case_dir)?;
-    let mut source = CardSource::load(case_dir, image_file, partition_offset)?;
-    let entries = source.entries(case_dir);
-    if !allocated_videos && !deleted_videos {
-        source.bind_previous(&crate::recovery_scan::readable_candidates(case_dir).0);
-    }
+    let volume = CardVolume::open(case_dir, image_file, partition_offset)?;
+    let entries = volume.newest_listing(case_dir);
     let (selection, selection_label) = if allocated_videos {
         let entries_jsonl = entries.as_ref().map_err(String::clone)?;
         let items = allocated_video_selectors(entries_jsonl)?;
@@ -1235,10 +1226,10 @@ pub fn recover_batch(
     };
     let mut normalized = selection.items.clone();
     for item in &mut normalized {
-        item.selector = source.inode(&item.selector)?.to_owned();
+        item.selector = volume.inode(&item.selector)?.to_owned();
     }
     let extract_targets =
-        crate::lazy_extract::extraction_plan(case_dir, &source, &normalized, allocated_videos)?;
+        crate::lazy_extract::extraction_plan(case_dir, &volume, &normalized, allocated_videos)?;
     let job = case_db::start_job(
         case_dir,
         "recover-batch",

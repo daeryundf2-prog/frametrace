@@ -118,13 +118,21 @@ artifacts/extracted/<image path>
 An indexed file reserves its extraction path by image, partition offset and
 inode. Bulk and on-demand copies share that reservation, including collision
 names such as `~__src…`. The original path in `listed_source.card_path` supplies
-the recorder name and camera pairing. A moved image can reuse a reservation
-when the former location is missing and its listing uniquely matches.
+the recorder name and camera pairing.
+
+A card's volume is recognised by its content: `inspect-image` stores a digest
+of its start, middle and end as `volume_key`. A moved, copied or E01 version of
+an inspected image therefore keeps its records, marks and extracted files, and
+another card with equal file names, or saved over the same path, gets its own.
+Inspections of older versions have no digest. They match by image path, or by
+an identical listing when the image is no longer at that path.
 
 The first inspection keeps `fls:<inode>` IDs. Other volumes use
 `fls:<source key>:<inode>` in the listing, deleted scan and selection.
 A scoped selection must match the supplied image and partition. Legacy
-unscoped selections still use the explicitly supplied volume.
+unscoped selections still use the explicitly supplied volume. In a case of an
+older version the unscoped IDs stay with the volume whose deleted videos were
+searched first, else with the one inspected last.
 
 The workstation's E01 pipeline no longer copies everything up front: after
 `inspect-image` it runs `index-image-files`, which indexes every live video

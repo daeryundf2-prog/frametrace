@@ -33,7 +33,7 @@ This first implementation is the local core prototype:
 - Carving checks the source bytes of completed artifacts before resuming. A mismatch restarts automatic scanning and stops a forced resume.
 - Video repair walks successive MP4 media payloads and OpenDML AVI movie lists. A new multi-section repair keeps the earlier single-section copy.
 - Case packages include frame captures, telemetry and screening results, and the transcode queue log. Missing or changed logged captures produce warnings.
-- Image listings reserve paths by image, partition offset and inode before extraction. An image whose file moved keeps its records when it lists the same files.
+- Image listings reserve paths by card volume and inode before extraction. A volume is recognised by its content, so a moved or copied image keeps its records and marks, and another card with the same file names gets its own.
 - Headerless AVI recovery prefers a header from the same partition. Timing borrowed from a reference is an estimate.
 - Incident search uses the picture stream and labels uncertain durations as estimates. Historical rows stay available for review. The client summary leaves out only files proven to hold no picture (sound only); recordings not probed yet or unreadable to ffprobe are counted.
 - The selection CSV lists the index hash state in `hash_status` separately from `sha256`. The printable summary reports skipped, failed and interrupted hashing in the warnings column.

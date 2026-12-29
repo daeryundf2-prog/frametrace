@@ -196,6 +196,7 @@ pub(crate) fn inspect(
         mmls_log_path: &log_path,
         fls_log_path: &log_path,
         entries_jsonl_path: &entries_jsonl_path,
+        volume: crate::card_volume::summary_fields(case_dir, &image_path, partition_offset)?,
     });
     let mut summary: serde_json::Value =
         serde_json::from_str(&summary).map_err(|err| err.to_string())?;
