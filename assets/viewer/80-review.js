@@ -1,6 +1,6 @@
-function moveActive(step) {
+function moveActive(step, immediate = false) {
   const filtered = filteredRecords();
-  if (!filtered.length) return;
+  if (!filtered.length || moveVirtual(step, filtered, immediate)) return;
   const index = indexInList(filtered, state.activeId);
   const next = Math.max(0, Math.min(filtered.length - 1, (index < 0 ? 0 : index + step)));
   const nextId = filtered[next].id;
@@ -16,10 +16,8 @@ function moveActive(step) {
     return;
   }
   // Same page: avoid rebuilding up to 1000 cards on every j/k.
-  els.recordGrid.querySelectorAll(".card.active").forEach(el => { el.classList.remove("active"); el.tabIndex = -1; });
-  const card = els.recordGrid.querySelector(`.card[data-id="${CSS.escape(state.activeId)}"]`);
-  if (card) { card.classList.add("active"); card.tabIndex = 0; }
-  card?.scrollIntoView({ block: "nearest" });
+  syncActiveCard();
+  els.recordGrid.querySelector(".card.active")?.scrollIntoView({ block: "nearest" });
   renderDetails();
 }
 
@@ -520,7 +518,7 @@ function markActive(status) {
   state.activeId = next?.id || after[Math.min(index, after.length - 1)]?.id || null;
   playNextStage = state.activeId !== id;
   state.currentPage = Math.max(1, Math.floor(indexInList(after, state.activeId) / state.pageSize) + 1);
-  render();
+  if (before !== after || !refreshVirtualMark(before[index], after)) render();
 }
 
 // --- Review progress + action scope (UX-16 / UX-04) ---
