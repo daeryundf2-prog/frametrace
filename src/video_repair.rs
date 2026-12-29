@@ -1457,6 +1457,9 @@ struct NalWalk {
     slices: u64,
     skipped: u64,
     resyncs: u64,
+    /// Stretches that are not video, at either end included, and their bytes.
+    gaps: u64,
+    gap_bytes: u64,
     /// Slices before the first keyframe, left out.
     leading_dropped: u64,
     stopped_at: Option<u64>,
@@ -1544,6 +1547,8 @@ fn walk_nals_from(
         match next {
             Some(q) => {
                 walk.skipped += (q - pos) as u64;
+                walk.gaps += 1;
+                walk.gap_bytes += (q - pos) as u64;
                 if walk.units > 0 {
                     walk.resyncs += 1;
                 }
@@ -1552,6 +1557,8 @@ fn walk_nals_from(
             }
             None => {
                 walk.skipped += (end - pos) as u64;
+                walk.gaps += 1;
+                walk.gap_bytes += (end - pos) as u64;
                 walk.stopped_at = Some(pos as u64);
                 break;
             }
@@ -1704,6 +1711,8 @@ fn repair_mp4(
             walk.slices += fragment.slices;
             walk.skipped += fragment.skipped;
             walk.resyncs += fragment.resyncs;
+            walk.gaps += fragment.gaps;
+            walk.gap_bytes += fragment.gap_bytes;
             walk.leading_dropped += fragment.leading_dropped;
             walk.stopped_at = walk.stopped_at.or(fragment.stopped_at);
         }
@@ -1776,10 +1785,10 @@ fn repair_mp4(
         "프레임 시각은 이 프레임레이트로 일정하게 매긴 것이며 원본에 기록된 시각이 아닙니다"
             .to_string(),
     );
-    if walk.resyncs > 0 || walk.skipped > 0 {
+    if walk.gaps > 0 {
         notes.push(format!(
             "영상이 아닌 구간 {}곳({} 바이트)을 건너뛰었습니다",
-            walk.resyncs, walk.skipped
+            walk.gaps, walk.gap_bytes
         ));
     }
     if errors > 0 {
@@ -2009,6 +2018,7 @@ mod tests {
         assert_eq!(walk.units, 5, "{walk:?}");
         assert_eq!(walk.slices, 4);
         assert_eq!(walk.resyncs, 2);
+        assert_eq!((walk.gaps, walk.gap_bytes), (2, walk.skipped));
         assert_eq!(walk.skipped, (audio.len() * 2 + fake.len()) as u64);
         assert!(walk.annexb.starts_with(&[0, 0, 0, 1, 0x06]));
         assert_eq!(pps_ids(&h264_config()), vec![0]);

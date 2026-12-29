@@ -1574,10 +1574,27 @@ pub fn read_indexed_rows(case_dir: &Path) -> Result<Vec<IndexedRow>, String> {
             ));
         }
     };
+    let mut extracted = None;
     Ok(text
         .lines()
         .filter(|line| !line.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|mut value| {
+            // A video of an image has its hash from the read-out.
+            if value["sha256"].is_null()
+                && value["listed_source"].is_object()
+                && let Some(path) = value["source_path"].as_str().map(std::path::Path::new)
+                && let Some(hash) = extracted
+                    .get_or_insert_with(|| {
+                        crate::cli::handlers::forensic::extracted_hashes(case_dir)
+                    })
+                    .get(path)
+                && path.is_file()
+            {
+                value["sha256"] = hash.as_str().into();
+            }
+            value
+        })
         .map(|value| IndexedRow {
             id: value
                 .get("id")

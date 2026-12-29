@@ -202,7 +202,8 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
 
     if !dry_run {
         let line = format!(
-            "{{\"schema_version\":1,\"event\":\"export-batch\",\"selection_path\":\"{}\",\"requested\":{},\"ok\":{},\"failed\":{},\"skipped\":{},\"results\":{}}}",
+            "{{\"schema_version\":1,\"event\":\"export-batch\",\"logged_unix\":{},\"selection_path\":\"{}\",\"requested\":{},\"ok\":{},\"failed\":{},\"skipped\":{},\"results\":{}}}",
+            now_unix()?,
             json_escape(&selection_path.display().to_string()),
             outcomes.len(),
             ok,
@@ -503,7 +504,8 @@ pub fn validate_batch(
     let failed = outcomes.iter().filter(|o| o.status == "failed").count();
     if replayed_done > 0 || replayed_computed > 0 {
         let resume_line = format!(
-            "{{\"schema_version\":1,\"event\":\"validate-batch-resume\",\"selection_path\":\"{}\",\"run_id\":\"{}\",\"skipped_items\":{},\"reused_computed\":{}}}",
+            "{{\"schema_version\":1,\"event\":\"validate-batch-resume\",\"logged_unix\":{},\"selection_path\":\"{}\",\"run_id\":\"{}\",\"skipped_items\":{},\"reused_computed\":{}}}",
+            now_unix()?,
             json_escape(&selection_path.display().to_string()),
             json_escape(checkpoint.run_id()),
             replayed_done,
@@ -515,7 +517,8 @@ pub fn validate_batch(
         )?;
     }
     let line = format!(
-        "{{\"schema_version\":1,\"event\":\"validate-batch\",\"selection_path\":\"{}\",\"requested\":{},\"ok\":{},\"failed\":{},\"results\":{}}}",
+        "{{\"schema_version\":1,\"event\":\"validate-batch\",\"logged_unix\":{},\"selection_path\":\"{}\",\"requested\":{},\"ok\":{},\"failed\":{},\"results\":{}}}",
+        now_unix()?,
         json_escape(&selection_path.display().to_string()),
         outcomes.len(),
         ok,
