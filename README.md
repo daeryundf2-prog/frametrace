@@ -29,7 +29,7 @@ This first implementation is the local core prototype:
 - Join approval covers the case and each source as checked (size, exact time, indexed SHA-256). A changed source requires a new check, and a source that differs from its indexed SHA-256 is not joined. Both the movie and manifest must verify for reuse.
 - Rescanning keeps merge provenance, conflict history and earlier file versions in the case index.
 - If a previously unhashed recording changes modification time, its marks stay on the earlier version.
-- An incomplete DAV reports the channels already observed. A damaged multi-camera recording is exported as one file per camera, up to the damage.
+- An incomplete DAV reports the channels already observed. When native export fails, a single observed channel can still yield the intact video before the damage. Multiple cameras are exported separately. Incomplete input counts stay unknown.
 - Carving checks the source bytes of completed artifacts before resuming. A mismatch restarts automatic scanning and stops a forced resume.
 - Video repair walks successive MP4 media payloads and OpenDML AVI movie lists. A new multi-section repair keeps the earlier single-section copy.
 - Case packages include frame captures, telemetry and screening results, and the transcode queue log. Missing or changed logged captures produce warnings.
