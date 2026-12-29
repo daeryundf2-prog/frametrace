@@ -859,7 +859,10 @@ pub fn save_extract(
     source: &Path,
     report: &TelemetryReport,
 ) -> Result<(), String> {
+    let stamp = crate::media_receipt::stamp(source);
     let source_sha256 = crate::audit::digest_file(source)?;
+    let source_stamp =
+        stamp.filter(|before| crate::media_receipt::stamp(source).as_ref() == Some(before));
     if report.selector.starts_with("vid_")
         && crate::audit::indexed_source_hash(case_dir, &report.selector, source).is_some_and(
             |expected| expected.len() == 64 && !expected.eq_ignore_ascii_case(&source_sha256),
@@ -878,6 +881,7 @@ pub fn save_extract(
         "selector": report.selector,
         "source_path": report.source_path,
         "source_sha256": source_sha256,
+        "source_stamp": source_stamp,
         "output_path": format!("artifacts/telemetry/{name}"),
         "output_sha256": crate::sha256::digest_bytes(text.as_bytes()),
         "telemetry_source": report.source,
@@ -960,6 +964,7 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
         .filter_map(|row| Some((row["id"].as_str()?, row)))
         .collect();
     let lane = crate::audit::read_lane_rows(&case_dir.join(TELEMETRY_LOG_REL));
+    let mut sources = crate::media_receipt::ReviewSources::default();
     for entry in entries.flatten() {
         let path = entry.path();
         if only.is_some_and(|selected| selected != path)
@@ -988,6 +993,7 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
             })
         });
         let sha256 = crate::sha256::digest_bytes(text.as_bytes());
+        let mut stamp = None;
         let (trust, note) = match (&lane, logged) {
             (Err(err), _) => (
                 "unauth".to_string(),
@@ -1017,6 +1023,7 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
                 if let Some(source) = row.value.get("source_sha256") {
                     json["source_sha256"] = source.clone();
                 }
+                stamp = row.value["source_stamp"].as_str().map(str::to_string);
                 (row.code(), None)
             }
         };
@@ -1032,11 +1039,23 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
             let source = json["source_path"].as_str().map(Path::new);
             let expected = json["source_sha256"].as_str();
             let current = indexed.get(stem.as_str());
+            // Extracts logged before the stamp was: the index's own size and
+            // time of the bytes that had this hash.
+            let stamp = stamp.or_else(|| {
+                let row = current.filter(|row| {
+                    row["sha256"]
+                        .as_str()
+                        .zip(expected)
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                })?;
+                let nanos = u128::from(row["modified_unix"].as_u64()?) * 1_000_000_000
+                    + u128::from(row["modified_nanos"].as_u64()?);
+                Some(format!("{}:{nanos}", row["size_bytes"].as_u64()?))
+            });
             if index.is_err()
                 || (stem.starts_with("vid_") && current.is_none())
                 || current.is_some_and(|row| {
-                    row["index_status"] == "stale"
-                        || crate::model::record_os_path(row)
+                    crate::model::record_os_path(row)
                             .as_deref()
                             .map(crate::scan::source_key)
                             != source.map(crate::scan::source_key)
@@ -1044,9 +1063,9 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
                             !expected.is_some_and(|h| digest.eq_ignore_ascii_case(h))
                         })
                 })
+                // A detached source keeps its track, as its thumbnails do.
                 || !source.zip(expected).is_some_and(|(path, hash)| {
-                    crate::audit::digest_file(path)
-                        .is_ok_and(|actual| actual.eq_ignore_ascii_case(hash))
+                    sources.source_matches(path, None, hash, stamp.as_deref())
                 })
             {
                 json["trust"] = "unauth".into();
@@ -1226,6 +1245,14 @@ mod tests {
         let trust = collected[&stem]["trust"].as_str().unwrap().to_string();
         assert!(trust == "auth" || trust == "sc", "{collected}");
         assert_eq!(collected[&stem]["source_sha256"], entry["source_sha256"]);
+
+        // The track of a detached drive stays; that of replaced bytes does not.
+        fs::rename(&source, root.join("away.bin")).unwrap();
+        assert_eq!(collect_reports(&case_dir)[&stem]["trust"], trust.as_str());
+        fs::write(&source, b"another recording").unwrap();
+        assert_eq!(collect_reports(&case_dir)[&stem]["trust"], "unauth");
+        fs::rename(root.join("away.bin"), &source).unwrap();
+        assert_eq!(collect_reports(&case_dir)[&stem]["trust"], trust.as_str());
 
         // Edited the way anyone with file access could.
         let text = fs::read_to_string(&artifact).unwrap();
