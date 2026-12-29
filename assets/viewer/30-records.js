@@ -1306,7 +1306,8 @@ const records = [
       statusTrust: st.trust,
       statusNewer: !!st.newer,
       statusNote: st.note || "",
-      sha256: knownHash || video.hash_status || "-",
+      sha256: knownHash || "-",
+      hashStatus: video.hash_status,
       duration: validation?.duration_seconds ?? video.duration_seconds,
       codec: validation?.video_codec || video.video_codec || "-",
       audioCodec: validation?.ffprobe_ok ? validation.audio_codec || "" : video.audio_codec || "",
@@ -1571,7 +1572,7 @@ records.forEach(record => {
   const historical = report?.frametrace_legacy === true && report.frametrace_target_sha256 == null;
   record.dfl = report && report.frametrace_target_path === record.path &&
     (historical || (/^[0-9a-f]{64}$/i.test(report.frametrace_target_sha256 || "") &&
-    (!record.sha256 || record.sha256 === "-" || record.sha256.toLowerCase() === report.frametrace_target_sha256.toLowerCase())))
+    (!/^[0-9a-f]{64}$/i.test(record.sha256 || "") || record.sha256.toLowerCase() === report.frametrace_target_sha256.toLowerCase())))
     ? report : null;
   if (historical && record.dfl) record.warnings = [...(record.warnings || []), "입력 해시가 없는 과거 합성 영상 검사입니다. 현재 파일은 다시 검사하십시오."];
   record.telemetry = DATA.telemetry?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
