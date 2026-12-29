@@ -497,6 +497,11 @@ pub fn index_image_files(case_dir: &Path) -> Result<(), String> {
         .files
         .iter()
         .map(|file| crate::scan::ListedVideo {
+            origin: crate::lazy_extract::listed_origin(
+                &listing.image_path,
+                listing.partition_offset,
+                &file.inode,
+            ),
             path: root.join(&file.relative),
             relative_path: file.relative.to_string_lossy().to_string(),
             size_bytes: file.size_bytes.unwrap_or(0),

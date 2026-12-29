@@ -33,6 +33,7 @@ This first implementation is the local core prototype:
 - Carving checks the source bytes of completed artifacts before resuming. A mismatch restarts automatic scanning and stops a forced resume.
 - Video repair walks successive MP4 media payloads and OpenDML AVI movie lists. A new multi-section repair keeps the earlier single-section copy.
 - Case packages include frame captures, telemetry and screening results, and the transcode queue log. Missing or changed logged captures produce warnings.
+- Image listings reserve paths by image, partition offset and inode before extraction.
 
 ## Tech Stack Direction
 

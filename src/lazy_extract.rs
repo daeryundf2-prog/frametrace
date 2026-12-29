@@ -378,6 +378,70 @@ pub struct AllocatedListing {
     pub files: Vec<ListedFile>,
 }
 
+pub(crate) fn listed_origin(image: &Path, offset: u64, inode: &str) -> serde_json::Value {
+    let image = crate::util::canonicalize_display(image).unwrap_or_else(|_| image.to_owned());
+    serde_json::json!({"image_path":crate::scan::source_key(&image),"partition_offset":offset,"inode":inode})
+}
+
+/// Earlier indexes only reserved a path. Recover its original owner from
+/// the first published listing which planned that path, before consulting
+/// the current listing (which may be a different card).
+fn inspection_history(case_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(case_dir.join("db/filesystem")).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with("tsk-inspection-") && s.ends_with(".json"))
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn legacy_reservations(
+    case_dir: &Path,
+    root: &Path,
+    current: &Path,
+    mut missing: std::collections::HashSet<String>,
+    owners: &mut HashMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    if missing.is_empty() {
+        return Ok(());
+    }
+    for path in inspection_history(case_dir)? {
+        if path == current || missing.is_empty() {
+            continue;
+        }
+        let summary: serde_json::Value =
+            serde_json::from_str(&crate::util::read_to_string(&path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let (Some(image), Some(offset), Some(listing)) = (
+            summary["image_path"].as_str(),
+            summary["partition_offset"].as_u64(),
+            inspection_entries(&path, &summary),
+        ) else {
+            continue;
+        };
+        let items: Vec<_> = read_entries(&listing, Listed::Allocated)?
+            .into_iter()
+            .map(|entry| entry.item)
+            .collect();
+        for (item, target) in items.iter().zip(plan_extract_targets(&items, true)) {
+            if let Some(target) = target {
+                let key = path_key(&root.join(target));
+                if missing.remove(&key) {
+                    owners.insert(key, listed_origin(Path::new(image), offset, &item.selector));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The newest inspection's live videos with their planned paths (the same
 /// plan `recover-batch --allocated-videos` extracts to). `Ok(None)` when
 /// the case has no filesystem inspection.
@@ -415,17 +479,46 @@ pub fn allocated_listing(case_dir: &Path) -> Result<Option<AllocatedListing>, St
     // partition and inode — otherwise (a reused case, another card) the
     // entry moves to the `__ino<inode>` name recover-batch would write, so
     // the review never shows another source's bytes under this record.
-    let root = extracted_root(case_dir);
+    let root =
+        extracted_root(&crate::util::canonicalize_display(case_dir).map_err(|e| e.to_string())?);
     let image_identity = crate::util::canonicalize_display(&image_path)
         .unwrap_or_else(|_| image_path.clone())
         .to_string_lossy()
         .to_string();
+    let (rows, skipped) = crate::scan::index_values(case_dir)?;
+    if skipped != 0 {
+        return Err(format!("{skipped} unreadable index reservations"));
+    }
+    let mut reservations = HashMap::new();
+    let mut missing = std::collections::HashSet::new();
+    for row in rows {
+        let Some(path) = crate::model::record_os_path(&row) else {
+            continue;
+        };
+        let path = crate::util::strip_windows_extended_prefix(&path);
+        if let Some(owner) = row.get("listed_source") {
+            reservations.insert(path_key(&path), owner.clone());
+        } else if row["modified_unix"].is_null() && path.starts_with(&root) {
+            missing.insert(path_key(&path));
+        }
+    }
+    legacy_reservations(case_dir, &root, &summary_path, missing, &mut reservations)?;
     let mut proofs = None;
     let files = entries
         .into_iter()
         .zip(targets)
         .filter_map(|(entry, target)| {
-            let planned = target?;
+            let mut planned = target?;
+            let origin = listed_origin(&image_path, partition_offset, &entry.item.selector);
+            let occupied = |p: &Path| {
+                reservations
+                    .get(&path_key(&root.join(p)))
+                    .is_some_and(|old| *old != origin)
+            };
+            if occupied(&planned) {
+                let tag = crate::sha256::digest_bytes(origin.to_string().as_bytes());
+                planned = with_name_tag(&planned, &format!("__src{}", &tag[..16]));
+            }
             let base = root.join(&planned);
             let relative = if fs::symlink_metadata(&base).is_err() {
                 planned
@@ -599,6 +692,35 @@ mod tests {
         }
         fs::remove_dir_all(case).unwrap();
     }
+    #[test]
+    fn older_unmaterialized_paths_keep_their_original_owner() {
+        let case = crate::util::unique_dir(&std::env::temp_dir().join("listed-owner"));
+        let entry = r#"{"inode":"32","path":"100/clip.mp4","deleted":false,"video_candidate":true,"size_bytes":10}"#;
+        write_inspection(&case, entry);
+        let path = allocated_listing(&case).unwrap().unwrap().files[0]
+            .relative
+            .clone();
+        let root = extracted_root(&crate::util::canonicalize_display(&case).unwrap());
+        fs::write(
+            case.join("db/videos.jsonl"),
+            serde_json::json!({"id":"vid_000001","source_path":root.join(&path),"size_bytes":10})
+                .to_string(),
+        )
+        .unwrap();
+        let dir = case.join("db/filesystem");
+        fs::write(
+            dir.join("tsk-inspection-101.json"),
+            r#"{"image_path":"B.img","partition_offset":2048}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("tsk-files-101.jsonl"), entry).unwrap();
+        assert_ne!(
+            allocated_listing(&case).unwrap().unwrap().files[0].relative,
+            path
+        );
+        fs::remove_dir_all(case).unwrap();
+    }
+
     #[test]
     fn listing_plans_live_videos_only_with_sizes() {
         let case = std::env::temp_dir().join(format!("ft-lazy-listing-{}", std::process::id()));

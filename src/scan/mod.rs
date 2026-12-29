@@ -345,6 +345,7 @@ pub fn scan_folder(
 
 /// One file known from a filesystem listing; it need not exist on disk yet.
 pub struct ListedVideo {
+    pub origin: serde_json::Value,
     pub path: PathBuf,
     pub relative_path: String,
     pub size_bytes: u64,
@@ -375,6 +376,11 @@ pub fn index_listed_videos(
         {
             records.push(record.clone());
             continue;
+        }
+        if existing.get(&source_key(&file.path)).is_some_and(|old| {
+            old.size_bytes != 0 && file.size_bytes != 0 && old.size_bytes != file.size_bytes
+        }) {
+            id_registry.ids_by_source.remove(&source_key(&file.path));
         }
         let extension = file
             .path
@@ -415,11 +421,19 @@ pub fn index_listed_videos(
         },
         records,
     };
-    write_scan_outputs(case_dir, &result)?;
+    publish_scan(case_dir, &result, listed)?;
     Ok(result)
 }
 
 fn write_scan_outputs(case_dir: &Path, result: &ScanResult) -> Result<(), String> {
+    publish_scan(case_dir, result, &[])
+}
+
+fn publish_scan(
+    case_dir: &Path,
+    result: &ScanResult,
+    listed: &[ListedVideo],
+) -> Result<(), String> {
     let run_path = case_dir
         .join("db/scan_runs")
         .join(format!("scan_{}.json", result.scanned_unix));
@@ -427,7 +441,19 @@ fn write_scan_outputs(case_dir: &Path, result: &ScanResult) -> Result<(), String
     write_text_atomic(&run_path, &result.to_json())
         .map_err(|err| format!("failed to write scan run snapshot: {err}"))?;
 
-    let merged_records = merge_existing_with_scan(case_dir, result)?;
+    let mut merged_records = merge_existing_with_scan(case_dir, result)?;
+    if !listed.is_empty() {
+        let origins: HashMap<_, _> = listed
+            .iter()
+            .map(|file| (source_key(&file.path), &file.origin))
+            .collect();
+        for line in &mut merged_records {
+            if let Some(origin) = origins.get(&line.key()) {
+                line.json_line =
+                    try_set_json_field(&line.json_line, "listed_source", &origin.to_string())?;
+            }
+        }
+    }
     let index_json = scan_index_json(result, &merged_records);
     write_text_atomic(&case_dir.join("db/video_index.json"), &index_json)
         .map_err(|err| format!("failed to write video index: {err}"))?;
