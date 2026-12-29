@@ -629,8 +629,9 @@ pub(super) fn scan_buffer_state(
         // (APPn, DQT, SOFn, DHT, DRI, COM): three bytes alone match once
         // per 16 MiB of random data. Stills have their own budget.
         if scan.get(index..index + 3) == Some(&[0xff, 0xd8, 0xff][..])
-            && scan
-                .get(index + 3)
+            && scan[index + 3..]
+                .iter()
+                .find(|&&byte| byte != 0xff)
                 .is_some_and(|m| matches!(m, 0xC0..=0xCF | 0xDB | 0xDD | 0xE0..=0xEF | 0xFE))
             && absolute >= suppress.embedded_until
             && absolute >= suppress.chain_until

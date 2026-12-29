@@ -30,7 +30,7 @@ const trustFromBundle = !(typeof LIVE_TRUST_DATA === "object" && LIVE_TRUST_DATA
 // pages' "케이스 파일을 읽지 못했습니다".
 const caseInputProblems = [];
 if (!DATA.manifest || typeof DATA.manifest !== "object" || DATA.manifestUnreadable) caseInputProblems.push("manifest");
-if (!DATA.scan || typeof DATA.scan !== "object" || DATA.scanUnreadable) caseInputProblems.push("scan");
+if (!DATA.scan || typeof DATA.scan !== "object" || !Array.isArray(DATA.scan.videos) || DATA.scanUnreadable) caseInputProblems.push("scan");
 const manifest = DATA.manifest && typeof DATA.manifest === "object" ? DATA.manifest : {};
 // R8 U1: case.json was not read — the case's identity is unknown, so the
 // viewer is read-only (30-records hydrateAnnotations: the R5 read-only

@@ -291,22 +291,34 @@ impl IndexedRecordLine {
     // versions inside it, never making a previous id resolve to new bytes.
     fn with_history(&self, old: &Self) -> Result<Self, String> {
         let mut next = self.clone();
-        if old.id == self.id && !old.json_line.contains("\"previous_versions\"") {
-            return Ok(next);
-        }
         let mut previous: serde_json::Value =
             serde_json::from_str(&old.json_line).map_err(|e| e.to_string())?;
+        if old.id == self.id {
+            for field in [
+                "merged_from",
+                "merged_from_id",
+                "merge_provenance",
+                "duplicate_of",
+                "listed_source",
+                "previous_versions",
+            ] {
+                if let Some(value) = previous.get(field) {
+                    next.json_line =
+                        try_set_json_field(&next.json_line, field, &value.to_string())?;
+                }
+            }
+            return Ok(next);
+        }
         let mut history = previous
             .as_object_mut()
             .and_then(|v| v.remove("previous_versions"))
             .unwrap_or_else(|| serde_json::json!([]));
-        if old.id != self.id {
-            history
-                .as_array_mut()
-                .ok_or("invalid previous_versions")?
-                .push(previous);
-        }
-        next.json_line = set_json_field(&next.json_line, "previous_versions", &history.to_string());
+        history
+            .as_array_mut()
+            .ok_or("invalid previous_versions")?
+            .push(previous);
+        next.json_line =
+            try_set_json_field(&next.json_line, "previous_versions", &history.to_string())?;
         Ok(next)
     }
 

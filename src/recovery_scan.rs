@@ -360,7 +360,7 @@ fn unit_bytes(fsstat: &str, unit_name: &str) -> u64 {
 /// Unit name from the `blkls -l` header (`class|host|image|first_time|unit`).
 fn parse_blkls_list(text: impl BufRead) -> (String, UnitRuns) {
     let mut unit = String::new();
-    let mut addresses = Vec::new();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
     let mut header_next = false;
     for line in text.lines().map_while(Result::ok) {
         let line = line.trim();
@@ -377,11 +377,24 @@ fn parse_blkls_list(text: impl BufRead) -> (String, UnitRuns) {
             && let Ok(address) = address.parse::<u64>()
             && flag == "f"
         {
-            addresses.push(address);
+            match runs.last_mut() {
+                Some((start, count)) if start.checked_add(*count) == Some(address) => *count += 1,
+                _ => runs.push((address, 1)),
+            }
         }
     }
-    addresses.sort_unstable();
-    (unit, UnitRuns::from_sorted(addresses))
+    runs.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (at, len) in runs {
+        if let Some((start, count)) = merged.last_mut()
+            && at - *start <= *count
+        {
+            *count = (*count).max(at - *start + len);
+        } else {
+            merged.push((at, len));
+        }
+    }
+    (unit, UnitRuns { runs: merged })
 }
 
 /// Unit addresses `istat` lists for an entry (FAT/exFAT `Sectors:`;
@@ -487,15 +500,9 @@ struct DeletedEntry {
 /// probed (config/log files).
 const MIN_SNIFF_BYTES: u64 = 256 * 1024;
 
-fn deleted_video_entries(case_dir: &Path) -> Result<Vec<DeletedEntry>, String> {
-    let Some(path) = crate::lazy_extract::published_entries_jsonl(case_dir) else {
-        return Ok(Vec::new());
-    };
-    let text = fs::read_to_string(&path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+fn deleted_video_entries(text: &str) -> Vec<DeletedEntry> {
     let mut seen = std::collections::HashSet::new();
-    Ok(text
-        .lines()
+    text.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
         .filter(|row| row.get("deleted").and_then(|v| v.as_bool()) == Some(true))
         .filter_map(|row| {
@@ -524,7 +531,7 @@ fn deleted_video_entries(case_dir: &Path) -> Result<Vec<DeletedEntry>, String> {
                 sniff: !video,
             })
         })
-        .collect())
+        .collect()
 }
 
 /// `len` bytes at `stream_offset` of the unallocated stream, read with
@@ -614,7 +621,13 @@ fn probe_extent(
 
 /// One probed deleted entry: (entry index, istat units, header check,
 /// sniffed container of an extensionless entry).
-type Probed = (usize, Vec<u64>, Option<bool>, Option<&'static str>);
+type Probed = (
+    usize,
+    Vec<u64>,
+    Option<bool>,
+    Option<&'static str>,
+    Option<String>,
+);
 
 /// Read counter around a scanned stream: progress, and every byte handed
 /// to the frame-run scanner as the signature scan reads it (one pass).
@@ -1036,15 +1049,13 @@ struct Tails {
 }
 
 fn allocated_tails(
-    case_dir: &Path,
+    listing: &str,
     target: &ImageTarget,
     offset_arg: &str,
     unit: u64,
     tick: &(dyn Fn(u64) + Sync),
 ) -> Tails {
-    let files: Vec<(String, String, u64)> = crate::lazy_extract::published_entries_jsonl(case_dir)
-        .and_then(|path| fs::read_to_string(path).ok())
-        .unwrap_or_default()
+    let files: Vec<(String, String, u64)> = listing
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|row| row.get("deleted").and_then(|v| v.as_bool()) != Some(true))
@@ -2297,7 +2308,17 @@ fn scan_deleted_tsk(
     let free_bytes = free.total() * unit;
     summary.unallocated_bytes = free_bytes;
 
-    let entries = deleted_video_entries(case_dir)?;
+    // Without the listing the free space can still be searched.
+    let checked = match crate::lazy_extract::checked_listing(case_dir) {
+        Ok(listing) => listing.unwrap_or_default(),
+        Err(err) => {
+            summary.warnings.push(err);
+            Default::default()
+        }
+    };
+    summary.warnings.extend(checked.warning);
+    let listing = checked.text;
+    let entries = deleted_video_entries(&listing);
     summary.deleted_entries = entries.len();
     // Grows once the allocated-tail region is known.
     let total_work =
@@ -2322,6 +2343,7 @@ fn scan_deleted_tsk(
                     let Some(entry) = entries.get(index) else {
                         break;
                     };
+                    let mut failure = None;
                     let units = run_tool(
                         "istat",
                         &[
@@ -2331,6 +2353,7 @@ fn scan_deleted_tsk(
                             entry.inode.clone(),
                         ],
                     )
+                    .inspect_err(|e| failure = Some(e.clone()))
                     .map(|out| parse_istat_units(&String::from_utf8_lossy(&out)))
                     .unwrap_or_default();
                     // Only the units holding the file's bytes matter.
@@ -2349,6 +2372,7 @@ fn scan_deleted_tsk(
                                 "1".into(),
                             ],
                         )
+                        .inspect_err(|e| failure = Some(e.clone()))
                         .ok()
                     });
                     let sniffed = if entry.sniff {
@@ -2365,7 +2389,7 @@ fn scan_deleted_tsk(
                     probed
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push((index, units, header, sniffed));
+                        .push((index, units, header, sniffed, failure));
                     tick(1);
                 }
             });
@@ -2378,11 +2402,12 @@ fn scan_deleted_tsk(
     let mut entry_units: Vec<u64> = Vec::new();
     let mut entry_by_first: HashMap<u64, usize> = HashMap::new();
     summary.deleted_entries = 0;
-    for (index, units, header, sniffed) in probed {
+    let mut unread = Vec::new();
+    for (index, units, header, sniffed, failure) in probed {
         let entry = &entries[index];
         // An extensionless deleted file whose head is no video container is
         // not a video candidate.
-        if entry.sniff && sniffed.is_none() {
+        if entry.sniff && sniffed.is_none() && failure.is_none() {
             continue;
         }
         summary.deleted_entries += 1;
@@ -2394,7 +2419,11 @@ fn scan_deleted_tsk(
         let overwritten =
             units.iter().filter(|unit| !free.contains(**unit)).count() as u64 + skipped;
         let total = units.len() as u64 + skipped;
-        let grade = grade(total, overwritten);
+        let grade = if entry.sniff && failure.is_some() {
+            "unknown"
+        } else {
+            grade(total, overwritten)
+        };
         match grade {
             "intact" => summary.intact += 1,
             "partial" => summary.partial += 1,
@@ -2406,6 +2435,13 @@ fn scan_deleted_tsk(
         }
         entry_units.extend(&units);
         let mut notes = Vec::new();
+        if let Some(error) = failure {
+            notes.push(format!(
+                "inode {}: 파일 헤더 확인 불가 ({error})",
+                entry.inode
+            ));
+            unread.push(entry.inode.as_str());
+        }
         match grade {
             "intact" => notes.push("삭제 엔트리의 데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다 (덮어쓰기 흔적 없음)".to_string()),
             "partial" if skipped > 0 => notes.push(format!(
@@ -2470,6 +2506,13 @@ fn scan_deleted_tsk(
             replaced_by: Vec::new(),
             former_files: Vec::new(),
         });
+    }
+    if !unread.is_empty() {
+        summary.warnings.push(format!(
+            "삭제 파일 {}개의 헤더를 읽지 못했습니다. inode(최대 10개) {}",
+            unread.len(),
+            unread[..unread.len().min(10)].join(", ")
+        ));
     }
     entry_units.sort_unstable();
     let entry_set = UnitRuns::from_sorted(entry_units);
@@ -2543,7 +2586,7 @@ fn scan_deleted_tsk(
     // Region 2 — allocated files past their current content: a format-free
     // recorder overwrites a preallocated file from its start and leaves the
     // older recording behind it; reserved recording files hold whole ones.
-    let tails = allocated_tails(case_dir, &target, &offset_arg, unit, &tick);
+    let tails = allocated_tails(&listing, &target, &offset_arg, unit, &tick);
     summary.tail_files = tails.files;
     summary.tail_bytes = tails.runs.total() * unit;
     total_work.fetch_add(
@@ -3229,7 +3272,14 @@ fn read_unallocated(
             };
             read_unallocated(case_dir, &as_read, &raw)?;
         }
-        return crate::video_repair::rebuild_frames(case_dir, &raw, kind, target).map(|_| ());
+        return crate::video_repair::rebuild_frames(
+            case_dir,
+            Some((&candidate.image_path, candidate.partition_offset)),
+            &raw,
+            kind,
+            target,
+        )
+        .map(|_| ());
     }
     if !candidate.byte_runs.is_empty() {
         let mut image = open_image(candidate)?;
@@ -3457,6 +3507,8 @@ mod tests {
         let list = "class|host|image|first_time|unit\nblkls|unknown||1793000274|Sector\naddr|alloc\n368|f\n369|f\n370|f\n409|f\n";
         let (unit, runs) = parse_blkls_list(std::io::Cursor::new(list));
         assert_eq!(unit, "Sector");
+        let (_, mixed) = parse_blkls_list(std::io::Cursor::new("3|f\n4|f\n1|f\n2|f\n3|f\n"));
+        assert_eq!(mixed.runs, [(1, 4)]);
         assert_eq!(runs.runs, [(368, 3), (409, 1)]);
         let istat = "Directory Entry: 525\nNot Allocated\nSize: 3016\nName: _T0003~1.AVI\n\nSectors:\n368 369 370 371\n372 373 0 0\n";
         assert_eq!(parse_istat_units(istat), [368, 369, 370, 371, 372, 373]);

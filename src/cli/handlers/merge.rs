@@ -155,6 +155,13 @@ pub fn known_hash_filter(
         result.report_path.display()
     );
     println!("list digests: {}", result.list_size);
+    if result.list_size == 0 {
+        eprintln!("warning: no valid SHA-256 digests in list");
+    }
+    println!(
+        "ignored list lines: {}, unreadable index rows: {}",
+        result.ignored_list_lines, result.skipped_index_lines
+    );
     println!("known: {}", result.known_count);
     println!("unknown: {}", result.unknown_count);
     println!("unhashed: {}", result.unhashed_count);

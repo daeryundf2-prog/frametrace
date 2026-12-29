@@ -445,7 +445,13 @@ pub fn recover_from_card<R: Read + Seek>(
         if let Some(kind) = frames {
             // Now, while the healthy videos of the card can lend their header.
             let raw = target.with_extension("raw");
-            if let Err(err) = crate::video_repair::rebuild_frames(case_dir, &raw, kind, &target) {
+            if let Err(err) = crate::video_repair::rebuild_frames(
+                case_dir,
+                Some((&row.image_path, row.partition_offset)),
+                &raw,
+                kind,
+                &target,
+            ) {
                 done.failed += 1;
                 done.scan.warnings.push(format!(
                     "{}: 헤더 없는 영상을 재생용 파일로 만들지 못했습니다 — 꺼낸 데이터는 {}에 있습니다: {err}",

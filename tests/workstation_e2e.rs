@@ -619,7 +619,11 @@ fn workstation_join_cancel_leaves_nothing_behind() {
         assert!(ok, "pipeline did not reach review-ready: {body}");
         let by_name = ids_by_name(&case_dir);
         let ids: Vec<&str> = names.iter().map(|n| by_name[*n].as_str()).collect();
-        let check_body = serde_json::json!({"ids": ids, "tolerance": 1.0}).to_string();
+        let (_, meta) = http(port, "GET", "/api/records-meta", None);
+        let meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        let binding = &meta["caseBinding"];
+        let check_body =
+            serde_json::json!({"ids": ids, "caseBinding": binding, "tolerance": 1.0}).to_string();
         let (code, checked) = http_with(
             port,
             "POST",
@@ -636,7 +640,7 @@ fn workstation_join_cancel_leaves_nothing_behind() {
             "{checked}"
         );
         let plan_id = checked["plan"]["plan_id"].as_str().unwrap();
-        let join_body = serde_json::json!({"ids": ids, "plan_id": plan_id, "tolerance": 1.0});
+        let join_body = serde_json::json!({"ids": ids, "plan_id": plan_id, "caseBinding": binding, "tolerance": 1.0});
         let (_, started) = http_with(
             port,
             "POST",

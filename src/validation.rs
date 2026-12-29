@@ -207,6 +207,20 @@ fn match_line(line: &str, selector: &str) -> Option<PathBuf> {
     matches.then(|| output_path.map(PathBuf::from)).flatten()
 }
 
+/// ffprobe read the file and found no picture track in it. A file that was
+/// never probed (a card image's listing) or that ffprobe cannot read (many
+/// CCTV formats) may well be a video: neither is proof of anything.
+pub(crate) fn proven_without_video(row: &serde_json::Value) -> bool {
+    row["ffprobe_ok"] == true
+        && (row["format_name"] == "bin"
+            || row["video_codec"].as_str().is_none_or(str::is_empty)
+            || row["ffprobe"]["streams"].as_array().is_some_and(|tracks| {
+                !tracks.iter().any(|track| {
+                    track["codec_type"] == "video" && track["disposition"]["attached_pic"] != 1
+                })
+            }))
+}
+
 pub(crate) fn validation_status(probe: &ProbeSummary) -> (&'static str, &'static str) {
     if !probe.ok {
         return (

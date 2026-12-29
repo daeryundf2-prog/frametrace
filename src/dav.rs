@@ -115,6 +115,8 @@ pub struct DavFrames {
     file_len: u64,
     pos: u64,
     done: bool,
+    /// Ends quietly at the damage instead of yielding the error.
+    intact_only: bool,
 }
 
 /// Opens `path` and positions a [`DavFrames`] iterator at the first frame.
@@ -130,6 +132,7 @@ pub fn frames(path: &Path) -> Result<DavFrames, String> {
         file_len,
         pos,
         done: false,
+        intact_only: false,
     })
 }
 
@@ -148,7 +151,7 @@ impl Iterator for DavFrames {
             }
             Err(err) => {
                 self.done = true;
-                Some(Err(err))
+                (!self.intact_only).then_some(Err(err))
             }
         }
     }
@@ -200,9 +203,18 @@ impl DavFrameSummary {
 /// an error — a DAV whose frames cannot all be walked must not be logged
 /// as "0 frames" or as a partial count.
 pub fn summarize_frames(path: &Path) -> Result<DavFrameSummary, String> {
+    let (summary, error) = inspect_channels(path)?;
+    error.map_or(Ok(summary), Err)
+}
+
+/// Retain channel evidence even when no complete count can be certified.
+pub(crate) fn inspect_channels(path: &Path) -> Result<(DavFrameSummary, Option<String>), String> {
     let mut summary = DavFrameSummary::default();
     for frame in frames(path)? {
-        let frame = frame?;
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(error) => return Ok((summary, Some(error))),
+        };
         if is_video_frame(frame.stream_type) {
             *summary
                 .video_frames_by_channel
@@ -213,7 +225,7 @@ pub fn summarize_frames(path: &Path) -> Result<DavFrameSummary, String> {
             summary.audio_frames += 1;
         }
     }
-    Ok(summary)
+    Ok((summary, None))
 }
 
 impl DavFrames {
@@ -223,7 +235,19 @@ impl DavFrames {
         loop {
             let pos = self.pos;
             if pos + 20 > file_len {
-                return Ok(None);
+                // Padding ends the recording; the start of a header is a
+                // frame that was cut off.
+                let mut tail = Vec::new();
+                file.seek(SeekFrom::Start(pos))
+                    .and_then(|_| (&mut *file).take(4).read_to_end(&mut tail))
+                    .map_err(|err| format!("failed to read DAV tail at {pos}: {err}"))?;
+                if tail.is_empty() || !b"DHAV".starts_with(&tail) {
+                    return Ok(None);
+                }
+                return Err(format!(
+                    "incomplete DAV header at offset {pos}: {} bytes left",
+                    file_len - pos
+                ));
             }
             match Self::read_frame(file, file_len, pos)? {
                 FrameStep::End => return Ok(None),
@@ -336,14 +360,7 @@ fn is_video_frame(stream_type: u8) -> bool {
 /// Video channels seen by a streaming walk that stops at the first frame
 /// error: what a decoder fed the whole file would mix.
 fn video_channels_seen(path: &Path) -> Result<BTreeMap<u16, u64>, String> {
-    let mut channels = BTreeMap::new();
-    for frame in frames(path)? {
-        let Ok(frame) = frame else { break };
-        if is_video_frame(frame.stream_type) {
-            *channels.entry(frame.channel).or_insert(0u64) += 1;
-        }
-    }
-    Ok(channels)
+    Ok(inspect_channels(path)?.0.video_frames_by_channel)
 }
 
 /// `channel 0: 10 frames, channel 1: 10 frames`.
@@ -391,13 +408,15 @@ pub fn refuse_mixed_channels(source: &Path, purpose: &str) -> Result<(), String>
 /// so memory stays bounded by one 64 KiB copy buffer regardless of the
 /// file's frame count. A walk error mid-file fails the extraction and
 /// removes the partial ES output — it is never returned as a short
-/// "successful" stream.
+/// "successful" stream. A named `channel` is the split of a multi-camera
+/// recording, whose damage the caller reports: it keeps the frames before.
 pub fn extract_video_es(
     dav_path: &Path,
     es_output: &Path,
     channel: Option<u16>,
 ) -> Result<(u64, usize, Option<u16>), String> {
-    let walk = frames(dav_path)?;
+    let mut walk = frames(dav_path)?;
+    walk.intact_only = channel.is_some();
     if let Some(parent) = es_output.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create ES output directory: {err}"))?;
@@ -593,7 +612,9 @@ pub fn es_timing(dav_path: &Path, mut channel: Option<u16>) -> Result<EsTiming, 
     // The latest dated picture: (its place in `times`' clock, its date).
     let mut anchor: Option<(i64, i64)> = None;
     let (mut clock_jumps, mut largest_jump_seconds) = (0u32, 0i64);
-    for frame in frames(dav_path)? {
+    let mut walk = frames(dav_path)?;
+    walk.intact_only = channel.is_some();
+    for frame in walk {
         let frame = frame?;
         if !is_video_frame(frame.stream_type)
             || *channel.get_or_insert(frame.channel) != frame.channel
@@ -861,6 +882,18 @@ mod tests {
         assert_eq!(summary.audio_frames, 1);
         assert_eq!(summary.channels_json(), r#"{"1":1,"2":3}"#);
 
+        for n in [16, 20] {
+            let mut cut = bytes.clone();
+            cut.extend(&build_frame(STREAM_VIDEO_I, 3, b"F")[..n]);
+            std::fs::write(&path, cut).unwrap();
+            let (seen, error) = super::inspect_channels(&path).unwrap();
+            assert_eq!(seen, summary);
+            assert!(error.is_some());
+        }
+        for padding in [&[0u8; 12][..], b"\xff\xff\xff"] {
+            std::fs::write(&path, [bytes.as_slice(), padding].concat()).unwrap();
+            assert_eq!(summarize_frames(&path).unwrap(), summary);
+        }
         // Same file with a corrupted last footer: an error, never a count.
         let last = bytes.len() - 8;
         bytes[last] = 0xFF;

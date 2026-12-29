@@ -636,6 +636,14 @@ pub(crate) fn cancel_write_ops(guard: &mut JobState) -> usize {
 /// Refused once shutdown was requested or while finalize seals the case;
 /// `busy` alone does not block (examiners capture frames during phase 2).
 pub(crate) fn try_begin_write_op(state: &SharedState) -> Result<(WriteOpLease, PathBuf), String> {
+    begin_write(state, None)
+}
+
+pub(crate) fn begin_write(
+    state: &SharedState,
+    request: Option<&Request>,
+) -> Result<(WriteOpLease, PathBuf), String> {
+    let binding = request.and_then(|r| body_value(&r.body, "caseBinding"));
     let mut guard = state_lock(state);
     if let Some(refusal) = shutdown_refusal(&guard) {
         return Err(refusal);
@@ -648,6 +656,9 @@ pub(crate) fn try_begin_write_op(state: &SharedState) -> Result<(WriteOpLease, P
     let Some(case_dir) = guard.case_dir.clone() else {
         return Err("먼저 케이스를 열거나 분석을 실행하십시오.".to_string());
     };
+    if request.is_some() && !guard.matches_binding(binding.as_deref()) {
+        return Err("케이스가 바뀌었습니다. 다시 불러오십시오.".into());
+    }
     guard.write_ops += 1;
     guard.next_write_op_id = guard.next_write_op_id.wrapping_add(1);
     let id = guard.next_write_op_id;

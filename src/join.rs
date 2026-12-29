@@ -1957,10 +1957,18 @@ pub fn plan_with_tools(
             segment.probe = facts;
         }
     }
-    Ok(build_plan(
-        inputs.into_iter().flatten().collect(),
-        tolerance,
-    ))
+    let mut result = build_plan(inputs.into_iter().flatten().collect(), tolerance);
+    // A plan is an approval of this case and these files: their size, time
+    // (to the nanosecond) and indexed digest. The join reads and hashes
+    // every byte once and refuses one that differs from its index; hashing
+    // here as well would make the check wait for hours of footage.
+    let case = crate::util::canonicalize_display(case_dir).map_err(|e| e.to_string())?;
+    result.plan_id = crate::sha256::digest_bytes(
+        serde_json::json!([crate::scan::source_key(&case), result.plan_id])
+            .to_string()
+            .as_bytes(),
+    );
+    Ok(result)
 }
 
 fn probe_parallel(ffprobe: &str, jobs: &[(usize, PathBuf)]) -> Vec<ProbeFacts> {
@@ -2640,6 +2648,7 @@ fn compute_plan_id(plan: &JoinPlan, not_indexed: &[(String, String)]) -> String 
                 "path": s.source_path.to_string_lossy(),
                 "size": s.size_bytes,
                 "mtime": s.modified_unix,
+                "modified_nanos":s.modified_nanos.map(|n|n.to_string()),
                 "sha256_indexed": s.sha256_indexed,
                 "duration": s.probe.duration_seconds.map(|d| format!("{d:.6}")),
                 "probe_ok": s.probe.ok,
@@ -3916,7 +3925,18 @@ fn run_inner(
     for (index, segment) in plan.segments.iter().enumerate() {
         write_progress(&temps.progress, "hash", index as u64, n);
         stat_matches(segment)?;
-        live_hashes.push(audit::digest_file(&segment.source_path)?);
+        let hash = audit::digest_file(&segment.source_path)?;
+        if segment
+            .sha256_indexed
+            .as_deref()
+            .is_some_and(|expected| !expected.eq_ignore_ascii_case(&hash))
+        {
+            return Err(format!(
+                "{}: 색인과 원본 SHA-256이 다릅니다. 원본을 재확인하십시오.",
+                segment.id
+            ));
+        }
+        live_hashes.push(hash);
     }
     write_progress(&temps.progress, "hash", n, n);
 
@@ -4072,8 +4092,10 @@ fn run_inner(
                     "source": start.as_ref().map(|s| s.source),
                 },
                 "duration_seconds": segment.probe.duration_seconds.map(r3),
-                "output_offset_seconds": r3(segment.output_offset_seconds),
-                "output_end_seconds": r3(segment.output_offset_seconds + segment.duration()),
+                "planned_output_offset_seconds": r3(segment.output_offset_seconds),
+                "planned_output_end_seconds": r3(segment.output_offset_seconds + segment.duration()),
+                "output_offset_seconds": segment_check.boundaries.get(index).and_then(|b|b.2).map(r3),
+                "output_end_seconds": segment_check.boundaries.get(index+1).map_or(observed,|b|b.2).map(r3),
             })
         })
         .collect::<Vec<_>>();
@@ -4756,6 +4778,9 @@ mod tests {
         let mut sized = make();
         sized[0].size_bytes += 1;
         assert_ne!(plan_of(sized).plan_id, base);
+        let mut precise = make();
+        precise[0].modified_nanos = Some(100_000_001);
+        assert_ne!(plan_of(precise).plan_id, base);
         let mut touched = make();
         touched[1].modified_unix = Some(2);
         assert_ne!(plan_of(touched).plan_id, base);

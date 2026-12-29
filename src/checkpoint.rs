@@ -123,6 +123,18 @@ impl RunCheckpoint {
         fingerprint: &str,
         mode: ResumeMode,
     ) -> Result<Self, String> {
+        Self::begin_compatible(path, kind, fingerprint, None, mode)
+    }
+
+    /// A caller accepting a weaker historical fingerprint must validate
+    /// the saved work against the current input before using any of it.
+    pub(crate) fn begin_compatible(
+        path: &Path,
+        kind: &str,
+        fingerprint: &str,
+        legacy: Option<&str>,
+        mode: ResumeMode,
+    ) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("failed to create checkpoint directory: {err}"))?;
@@ -158,7 +170,9 @@ impl RunCheckpoint {
         if mode != ResumeMode::Disabled && !text.trim().is_empty() {
             match parse_checkpoint(&text, path, kind) {
                 Ok(Some((prior_run_id, prior_fingerprint, prior_lines))) => {
-                    if prior_fingerprint == fingerprint {
+                    if prior_fingerprint == fingerprint
+                        || legacy == Some(prior_fingerprint.as_str())
+                    {
                         resumed = true;
                         run_id = prior_run_id;
                         lines = prior_lines;

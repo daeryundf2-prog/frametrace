@@ -395,9 +395,16 @@ async function unitTests() {
   assert.ok(repOut.ok && repOut.reportError === 'make-report failed', 'B7: report_error is surfaced beside a successful save');
   // B3/B6: paging follows next_offset until null.
   const pages = [];
-  grid.getPaged = async (url) => { const o = Number(new URL(url, 'http://x').searchParams.get('offset')); pages.push(o); return { ok: true, count: 5, next_offset: o + 2 < 5 ? o + 2 : null, conflicts: [o, o + 1].filter(n => n < 5).map(n => ({ id: 'c' + n })) }; };
-  const paged = await runInNewContext(fn('readPagedList') + '\nCONFLICT_PAGE=500;CONFLICT_PAGES_MAX=2000;\nreadPagedList(getPaged, "/api/mark-conflicts", d => d.conflicts);', grid);
+  grid.DATA = { caseBinding: 'case-a' };
+  grid.getPaged = async (url) => { const o = Number(new URL(url, 'http://x').searchParams.get('offset')); pages.push(o); return { ok: true, caseBinding: grid.DATA.caseBinding, count: 5, next_offset: o + 2 < 5 ? o + 2 : null, conflicts: [o, o + 1].filter(n => n < 5).map(n => ({ id: 'c' + n })) }; };
+  const paged = await runInNewContext(fn('sameViewerCase') + '\n' + fn('readPagedList') + '\nCONFLICT_PAGE=500;CONFLICT_PAGES_MAX=2000;\nreadPagedList(getPaged, "/api/mark-conflicts", d => d.conflicts);', grid);
   assert.equal(JSON.stringify([paged.map(c => c.id), pages]), '[["c0","c1","c2","c3","c4"],[0,2,4]]', 'B3: every page read via next_offset');
+  const switched = async url => {
+    const page = await grid.getPaged(url);
+    if (pages.at(-1) !== 0) page.caseBinding = 'case-b';
+    return page;
+  };
+  await assert.rejects(grid.readPagedList(switched, '/api/mark-conflicts', d => d.conflicts), /case changed/);
   console.log('PASS VM chunking (2000 ids / 1 MiB), 413 halving, per-id outcome merge, busy/retry, report_error, next_offset paging');
   // Drafts (§10.3): one key per id, ft.draft.<case>.<writer>.<id>. Hydration
   // replays this window's drafts and those of a CLOSED writer — never a live
@@ -2872,7 +2879,7 @@ async function r6TrackU({ fn, source, runInNewContext, assert, ex }) {
   // server's `unreadable` files are collected over the pages (once each).
   const seen = [];
   const items = Array.from({ length: 800 }, (_, i) => ({ id: 'q' + i, seq: 4, cursor: '4:' + i }));
-  const pg = { get: async (url) => {
+  const pg = { DATA: {}, get: async (url) => {
     const q = new URL(url, 'http://x').searchParams;
     seen.push(q.has('after') ? 'a' + q.get('after') : 'o' + q.get('offset'));
     const start = q.has('after') ? items.findIndex((e) => e.cursor === q.get('after')) + 1 : 0;
@@ -2880,7 +2887,7 @@ async function r6TrackU({ fn, source, runInNewContext, assert, ex }) {
     const more = start + page.length < items.length;
     return { ok: true, count: 800, next_after: more ? page.at(-1).cursor : null, entries: page, unreadable: [{ file: '0005.json', error: 'EOF' }, { file: '0006.json', error: 'utf-8' }] };
   } };
-  const got = await runInNewContext(fn('readPagedList') + '\nCONFLICT_PAGE=500;CONFLICT_PAGES_MAX=2000;\nreadPagedList(get, "/api/marks-pending", d => d.entries);', pg);
+  const got = await runInNewContext(fn('sameViewerCase') + '\n' + fn('readPagedList') + '\nCONFLICT_PAGE=500;CONFLICT_PAGES_MAX=2000;\nreadPagedList(get, "/api/marks-pending", d => d.entries);', pg);
   assert.ok(got.length === 800 && new Set(got.map((e) => e.id)).size === 800 && !got.truncated && JSON.stringify(seen) === '["o0","a4:499"]', 'U1: 800 ids of one file across the page boundary by string cursor: ' + JSON.stringify(seen));
   assert.ok(Array.isArray(got.unreadable) && got.unreadable.length === 2, 'U2: unreadable queue files carried (once per file over 2 pages): ' + JSON.stringify(got.unreadable));
   // (R7 U3: the source-regex check that the queue load shows them is gone —
@@ -2888,12 +2895,12 @@ async function r6TrackU({ fn, source, runInNewContext, assert, ex }) {
   console.log('PASS VM R6 U1/U2 string cursor across a file boundary, unreadable queue files kept');
   // R7 U9: entries without a file name are not ONE file: two nameless
   // entries (repeated on both pages) count two, a named one counts once.
-  const nl = { get: async (url) => {
+  const nl = { DATA: {}, get: async (url) => {
     const q = new URL(url, 'http://x').searchParams;
     const second = q.has('after');
     return { ok: true, count: 2, next_after: second ? null : 'c1', entries: [{ id: second ? 'b' : 'a', cursor: second ? 'c2' : 'c1' }], unreadable: [{ error: 'EOF' }, { file: '', error: 'utf-8' }, { file: '0009.json', error: 'x' }] };
   } };
-  const gotNl = await runInNewContext(fn('readPagedList') + '\nCONFLICT_PAGE=500;CONFLICT_PAGES_MAX=2000;\nreadPagedList(get, "/api/marks-pending", d => d.entries);', nl);
+  const gotNl = await runInNewContext(fn('sameViewerCase') + '\n' + fn('readPagedList') + '\nCONFLICT_PAGE=500;CONFLICT_PAGES_MAX=2000;\nreadPagedList(get, "/api/marks-pending", d => d.entries);', nl);
   assert.ok(Array.isArray(gotNl.unreadable) && gotNl.unreadable.length === 3, 'R7 U9: two nameless unreadable entries are two files (+1 named), not merged into one: ' + JSON.stringify(gotNl.unreadable));
   console.log('PASS VM R7 U9 nameless unreadable queue entries are counted apart');
 
@@ -3044,13 +3051,13 @@ async function r5TrackU({ fn, source, grid, state, runInNewContext, assert, appS
   // U1 transport: the unsafe group goes alone; a server that predates -1
   // (parse refusal, or patch-v1) never applies it — each id becomes a
   // conflict against the case's current value instead.
-  const sendSrc = [fn('splitUnsafeBase'), fn('unsafeBaseRefused'), fn('sendUnsafeGroup'), fn('holdUnsafeLocally'), fn('mergeSaveResult'), fn('splitByExaminer'),
+  const sendSrc = [fn('splitUnsafeBase'), fn('unsafeBaseRefused'), fn('sendUnsafeGroup'), fn('holdUnsafeLocally'), fn('sameViewerCase'), fn('mergeSaveResult'), fn('splitByExaminer'),
     fn('splitPayloadChunks'), fn('legacyPayloadBody'), fn('sendPayloadChunks'), fn('serverAnnotationMap'), fn('annotationMarkId'), fn('normRange'), fn('rangeValid'), payloadSrc].join('\n') +
     '\nPAYLOAD_CHUNK_IDS=2000;PAYLOAD_CHUNK_BYTES=1048576;PAYLOAD_CHUNK_MIN_IDS=50;saveChunkIds=2000;saveLegacyProtocol=false;';
   const body = { schema_version: 2, protocol: 'patch-v2', case_id: 'c', examiner: 'x', client_id: 'w1', exported_unix: 1,
     base_revisions: { s1: -1, n1: 3 }, marks: [{ id: 's1', status: 'reviewed', marked_unix: 1, note: '', examiner: 'x', tags: [], range: { in: null, out: null } }, { id: 'n1', status: 'important', marked_unix: 1, note: '', examiner: 'x', tags: [], range: { in: null, out: null } }], tags: [], deleted_ids: [] };
   const posts = [];
-  const u = { posts, body, t: k => k,
+  const u = { DATA: {}, posts, body, t: k => k,
     fetchJsonOrNull: async () => ({ ok: true, annotations: { marks: [{ record_id: 's1', status: 'important', note: 'srv' }], tags: [], revisions: { s1: 4 } } }) };
   u.pushMarksToCase = async b => { posts.push(b); if (Object.values(b.base_revisions).includes(-1)) return { ok: false, error: 'marks file x (patch-v2): base_revisions["s1"] must be a non-negative integer' }; return { ok: true, protocol: 'patch-v2', applied: Object.fromEntries(b.marks.map(m => [m.id, 4])), conflicts: [] }; };
   runInNewContext(sendSrc, u);
@@ -3070,10 +3077,10 @@ async function r5TrackU({ fn, source, grid, state, runInNewContext, assert, appS
 
   // S11 ↔ U: cursor paging (next_after → ?after=), truncation flag (U4).
   const seenQ = [];
-  const pg = { get: async url => { const q = new URL(url, 'http://x').searchParams; seenQ.push(q.has('after') ? 'a' + q.get('after') : 'o' + q.get('offset'));
+  const pg = { DATA: {}, get: async url => { const q = new URL(url, 'http://x').searchParams; seenQ.push(q.has('after') ? 'a' + q.get('after') : 'o' + q.get('offset'));
     const after = q.has('after') ? Number(q.get('after')) : 0; const ids = [after + 1, after + 2].filter(n => n <= 5);
     return { ok: true, count: 5, next_after: ids.at(-1) < 5 ? ids.at(-1) : null, entries: ids.map(n => ({ id: 'q' + n })) }; } };
-  const cur = await runInNewContext(fn('readPagedList') + '\nCONFLICT_PAGE=500;CONFLICT_PAGES_MAX=2000;\nreadPagedList(get, "/api/marks-pending", d => d.entries);', pg);
+  const cur = await runInNewContext(fn('sameViewerCase') + '\n' + fn('readPagedList') + '\nCONFLICT_PAGE=500;CONFLICT_PAGES_MAX=2000;\nreadPagedList(get, "/api/marks-pending", d => d.entries);', pg);
   assert.equal(JSON.stringify([cur.map(e => e.id), seenQ, !!cur.truncated]), '[["q1","q2","q3","q4","q5"],["o0","a2","a4"],false]', 'S11: next_after cursors are followed with ?after=');
   pg.get = async () => ({ ok: true, count: 5, next_offset: null, entries: [{ id: 'q1' }, { id: 'q2' }] });
   const short = await runInNewContext('readPagedList(get, "/api/marks-pending", d => d.entries);', pg);

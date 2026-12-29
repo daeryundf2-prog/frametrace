@@ -156,7 +156,7 @@ function renderDetails() {
   if (teleTitle && telePane) {
     teleTitle.hidden = !mediaSrc;
     const tele = record.telemetry;
-    if (tele && Array.isArray(tele.points) && tele.points.length) {
+    if (tele && (tele.trust_note || tele.note || tele.unparsed_streams?.length || tele.points?.length)) {
       telePane.hidden = false;
       // Redraw only when the report (or locale of its caption) changes.
       const teleKey = record.id + "|" + state.locale;
@@ -198,7 +198,7 @@ function renderDetails() {
     [t("detail.origPath"), record.originalPath ? `<code>${escapeHtml(record.originalPath)}</code>` : "-"],
     [t("detail.path"), `<code>${escapeHtml(record.path)}</code>`],
     [t("detail.codec"), escapeHtml(record.codec)],
-    ["SHA-256", `<code>${escapeHtml(record.sha256)}</code>`],
+    ["SHA-256", `<code>${escapeHtml(record.sha256 !== "-" ? record.sha256 : record.hashStatus || "-")}</code>`],
     [t("detail.offset"), record.offset != null ? String(record.offset) : "-"]
   ].map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${v}</dd>`).join("");
   // tag editor for the selected evidence
@@ -514,7 +514,9 @@ function renderMetrics() {
     // FOR-09: a partial record list the examiner chose to continue with
     // stays flagged for the whole session, above inspection warnings.
     const parts = [];
-    if (DATA.loadWarning) {
+    if (DATA.liveIndex?.skipped) {
+      parts.push(`<b>${escapeHtml(tf("warn.skippedRows", { n: DATA.liveIndex.skipped }))}</b>`);
+    } else if (DATA.loadWarning) {
       parts.push(`<b>${escapeHtml(tf("warn.partialLoad", { n: DATA.loadWarning.loaded, total: DATA.loadWarning.total }))}</b>`);
     }
     if (inspectionWarnings.length) {

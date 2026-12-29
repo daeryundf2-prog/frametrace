@@ -10,13 +10,10 @@ pub(crate) fn api_capture_frame(request: &Request, state: &SharedState) -> Strin
     // S1: registered as a write op for its whole run, so shutdown,
     // finalize and open-case wait for (refuse during) the capture instead
     // of racing it.
-    let (_write_op, case_dir) = match try_begin_write_op(state) {
+    let (_write_op, case_dir) = match super::state::begin_write(state, Some(request)) {
         Ok(op) => op,
         Err(err) => return api_err(&err),
     };
-    if !state_lock(state).matches_binding(body_value(&request.body, "caseBinding").as_deref()) {
-        return api_err("케이스가 바뀌었습니다. 다시 불러오십시오.");
-    }
     let id = body_value(&request.body, "id").unwrap_or_default();
     if id.trim().is_empty() || id.len() > 512 || id.chars().any(char::is_control) {
         return api_err("증거 id가 올바르지 않습니다.");
@@ -131,16 +128,13 @@ const KEPT_FINISHED_CLIP_JOBS: usize = 32;
 /// [`api_export_clip`] parameterised on the CLI executable (tests).
 pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: &Path) -> String {
     let binding = body_value(&request.body, "caseBinding");
-    let (_lease, case_dir) = match try_begin_write_op(state) {
+    let (_lease, case_dir) = match super::state::begin_write(state, Some(request)) {
         Ok(pair) => pair,
         Err(err) => return api_err(&err),
     };
     // Registration below repeats the busy check under its own lock.
     let busy = {
         let guard = state_lock(state);
-        if !guard.matches_binding(binding.as_deref()) {
-            return api_err("케이스가 바뀌었습니다. 다시 불러오십시오.");
-        }
         guard.busy.then(|| guard.busy_refusal(CLIP_BUSY_ERROR))
     };
     let id = body_value(&request.body, "id").unwrap_or_default();
@@ -203,13 +197,15 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
     // The range was marked on the review proxy (it begins at 0).
     let from_proxy = body_value(&request.body, "from_proxy").as_deref() == Some("true");
     let source_version = match crate::video_export::resolve_video_source(&case_dir, &selector) {
-        Ok(source) => match crate::media_receipt::review_digest(&source) {
+        Ok(source) => match audit::digest_file(&source) {
             Ok(hash) => {
-                if binding.is_some() && id.starts_with("vid_") {
+                if id.starts_with("vid_") {
                     let expected = body_value(&request.body, "path").unwrap_or_default();
                     let indexed = audit::indexed_source_hash(&case_dir, &id, &source);
                     let supplied = body_value(&request.body, "sha256");
-                    if source.to_str() != Some(expected.as_str())
+                    if (binding.is_some()
+                        && crate::scan::source_key(&source)
+                            != crate::scan::source_key(Path::new(&expected)))
                         || [indexed, supplied]
                             .iter()
                             .flatten()
@@ -230,13 +226,13 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
         Err(_) => String::new(),
     };
     let key = format!(
-        "{source_version}:{}\u{1f}{selector}\u{1f}{start:.3}\u{1f}{duration:.3}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}\u{1f}{from_proxy}",
+        "{source_version}:{}\u{1f}{selector}\u{1f}{start:.6}\u{1f}{duration:.6}\u{1f}{burn_in}\u{1f}{}\u{1f}{hash_source}\u{1f}{from_proxy}",
         case_dir.display(),
         exhibit.as_deref().unwrap_or_default()
     );
     // Dedupe first: an identical request joins the existing job even while
     // another job holds `busy` (it is the same, already-approved export).
-    if let Some(existing) = find_reusable_clip_job(state, &key) {
+    if let Some(existing) = find_reusable_clip_job(state, &key, &case_dir) {
         return clip_response(&existing, true);
     }
     if let Some(refusal) = busy {
@@ -314,9 +310,9 @@ pub(crate) fn export_clip_with_exe(request: &Request, state: &SharedState, exe: 
         "--format".into(),
         "mp4".into(),
         "--start".into(),
-        format!("{start:.3}"),
+        format!("{start:.6}"),
         "--duration".into(),
-        format!("{duration:.3}"),
+        format!("{duration:.6}"),
         "--output".into(),
         job.output.to_string_lossy().to_string(),
     ];
@@ -381,16 +377,6 @@ pub(crate) fn check_index_video_id(id: &str) -> Result<(), String> {
 }
 
 /// The open case and, when a job holds `busy`, the refusal to answer with.
-fn open_case_and_busy(state: &SharedState) -> Result<(PathBuf, Option<String>), String> {
-    let guard = state_lock(state);
-    let case_dir = guard
-        .case_dir
-        .clone()
-        .ok_or("먼저 케이스를 열거나 분석을 실행하십시오.")?;
-    let busy = guard.busy.then(|| guard.busy_refusal(CLIP_BUSY_ERROR));
-    Ok((case_dir, busy))
-}
-
 /// Whether a clip/join job may be registered.
 enum ClipAdmission {
     New,
@@ -439,7 +425,7 @@ fn admit_clip_job(guard: &JobState, key: &str, case_dir: &Path) -> ClipAdmission
 
 /// A running (not cancel-pending) job with `key`, or a finished one whose clip is still on disk
 /// with the recorded size (so a deleted/replaced clip is exported anew).
-fn find_reusable_clip_job(state: &SharedState, key: &str) -> Option<ClipJob> {
+fn find_reusable_clip_job(state: &SharedState, key: &str, case_dir: &Path) -> Option<ClipJob> {
     // Candidates are cloned under the lock; the on-disk check runs after
     // it is released (no file I/O while holding the state lock).
     let candidates: Vec<ClipJob> = state_lock(state)
@@ -459,6 +445,19 @@ fn find_reusable_clip_job(state: &SharedState, key: &str) -> Option<ClipJob> {
         .cloned()
         .collect();
     candidates.into_iter().find(|job| {
+        if job.state == "done"
+            && let Some(join) = &job.join
+        {
+            return read_join_log(case_dir)
+                .ok()
+                .and_then(|entries| logged_join_entry(&entries, &join.tag, &join.plan_id))
+                .and_then(|entry| verify_logged_join(case_dir, &entry).ok())
+                .is_some_and(|done| {
+                    done.output == job.output
+                        && Some(done.manifest_rel) == join.manifest_rel
+                        && Some(done.sha256) == job.sha256
+                });
+        }
         job.state == "running"
             || (std::fs::metadata(&job.output).is_ok_and(|meta| Some(meta.len()) == job.size_bytes)
                 && job.sha256.as_deref().is_some_and(|expected| {
@@ -832,9 +831,13 @@ pub(crate) fn join_check_with_tools(
     state: &SharedState,
     tools: &crate::join::Tools,
 ) -> String {
-    let (case_dir, busy) = match open_case_and_busy(state) {
+    let (_lease, case_dir) = match super::state::begin_write(state, Some(request)) {
         Ok(open) => open,
         Err(err) => return api_err(&err),
+    };
+    let busy = {
+        let guard = state_lock(state);
+        guard.busy.then(|| guard.busy_refusal(CLIP_BUSY_ERROR))
     };
     let parsed = match parse_join_request(&request.body) {
         Ok(parsed) => parsed,
@@ -883,7 +886,7 @@ pub(crate) fn join_check_with_tools(
             guard.join_plan_bytes.drain(..excess);
         }
     }
-    serde_json::json!({"ok": true, "plan": plan.to_json()}).to_string()
+    serde_json::json!({"ok": true, "caseBinding":state_lock(state).case_binding(), "plan": plan.to_json()}).to_string()
 }
 
 /// `POST /api/join {ids, plan_id, tolerance}`: starts `join-video` as a
@@ -900,9 +903,13 @@ pub(crate) fn api_join(request: &Request, state: &SharedState) -> String {
 
 /// [`api_join`] parameterised on the CLI executable (tests).
 pub(crate) fn join_with_exe(request: &Request, state: &SharedState, exe: &Path) -> String {
-    let (case_dir, busy) = match open_case_and_busy(state) {
+    let (_lease, case_dir) = match super::state::begin_write(state, Some(request)) {
         Ok(open) => open,
         Err(err) => return api_err(&err),
+    };
+    let busy = {
+        let guard = state_lock(state);
+        guard.busy.then(|| guard.busy_refusal(CLIP_BUSY_ERROR))
     };
     let parsed = match parse_join_request(&request.body) {
         Ok(parsed) => parsed,
@@ -919,7 +926,20 @@ pub(crate) fn join_with_exe(request: &Request, state: &SharedState, exe: &Path) 
         sorted.join("\u{1e}"),
         parsed.tolerance
     );
-    if let Some(existing) = find_reusable_clip_job(state, &key) {
+    if let Some(existing) = find_reusable_clip_job(state, &key, &case_dir) {
+        if existing.state == "done"
+            && (body_value(&request.body, "caseBinding").is_some()
+                || case_dir
+                    .join("db/videos.jsonl")
+                    .try_exists()
+                    .unwrap_or(true))
+        {
+            match crate::join::plan(&case_dir, &parsed.ids, parsed.tolerance) {
+                Ok(current) if current.plan_id == plan_id => (),
+                Ok(_) => return api_err(crate::join::PLAN_CHANGED_MESSAGE),
+                Err(err) => return api_err(&err),
+            }
+        }
         return clip_response(&existing, true);
     }
     if let Some(refusal) = busy {
@@ -1356,13 +1376,12 @@ fn run_join_job(state: &SharedState, exe: &Path, id: &str, args: &[String], case
 }
 
 /// `POST /api/telemetry`: return the telemetry artifact for a record,
-/// extracting it lazily via `extract-telemetry` when absent. Same
+/// freshly extracted and checked against its audit entry. Same
 /// selector/path confinement rules as export-clip.
 pub(crate) fn api_telemetry(request: &Request, state: &SharedState) -> String {
-    let case_dir = state_lock(state).case_dir.clone();
-    let Some(case_dir) = case_dir else {
-        return "{\"ok\":false,\"error\":\"먼저 케이스를 열거나 분석을 실행하십시오.\"}"
-            .to_string();
+    let (_lease, case_dir) = match super::state::begin_write(state, Some(request)) {
+        Ok(open) => open,
+        Err(err) => return api_err(&err),
     };
     let _busy = match try_acquire_busy(state) {
         Ok(guard) => guard,
@@ -1385,7 +1404,7 @@ pub(crate) fn api_telemetry(request: &Request, state: &SharedState) -> String {
     // DATA.telemetry[sanitized-id], so a path selector must never leak
     // into the filename.
     let artifact = crate::telemetry::artifact_path(&case_dir, &id);
-    if !artifact.is_file() {
+    {
         let source = match crate::video_export::resolve_video_source(&case_dir, &selector) {
             Ok(p) => p,
             Err(err) => return serde_json::json!({"ok": false, "error": err}).to_string(),
@@ -1400,13 +1419,16 @@ pub(crate) fn api_telemetry(request: &Request, state: &SharedState) -> String {
             return format!("{{\"ok\":false,\"error\":{}}}", json_string(&err));
         }
     }
-    match std::fs::read_to_string(&artifact) {
-        Ok(text) => format!("{{\"ok\":true,\"report\":{}}}", text),
-        Err(err) => format!(
-            "{{\"ok\":false,\"error\":{}}}",
-            json_string(&format!("텔레메트리 결과를 읽지 못했습니다: {err}"))
-        ),
+    let reports = crate::telemetry::checked_reports(&case_dir, Some(&artifact));
+    let report = &reports[crate::util::sanitize_filename(&id)];
+    if report.is_null() || report["trust"] == "unauth" {
+        return api_err(
+            report["trust_note"]
+                .as_str()
+                .unwrap_or("추출 결과를 확인할 수 없습니다."),
+        );
     }
+    serde_json::json!({"ok":true,"report":report}).to_string()
 }
 
 /// `POST /api/transcode-queue`: batch-transcode every browser-unplayable /
@@ -1414,10 +1436,9 @@ pub(crate) fn api_telemetry(request: &Request, state: &SharedState) -> String {
 /// `ids` (comma-separated) restricts the queue; `force` re-runs even when
 /// a proxy already exists.
 pub(crate) fn api_transcode_queue(request: &Request, state: &SharedState) -> String {
-    let case_dir = state_lock(state).case_dir.clone();
-    let Some(case_dir) = case_dir else {
-        return "{\"ok\":false,\"error\":\"먼저 케이스를 열거나 분석을 실행하십시오.\"}"
-            .to_string();
+    let (_lease, case_dir) = match super::state::begin_write(state, Some(request)) {
+        Ok(open) => open,
+        Err(err) => return api_err(&err),
     };
     let _busy = match try_acquire_busy(state) {
         Ok(guard) => guard,
@@ -1516,7 +1537,7 @@ pub(crate) fn api_proxy(request: &Request, state: &SharedState) -> String {
     // A write op, not the job lease: playing an AVI must not wait for a
     // background case job (the deleted-video scan of a whole card can run
     // for many minutes). Shutdown and finalize still wait for it.
-    let (write_op, case_dir) = match try_begin_write_op(state) {
+    let (write_op, case_dir) = match super::state::begin_write(state, Some(request)) {
         Ok(op) => op,
         Err(err) => return api_err(&err),
     };
@@ -1575,10 +1596,7 @@ pub(crate) fn api_proxy(request: &Request, state: &SharedState) -> String {
             }
         }
     };
-    format!(
-        "{{\"ok\":true,\"path\":{}}}",
-        json_string(proxy.to_string_lossy().as_ref())
-    )
+    serde_json::json!({"ok":true, "caseBinding":state_lock(state).case_binding(), "path":proxy.to_string_lossy()}).to_string()
 }
 
 /// `POST /api/repair-video` `{id, path}`: build a playable derived copy of
@@ -1587,10 +1605,9 @@ pub(crate) fn api_proxy(request: &Request, state: &SharedState) -> String {
 /// `artifacts/Recovery/Repaired/` and its `repair-video` audit entry is
 /// returned so the viewer can list it at once.
 pub(crate) fn api_repair_video(request: &Request, state: &SharedState) -> String {
-    let case_dir = state_lock(state).case_dir.clone();
-    let Some(case_dir) = case_dir else {
-        return "{\"ok\":false,\"error\":\"먼저 케이스를 열거나 분석을 실행하십시오.\"}"
-            .to_string();
+    let (_lease, case_dir) = match super::state::begin_write(state, Some(request)) {
+        Ok(open) => open,
+        Err(err) => return api_err(&err),
     };
     let _busy = match try_acquire_busy(state) {
         Ok(guard) => guard,
@@ -1762,7 +1779,7 @@ pub(crate) fn api_export_selected_with(
     }
     // S1: a write op for the whole batch (copies, hashes, manifest), so
     // shutdown / finalize / open-case cannot tear the export bundle.
-    let (write_op, case_dir) = match try_begin_write_op(state) {
+    let (write_op, case_dir) = match super::state::begin_write(state, Some(request)) {
         Ok(op) => op,
         Err(err) => return api_err(&err),
     };
@@ -1956,7 +1973,7 @@ pub(crate) fn api_export_selected_with(
     let audit_result = audit::append_chained_jsonl(
         &audit_log,
         &format!(
-            "{{\"event\":\"selection-export\",\"export_dir\":{},\"items\":{items_total},\"items_done\":{items_done},\"cancelled\":{cancelled},\"copied\":{copied},\"skipped\":{skipped},\"unix\":{stamp}}}",
+            "{{\"event\":\"selection-export\",\"export_dir\":{},\"items\":{items_total},\"items_done\":{items_done},\"cancelled\":{cancelled},\"copied\":{copied},\"skipped\":{skipped},\"exported_unix\":{stamp}}}",
             json_string(&export_dir.to_string_lossy()),
         ),
     );

@@ -55,12 +55,25 @@ function recordingNameTime(name) {
 
 // Footage found without a directory entry of its own (record.fragment) has no
 // recorded name, time or camera: a name it carries is another file's.
-function recordingTimeFor(record) {
-  if (record.fragment) return null;
-  for (const candidate of [record.originalPath, record.name, record.path]) {
-    const parsed = recordingNameTime(candidate);
+function fileRecordingTime(record) {
+  for (const path of [record.originalPath, record.name, record.path]) {
+    const parsed = recordingNameTime(String(path || "").split(/[\\/]/).pop());
     if (parsed) return parsed;
   }
+  return null;
+}
+function recordingTimeFor(record) {
+  if (record.fragment) return null;
+  const file = fileRecordingTime(record);
+  if (file?.source === "name") return file;
+  // A folder's time is the device clock too: same source, so it is shown
+  // without a time zone, and a date alone never as midnight. It may add the
+  // time to a file name of the same day, not contradict it.
+  for (const candidate of [record.originalPath, record.name, record.path]) {
+    const parsed = recordingNameTime(candidate);
+    if (parsed && (!file || (parsed.source === "name" && parsed.date === file.date))) return parsed;
+  }
+  if (file) return file;
   if (record.kind === "video" && record.modifiedUnix) {
     const day = new Date(record.modifiedUnix * 1000).toLocaleDateString("sv-SE");
     return { ts: record.modifiedUnix, date: day, source: "mtime" };
@@ -149,50 +162,52 @@ function matesOf(record) {
 }
 
 // Dual-channel panes: any pane can drive — user events are mirrored to the
-// others. A suppress flag stops echo loops, and a drift poll re-locks
+// others. Matching player state stops echo loops, and a drift poll re-locks
 // panes that wander (>0.3s) without a user event (decoder jitter,
 // background tab throttling).
 function wireDualSync(videos, items) {
   const list = Array.from(videos);
   if (list.length < 2) return;
   const origins = new Map(list.map((v,i) => [v, playerOrigin(items[i])]));
-  const aligned = (src, dest) => Math.max(0, src.currentTime - origins.get(src)) + origins.get(dest);
-  let suppress = false;
-  const release = () => setTimeout(() => { suppress = false; }, 250);
-  list.forEach(src => {
+  // Never past the end of a shorter recording: the browser would stop
+  // there, and that would look like the examiner's own seek.
+  const aligned = (src, dest) => {
+    const time = Math.max(0, src.currentTime - origins.get(src)) + origins.get(dest);
+    return Number.isFinite(dest.duration) ? Math.min(time, dest.duration) : time;
+  };
+  const pendingSeek = new WeakMap();
+  const align = (src, dest) => {
+    const time = aligned(src, dest);
+    if (Math.abs(time - dest.currentTime) < 1e-6) return;
+    pendingSeek.set(dest, time);
+    dest.currentTime = time;
+  };
+  for (const src of list) {
     src.addEventListener("play", () => {
-      if (suppress) return;
-      suppress = true;
-      list.forEach(v => { if (v !== src) { v.currentTime = aligned(src, v); v.play().catch(() => {}); } });
-      release();
-    });
-    src.addEventListener("pause", () => {
-      if (suppress) return;
-      suppress = true;
-      list.forEach(v => { if (v !== src) v.pause(); });
-      release();
-    });
-    src.addEventListener("seeked", () => {
-      if (suppress) return;
-      suppress = true;
-      list.forEach(v => { if (v !== src) v.currentTime = aligned(src, v); });
-      release();
-    });
-    src.addEventListener("ratechange", () => {
-      if (suppress) return;
-      suppress = true;
-      list.forEach(v => { if (v !== src) v.playbackRate = src.playbackRate; });
-      release();
-    });
-  });
-  const drift = setInterval(() => {
-    if (!list[0].isConnected) { clearInterval(drift); return; }
-    const driver = list.find(v => !v.paused) || list[0];
-    list.forEach(v => {
-      if (v !== driver && Math.abs(v.currentTime - aligned(driver, v)) > 0.3) {
-        v.currentTime = aligned(driver, v);
+      if (src.paused) return;
+      for (const v of list) if (v !== src && v.paused) {
+        align(src, v);
+        v.play().catch(() => {});
       }
     });
+    src.addEventListener("pause", () => {
+      if (src.paused) for (const v of list) if (!v.paused) v.pause();
+    });
+    src.addEventListener("seeked", () => {
+      const target = pendingSeek.get(src);
+      pendingSeek.delete(src);
+      if (target != null && Math.abs(target - src.currentTime) < 0.05) return;
+      for (const v of list) if (v !== src) align(src, v);
+    });
+    src.addEventListener("ratechange", () => {
+      for (const v of list) if (v.playbackRate !== src.playbackRate) v.playbackRate = src.playbackRate;
+    });
+  }
+  const drift = setInterval(() => {
+    if (!list[0].isConnected) { clearInterval(drift); return; }
+    if (list.some(v => v.paused || v.seeking)) return;
+    const driver = list[0];
+    for (const v of list) if (v !== driver && Math.abs(v.currentTime - aligned(driver, v)) > 0.3) align(driver, v);
   }, 500);
 }
 
@@ -889,6 +904,24 @@ function rawProbe(video) {
   if (typeof probe === "string") { try { probe = JSON.parse(probe); } catch { probe = null; } }
   return probe;
 }
+// Relative to the container clock. A format duration alone never
+// establishes picture coverage (audio may continue past the last frame).
+function pictureSpan(video) {
+  const probe = rawProbe(video);
+  const streams = Array.isArray(probe?.streams) ? probe.streams : [];
+  const track = streams.find(s => s?.codec_type === "video" && !s.disposition?.attached_pic);
+  if (!track) return video.ffprobe_ok && (streams.length || (video.audio_codec && !video.video_codec)) ? false : null;
+  const offset = track.start_time != null && probe.format?.start_time != null
+    ? Number(track.start_time) - Number(probe.format.start_time) : NaN;
+  const start = Number.isFinite(offset) ? offset : 0;
+  // Matroska keeps a track's end in a tag. The length of a file with no
+  // other track is the picture's.
+  const tag = /^(\d+):(\d\d):(\d\d(?:\.\d+)?)$/.exec(track.tags?.DURATION || "");
+  const end = [start + Number(track.duration),
+    tag ? tag[1] * 3600 + tag[2] * 60 + Number(tag[3]) - Number(probe.format?.start_time || 0) : NaN,
+    streams.length === 1 ? Number(probe.format?.duration) : NaN].find(at => Number.isFinite(at) && at > start) ?? null;
+  return { start: Math.max(0, start), end, guessed: !Number.isFinite(offset) || end === null };
+}
 function streamRate(video, key) {
   const probe = rawProbe(video);
   const stream = (probe && Array.isArray(probe.streams) ? probe.streams : []).find(st => st && st.codec_type === "video");
@@ -1263,7 +1296,7 @@ function repairedRecord(item) {
   };
 }
 const repairLog = filesystemLog.filter(item => item && item.event === "repair-video" && item.output_path && !recoveryPreviewKeys.has(recoveryKey(item.output_path)));
-const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null).map(row => String(row.inode)));
+const recoveryEntryInodes = new Set(recoveryRows.filter(row => row.source === "deleted-entry" && row.inode != null && listingOrigin?.image_path && row.image_path === listingOrigin.image_path && row.partition_offset === listingOrigin.partition_offset).map(row => String(row.inode)));
 
 const records = [
   ...videos.map(video => {
@@ -1286,7 +1319,8 @@ const records = [
       statusTrust: st.trust,
       statusNewer: !!st.newer,
       statusNote: st.note || "",
-      sha256: knownHash || video.hash_status || "-",
+      sha256: knownHash || "-",
+      hashStatus: video.hash_status,
       duration: validation?.duration_seconds ?? video.duration_seconds,
       codec: validation?.video_codec || video.video_codec || "-",
       audioCodec: validation?.ffprobe_ok ? validation.audio_codec || "" : video.audio_codec || "",
@@ -1299,6 +1333,7 @@ const records = [
       modifiedUnix: video.modified_unix,
       inode: video.inode,
       fps: videoFps(video),
+      pictureSpan: pictureSpan(video),
       sourceStart: Number(rawProbe(video)?.format?.start_time),
       tickRate: streamRate(video, "r_frame_rate"),
       serverProxy: serverProxyOf(video),
@@ -1350,7 +1385,7 @@ const records = [
     .map(entry => {
       const inode = entry.inode != null ? String(entry.inode) : "";
       return {
-        id: `fls:${inode || entry.raw_line || "unknown"}`,
+        id: `fls:${listingOrigin?.source_key ? listingOrigin.source_key + ":" : ""}${inode || entry.raw_line || "unknown"}`,
         kind: "candidate",
         name: entry.path || entry.raw_line || `inode ${inode}`,
         path: "",
@@ -1550,10 +1585,15 @@ records.forEach(record => {
   const historical = report?.frametrace_legacy === true && report.frametrace_target_sha256 == null;
   record.dfl = report && report.frametrace_target_path === record.path &&
     (historical || (/^[0-9a-f]{64}$/i.test(report.frametrace_target_sha256 || "") &&
-    (!record.sha256 || record.sha256 === "-" || record.sha256.toLowerCase() === report.frametrace_target_sha256.toLowerCase())))
+    (!/^[0-9a-f]{64}$/i.test(record.sha256 || "") || record.sha256.toLowerCase() === report.frametrace_target_sha256.toLowerCase())))
     ? report : null;
   if (historical && record.dfl) record.warnings = [...(record.warnings || []), "입력 해시가 없는 과거 합성 영상 검사입니다. 현재 파일은 다시 검사하십시오."];
   record.telemetry = DATA.telemetry?.[String(record.id).replace(/[:\\\/]/g, "_")] || null;
+  const tele = record.telemetry;
+  if (tele && ((tele.source_path && normalizePath(tele.source_path) !== normalizePath(record.path)) ||
+      (tele.source_sha256 && /^[0-9a-f]{64}$/i.test(record.sha256) && tele.source_sha256.toLowerCase() !== record.sha256.toLowerCase()))) {
+    record.telemetry = { ...tele, trust: "unauth", trust_note: "현재 영상과 추출 원본이 다릅니다. 다시 추출하십시오." };
+  }
   recordAnomalies(record);
 });
 // A joined record's recording time is its first segment's (§1.8).

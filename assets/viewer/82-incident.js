@@ -18,8 +18,8 @@ function parseIncidentInput(text) {
 // The device clock of a record's first frame as seconds on a zone-free scale
 // (never through the browser's time zone: a DST gap must not shift it).
 function wallStart(record) {
-  if (!record || record.fragment || record.kind === "joined" || record.kind === "repaired") return null;
-  const parsed = recordingNameTime(String(record.originalPath || record.name || "").split(/[\\/]/).pop());
+  if (!record || record.kind === "history" || record.indexStatus === "stale" || record.pictureSpan === false || record.fragment || record.kind === "joined" || record.kind === "repaired") return null;
+  const parsed = fileRecordingTime(record);
   const start = parsed && parsed.source === "name" ? Date.parse(parsed.wall + "Z") / 1000 : NaN;
   return Number.isFinite(start) ? start : null;
 }
@@ -40,9 +40,12 @@ function incidentCandidates() {
     const { record, start } = list[i];
     const lane = `${record.dirPath || ""}|${record.channelCode || ""}`;
     const next = nextOf.get(lane);
-    list[i].guessed = !(Number.isFinite(record.duration) && record.duration > 0);
-    list[i].end = start + (!list[i].guessed ? record.duration
-      : Math.min(INCIDENT_MAX_UNKNOWN_S, next > start ? next - start : INCIDENT_MAX_UNKNOWN_S));
+    const span = record.pictureSpan;
+    list[i].origin = start;
+    list[i].start += span?.start || 0;
+    list[i].guessed = span?.guessed ?? true;
+    list[i].end = start + (span?.end ?? (Number.isFinite(record.duration) && record.duration > 0 ? record.duration
+      : Math.min(INCIDENT_MAX_UNKNOWN_S, next > start ? next - start : INCIDENT_MAX_UNKNOWN_S)));
     nextOf.set(lane, start);
   }
   incidentStarts = { of: records, list };
@@ -96,7 +99,7 @@ function jumpToIncident(text) {
     const card = els.recordGrid.querySelector(`.card[data-id="${CSS.escape(hit.record.id)}"]`);
     card?.focus({ preventScroll: true });
     card?.scrollIntoView({ block: "nearest" });
-    if (exact && selectedRecord()?.id === hit.record.id) seekWhenReady(currentVideo(), at - hit.start, hit.record);
+    if (exact && selectedRecord()?.id === hit.record.id) seekWhenReady(currentVideo(), at - hit.origin, hit.record);
     const time = wallText(at).time;
     toast(exact
       ? tf(hit.guessed ? "incident.maybe" : "incident.found", { time, name: nameOf(hit) }) + (hits.length > 1 ? tf("incident.also", { names: hits.slice(1, 4).map(nameOf).join(", ") }) : "")

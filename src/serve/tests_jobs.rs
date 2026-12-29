@@ -787,7 +787,7 @@ fn mark_conflicts_endpoint_resolution_rule_and_finalize_block() {
     let listed = parse(&api_mark_conflicts(&state));
     assert_eq!(
         listed,
-        serde_json::json!({"ok": true, "count": 0, "conflicts": []})
+        serde_json::json!({"ok": true, "count": 0, "conflicts": [], "caseBinding":state_lock(&state).case_binding()})
     );
     assert_eq!(
         parse(&api_status(&state))["mark_conflicts"],
@@ -1711,6 +1711,22 @@ fn redo_stale_window() {
         (capture["ok"].as_bool(), clip["ok"].as_bool()),
         (Some(false), Some(false))
     );
+    for handler in [
+        crate::serve::media::api_proxy,
+        crate::serve::media::api_export_selected,
+        crate::serve::media::api_join_check,
+        crate::serve::media::api_join,
+        crate::serve::media::api_telemetry,
+    ] {
+        let response = parse(&handler(&req, &state));
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("케이스가 바뀌었습니다")
+        );
+    }
+    assert!(!root.join("exports").exists());
     assert!(!root.join("artifacts/captures").exists());
     std::fs::remove_dir_all(root).unwrap();
 }

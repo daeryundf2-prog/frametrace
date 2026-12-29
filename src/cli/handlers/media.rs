@@ -92,29 +92,27 @@ fn export_dav_with(
     // E10/R5-P4: the frame count is a side measurement. A frame walk that
     // fails is recorded as a warning with null counts (never as 0) — it
     // must not stop ffmpeg's own demuxer from exporting the recording.
-    let (summary, frame_count_error) = match crate::dav::summarize_frames(dav_file) {
-        Ok(summary) => (Some(summary), None),
-        Err(err) => {
-            eprintln!(
-                "warning: DAV frame count could not be verified ({err}); the export continues and the log records the counts as unknown"
-            );
-            (None, Some(err))
-        }
-    };
+    let (seen, frame_count_error) = crate::dav::inspect_channels(dav_file)
+        .unwrap_or_else(|err| (Default::default(), Some(err)));
+    if let Some(err) = &frame_count_error {
+        eprintln!(
+            "warning: DAV frame count could not be verified ({err}); the export continues and the log records the counts as unknown"
+        );
+    }
 
     // Hunt 1228 P1-1: FFmpeg's dhav demuxer has one video stream, so a
     // recording of several cameras would come out as one video alternating
     // them. Each channel becomes its own MP4 through the ES path instead.
-    let split: Vec<(u16, u64)> = summary
-        .as_ref()
-        .filter(|s| s.video_frames_by_channel.len() > 1)
-        .map(|s| {
-            s.video_frames_by_channel
-                .iter()
-                .map(|(channel, count)| (*channel, *count))
-                .collect()
-        })
-        .unwrap_or_default();
+    // Of a damaged recording, the frames before the damage.
+    let split: Vec<(u16, u64)> = if seen.video_frames_by_channel.len() > 1 {
+        seen.video_frames_by_channel
+            .iter()
+            .map(|(channel, count)| (*channel, *count))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let summary = frame_count_error.is_none().then_some(seen);
     let targets: Vec<(Option<u16>, PathBuf)> = if split.is_empty() {
         let path = output.unwrap_or_else(|| {
             crate::util::unique_available_path(
@@ -157,6 +155,11 @@ fn export_dav_with(
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        if let Some(err) = &frame_count_error {
+            print_result_warning(&format!(
+                "녹화가 손상되어 손상 지점 앞의 프레임만 담았습니다 ({err})"
+            ));
+        }
     }
 
     // Every output is made before any is logged: a channel that fails
@@ -445,7 +448,14 @@ pub fn transcode_queue(case_dir: &Path, only: Option<&str>, force: bool) -> Resu
 pub fn extract_telemetry(case_dir: &Path, selector: &str) -> Result<(), String> {
     ensure_case(case_dir)?;
     let (artifact, report) = telemetry::extract_telemetry(case_dir, selector)?;
-    println!("telemetry extracted");
+    if report.unparsed_streams.is_empty() {
+        println!("telemetry extracted");
+    } else {
+        eprintln!(
+            "warning: telemetry incomplete: {}",
+            report.unparsed_streams.join(" · ")
+        );
+    }
     println!("source: {}", report.source_path);
     println!("points: {}", report.point_count);
     println!("lane: {}", report.source);

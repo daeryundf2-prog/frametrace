@@ -399,6 +399,108 @@ pub(crate) fn viewer_proxy_names(
     )
 }
 
+/// The same receipt-verified inventory drives queue reuse and playback.
+/// Older TSV-only cases used "file" as the record stem.
+#[derive(Default)]
+pub(crate) struct ProxyInventory {
+    fresh: std::collections::HashMap<(String, String), String>,
+    legacy: std::collections::HashMap<String, String>,
+}
+impl ProxyInventory {
+    pub(crate) fn new(names: &[String]) -> Self {
+        let mut inventory = Self::default();
+        for name in names {
+            if let Some(body) = name
+                .strip_prefix("proxy_")
+                .and_then(|rest| rest.strip_suffix(".mp4"))
+            {
+                let body = match body.rsplit_once('_') {
+                    Some((head, tail))
+                        if tail.len() == 3 && tail.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        head
+                    }
+                    _ => body,
+                };
+                if let Some((stem, hash)) = body.rsplit_once('_')
+                    && hash.len() == 8
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !stem.is_empty()
+                {
+                    inventory
+                        .fresh
+                        .entry((stem.to_owned(), hash.to_ascii_lowercase()))
+                        .or_insert_with(|| name.clone());
+                }
+            }
+            for (at, _) in name.match_indices("_proxy_") {
+                inventory
+                    .legacy
+                    .entry(name[..at].to_string())
+                    .or_insert_with(|| name.clone());
+            }
+        }
+        inventory
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        id: &str,
+        source: Option<&Path>,
+        logged_path: Option<&str>,
+        ambiguous: bool,
+    ) -> Option<&String> {
+        let key = sanitize_filename(id);
+        if let Some(path) = source {
+            let find = |p: &Path| self.fresh.get(&(key.clone(), source_hash8(p)));
+            if let Some(name) = find(path).or_else(|| {
+                crate::util::canonicalize_display(path)
+                    .ok()
+                    .as_deref()
+                    .and_then(find)
+            }) {
+                return Some(name);
+            }
+        }
+        if !ambiguous && let Some(name) = self.legacy.get(&key) {
+            return Some(name);
+        }
+        logged_path.and_then(|p| self.legacy.get(&sanitize_filename(p)))
+    }
+}
+
+pub(crate) fn indexed_proxies(
+    case_dir: &Path,
+    index: &serde_json::Value,
+) -> std::collections::HashMap<String, PathBuf> {
+    let names = viewer_proxy_names(case_dir, Some(index), &mut Default::default());
+    let inventory = ProxyInventory::new(&names);
+    let tsv_only = !crate::case_db::case_db_path(case_dir).is_file();
+    let mut result = std::collections::HashMap::new();
+    for row in index["videos"].as_array().into_iter().flatten() {
+        let (Some(id), Some(source)) = (row["id"].as_str(), crate::model::record_os_path(row))
+        else {
+            continue;
+        };
+        let name = inventory
+            .lookup(id, Some(&source), None, false)
+            .or_else(|| {
+                if tsv_only {
+                    inventory.lookup("file", Some(&source), None, true)
+                } else {
+                    None
+                }
+            });
+        if let Some(name) = name {
+            result.insert(
+                id.to_string(),
+                case_dir.join("artifacts/proxies").join(name),
+            );
+        }
+    }
+    result
+}
+
 struct ProxySource<'a> {
     sha256: Option<&'a str>,
     size_bytes: Option<u64>,

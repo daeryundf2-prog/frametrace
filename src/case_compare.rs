@@ -224,10 +224,39 @@ fn diff_rows(
     // 1) Reserve all content matches before any path fallback can consume a
     // renamed file's only SHA-256 match.
     let mut unmatched_a = Vec::new();
-    for a_row in rows_a {
+    // Reserve equal-path copies first. Otherwise a rename can consume
+    // the only exact pair and conceal a replacement at another path.
+    let mut ordered: Vec<_> = rows_a.iter().collect();
+    ordered.sort_by_key(|a| (&a.path_key, &a.id));
+    let mut reserved = std::collections::HashMap::new();
+    for (slot, a) in ordered.iter().enumerate() {
+        if let Some(sha) = &a.sha256
+            && let Some(index) = b_by_path
+                .get(a.path_key.as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .find(|&i| {
+                    !b_matched[i]
+                        && rows_b[i]
+                            .sha256
+                            .as_ref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(sha))
+                })
+        {
+            reserved.insert(slot, index);
+            b_matched[index] = true;
+        }
+    }
+    for (slot, a_row) in ordered.into_iter().enumerate() {
         if let Some(sha) = a_row.sha256.as_deref()
-            && let Some(candidates) = b_by_sha.get_mut(&sha.to_ascii_lowercase())
-            && let Some(index) = candidates.pop_front()
+            && let Some(index) = reserved.remove(&slot).or_else(|| {
+                let candidates = b_by_sha.get_mut(&sha.to_ascii_lowercase())?;
+                while candidates.front().is_some_and(|&i| b_matched[i]) {
+                    candidates.pop_front();
+                }
+                candidates.pop_front()
+            })
         {
             b_matched[index] = true;
             let b_row = &rows_b[index];
@@ -555,6 +584,27 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&case_a);
         let _ = fs::remove_dir_all(&case_b);
+    }
+
+    #[test]
+    fn unchanged_copies_are_reserved_before_renames() {
+        let x = "ab".repeat(32);
+        let y = "cd".repeat(32);
+        let a = row("a", "a.mp4", 1, Some(&x));
+        let b = row("b", "b.mp4", 1, Some(&x));
+        let left = temp_case("copies-a", "");
+        let right = temp_case(
+            "copies-b",
+            &format!("{}{b}", row("a", "a.mp4", 1, Some(&y))),
+        );
+        for text in [format!("{a}{b}"), format!("{b}{a}")] {
+            fs::write(left.join("db/videos.jsonl"), text).unwrap();
+            let result =
+                compare_cases(&left, &right, &left.join("reports/case-compare.json")).unwrap();
+            assert_eq!((result.both_count, result.hash_mismatch_count), (1, 1));
+        }
+        fs::remove_dir_all(left).unwrap();
+        fs::remove_dir_all(right).unwrap();
     }
 
     #[test]

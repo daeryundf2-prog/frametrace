@@ -759,6 +759,7 @@ fn status_snapshot(guard: &JobState) -> serde_json::Value {
         "step_names": guard.step_names,
         "current": current,
         "logs": logs,
+        "caseBinding": guard.case_binding(),
         "case_dir": opt(&guard.case_dir),
         "package_dir": opt(&guard.package_dir),
         "error": guard.error,

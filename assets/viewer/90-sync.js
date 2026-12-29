@@ -1016,6 +1016,9 @@ async function fetchJsonOrNull(url) {
 // R6 U2: `unreadable` (queue files the server could not read or parse:
 // [{file, error}]) is collected over every page (once per file name) and
 // carried as `all.unreadable` — never dropped.
+function sameViewerCase(reply) {
+  return !!reply && (!DATA.caseBinding || reply.caseBinding === DATA.caseBinding);
+}
 async function readPagedList(get, path, pick) {
   const all = [];
   const unreadable = new Map();
@@ -1027,6 +1030,7 @@ async function readPagedList(get, path, pick) {
   for (let page = 0; page < CONFLICT_PAGES_MAX; page++) {
     const query = after != null ? `after=${encodeURIComponent(after)}&limit=${CONFLICT_PAGE}` : `offset=${offset}&limit=${CONFLICT_PAGE}`;
     const data = await get(`${path}?${query}`);
+    if (data && !sameViewerCase(data)) throw new Error("case changed");
     const items = data && data.ok !== false ? pick(data) : null;
     if (!items) {
       if (page === 0) return null;
@@ -1178,7 +1182,7 @@ async function loadQueueConflicts(ids, get = fetchJsonOrNull) {
   const wanted = ids.filter(id => !queueConflictsSeen.has(id) && !conflictIds.has(id));
   if (!wanted.length) return 0;
   const meta = await get("/api/records-meta");
-  const ann = meta && meta.annotations;
+  const ann = sameViewerCase(meta) && meta.annotations;
   if (ftSignal.aborted) return 0;
   if (!ann || ann.error) throw new Error("records-meta unreadable");
   const serverById = serverAnnotationMap(ann);
@@ -1215,7 +1219,7 @@ async function checkServerConflicts(knownStatus) {
   await withConflictCheck(async () => {
     const st = knownStatus || await fetchLookupStatus();
     if (ftSignal.aborted) return;
-    if (!st) throw new Error("status unreadable");
+    if (!sameViewerCase(st)) throw new Error("status unreadable");
     await loadServerConflicts(st);
     if (reconcileDue) {
       if (!(await reconcileWithServer())) throw new Error("records-meta unreadable");
@@ -1337,8 +1341,8 @@ async function reconcileWithServer() {
     const res = await fetch("/api/records-meta", { cache: "no-store" });
     meta = res.ok ? await res.json() : null;
   } catch (e) { meta = null; }
-  const ann = meta && meta.annotations;
-  if (!ann || !ann.revisions || typeof ann.revisions !== "object" || ftSignal.aborted) return false;
+  const ann = sameViewerCase(meta) && meta.annotations;
+  if (!ann || ann.error || !ann.revisions || typeof ann.revisions !== "object" || ftSignal.aborted) return false;
   const writers = ann.writers && typeof ann.writers === "object" ? ann.writers : null;
   const serverById = serverAnnotationMap(ann);
   const me = writerId();
@@ -1388,7 +1392,7 @@ async function afterQueueDrained(st) {
   reconcileDue = true;
   // Holds "saved" back (conflictChecks) until the lookup is through; a
   // failure turns the indicator "unknown" and retries (A5).
-  const pending = checkServerConflicts(st);
+  if (!(await checkServerConflicts(st))) { watchServerQueue(); return; }
   queuedOnServer = 0;
   queuedIds.clear();
   serverQueuedIds.clear();
@@ -1396,7 +1400,6 @@ async function afterQueueDrained(st) {
   // R7 U2: the queue is empty — so are its unreadable files: the notice
   // (and the indicator's note) go now, not at the next page load.
   noteQueueUnreadable(0);
-  await pending;
   if (typeof requestRender === "function") requestRender();
   renderSaveState();
 }
@@ -1412,7 +1415,7 @@ function watchServerQueue() {
     try {
       const res = await fetch("/api/status", { cache: "no-store" });
       const st = res.ok ? await res.json() : null;
-      if (st && st.pending_marks === 0 && queueWatchTimer) {
+      if (sameViewerCase(st) && st.pending_marks === 0 && queueWatchTimer) {
         clearInterval(queueWatchTimer);
         queueWatchTimer = null;
         await afterQueueDrained(st);
@@ -1613,7 +1616,7 @@ async function holdUnsafeLocally(ids) {
   const out = { ok: true, error: "", status: 0, applied: {}, conflicts: [], queuedIds: [], deferred: false, pending: 0, posts: 0 };
   if (!ids.length) return out;
   const meta = await fetchJsonOrNull("/api/records-meta");
-  const ann = meta && meta.annotations;
+  const ann = sameViewerCase(meta) && meta.annotations;
   if (!ann || ann.error) return { ...out, ok: false, error: t("save.unsafeHoldFail") };
   const serverById = serverAnnotationMap(ann);
   for (const id of ids) out.conflicts.push({ id, server_revision: Number((ann.revisions || {})[id]) || 0, server: serverById.get(id) || null });
@@ -2024,7 +2027,7 @@ async function extractSelected(btn) {
   const selected = selectedRecords();
   if (!selected.length) { toast(t("toast.selectFirst")); return; }
   await withBusy(btn, async () => {
-    const res = await viewerPost("/api/export-selected", { items: selected.map(exportItem) }, { contentType: "application/json" });
+    const res = await viewerPost("/api/export-selected", { caseBinding: DATA.caseBinding, items: selected.map(exportItem) }, { contentType: "application/json" });
     if (!res.ok) {
       toast(tf("toast.exportFail", { err: res.error || "" }));
       return;
@@ -2071,12 +2074,30 @@ function canFolderSave() {
 function safeFileName(name) {
   return String(name || "evidence").replace(/[\\/:*?"<>|]/g, "_") || "evidence";
 }
+// File System Access has no create-exclusive flag. Only a definite
+// NotFoundError allows creation. Recheck the returned entry before writing.
+async function newDownloadHandle(dir, name) {
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const suffix = name.slice(stem.length);
+  for (let copy = 0; copy < 10000; copy++) {
+    const candidate = copy ? `${stem} (${copy})${suffix}` : name;
+    try {
+      await dir.getFileHandle(candidate, { create: false });
+    } catch (err) {
+      if (err.name !== "NotFoundError") throw err;
+      const file = await dir.getFileHandle(candidate, { create: true });
+      if ((await file.getFile()).size === 0) return file;
+    }
+  }
+  throw new Error(name);
+}
 async function writeRecordTo(dir, record) {
   const href = downloadHref(record);
   if (!href) return false;
   const res = await fetch(href);
   if (!res.ok || !res.body) return false;
-  const handle = await dir.getFileHandle(safeFileName(record.originalName || record.name || record.id), { create: true });
+  const handle = await newDownloadHandle(dir, safeFileName(record.originalName || record.name || record.id));
   const writable = await handle.createWritable();
   await res.body.pipeTo(writable);
   return true;
@@ -2138,7 +2159,7 @@ document.getElementById("btnDownloadFiles").addEventListener("click", async (ev)
 document.getElementById("btnTranscodeQueue").addEventListener("click", async (ev) => {
   const ids = selectedRecords().map(r => r.id).join(",");
   await withBusy(ev.currentTarget, async () => {
-    const data = await viewerPost("/api/transcode-queue", { ids });
+    const data = await viewerPost("/api/transcode-queue", { caseBinding: DATA.caseBinding, ids });
     if (data.ok && data.summary) {
       toast(tf("toast.queueDone", { t: data.summary.total ?? 0, p: data.summary.proxied ?? 0, c: data.summary.skipped_existing ?? 0, f: data.summary.failed ?? 0 }));
     } else {
@@ -2303,7 +2324,7 @@ if (viewerIsServed && !annotationsReadOnly) {
   withConflictCheck(async () => {
     const st = await fetchLookupStatus();
     if (ftSignal.aborted) return;
-    if (st) await loadServerQueue(st);
+    if (sameViewerCase(st)) await loadServerQueue(st);
     await checkServerConflicts(st || null);
   });
 }

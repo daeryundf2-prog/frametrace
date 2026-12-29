@@ -13,12 +13,13 @@
 //! timeline rather than a silently shifted one.
 
 use crate::tool_policy::resolve_tool_binary;
-use crate::util::run_with_timeout;
 use crate::video_export::{resolve_video_source, sanitize_filename};
 use serde::Serialize;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use wait_timeout::ChildExt;
 
 /// Bytes read per window of the free-box NMEA file scan.
 const FILE_SCAN_WINDOW: usize = 4 * 1024 * 1024;
@@ -228,14 +229,10 @@ fn rmc_unix(time: &str, date: &str) -> Option<f64> {
     );
     let (day, mon, mut yr) = (d / 10000, (d / 100) % 100, d % 100);
     yr += if yr < 80 { 2000 } else { 1900 };
-    // days-from-civil (Howard Hinnant) — no external date crate needed.
-    let y = if mon <= 2 { yr - 1 } else { yr };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (mon + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
+    let days = crate::rectime::days_from_civil(yr, mon as u32, day as u32);
+    if crate::rectime::civil_from_days(days) != (yr, mon as u32, day as u32) {
+        return None;
+    }
     if hour > 23 || min > 59 || sec >= 60.0 || !(1..=31).contains(&day) || !(1..=12).contains(&mon)
     {
         return None;
@@ -295,9 +292,12 @@ fn scan_nmea_starts(bytes: &[u8], start_limit: usize, points: &mut PointSink) {
 /// point, presenting that slice as the file's track. `Err` = where the
 /// scan stopped and why: the track covers only the bytes before it.
 fn scan_nmea_file(path: &Path, points: &mut PointSink) -> Result<(), String> {
-    use std::io::Read;
-    let mut file =
+    let file =
         fs::File::open(path).map_err(|err| format!("the file could not be opened: {err}"))?;
+    scan_nmea_reader(file, points)
+}
+
+fn scan_nmea_reader(mut file: impl Read, points: &mut PointSink) -> Result<(), String> {
     let mut buf = vec![0u8; FILE_SCAN_WINDOW + NMEA_MAX_SENTENCE];
     let (mut kept, mut read_total) = (0usize, 0u64);
     loop {
@@ -322,22 +322,67 @@ fn scan_nmea_file(path: &Path, points: &mut PointSink) -> Result<(), String> {
     }
 }
 
-fn run_tool(binary: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    run_tool_timed(binary, args, TOOL_TIMEOUT)
+/// Parse while the child writes. Closing a reader on error also releases
+/// the producer. The waiting thread enforces the same deadline on a stall.
+fn stream_tool<T: Send>(
+    binary: &str,
+    args: &[&str],
+    path: &Path,
+    consume: impl FnOnce(std::process::ChildStdout) -> Result<T, String> + Send,
+) -> Result<T, String> {
+    use std::process::Stdio;
+    let mut cmd = Command::new(resolve_tool_binary(binary, &[binary])?);
+    let mut child = crate::util::hide_console(&mut cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{binary}: {e}"))?;
+    let pipe = child.stdout.take().expect("piped stdout");
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || consume(pipe));
+        let status = match child.wait_timeout(std::time::Duration::from_secs(demux_timeout(path))) {
+            Ok(Some(status)) => status,
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{binary} wait failed or timed out: {other:?}"));
+            }
+        };
+        let value = reader
+            .join()
+            .map_err(|_| format!("{binary} reader failed"))??;
+        if !status.success() {
+            return Err(format!("{binary} failed: {status}"));
+        }
+        Ok(value)
+    })
 }
 
-fn run_tool_timed(binary: &str, args: &[&str], timeout_secs: u64) -> Result<Vec<u8>, String> {
-    let bin = resolve_tool_binary(binary, &[binary])?;
-    let mut cmd = Command::new(&bin);
-    cmd.args(args);
-    let out = run_with_timeout(&mut cmd, Some(timeout_secs))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{binary} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(out.stdout)
+fn stream_data<T: Send>(
+    path: &Path,
+    idx: u32,
+    consume: impl FnOnce(std::process::ChildStdout) -> Result<T, String> + Send,
+) -> Result<T, String> {
+    stream_tool(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-i",
+            &path.to_string_lossy(),
+            "-map",
+            &format!("0:{idx}"),
+            "-c",
+            "copy",
+            "-f",
+            "data",
+            "-",
+        ],
+        path,
+        consume,
+    )
 }
 
 /// Full-file demux passes (`-show_packets`, `-f data`) read every byte of
@@ -352,7 +397,7 @@ fn demux_timeout(path: &Path) -> u64 {
 /// Data/other stream indexes from ffprobe, split by payload kind:
 /// `nmea` = generic data/other streams worth a free-scan, `camm` =
 /// Camera Motion Metadata tracks decoded per the public spec.
-fn telemetry_streams(path: &Path) -> (Vec<u32>, Vec<u32>) {
+fn telemetry_streams(path: &Path) -> Result<(Vec<u32>, Vec<u32>), String> {
     let probe = crate::ffprobe::probe(path);
     let mut nmea = Vec::new();
     let mut camm = Vec::new();
@@ -373,12 +418,17 @@ fn telemetry_streams(path: &Path) -> (Vec<u32>, Vec<u32>) {
                 .unwrap_or("");
             if codec_name == "camm" || tag == "camm" {
                 camm.push(idx);
-            } else if codec_type == "data" || codec_type == "other" {
+            } else if (codec_type == "data" || codec_type == "other") && tag != "tmcd" {
+                // `tmcd` is QuickTime's timecode track, one frame number.
                 nmea.push(idx);
             }
         }
+    } else {
+        return Err(probe
+            .error
+            .unwrap_or_else(|| "ffprobe stream list unavailable".into()));
     }
-    (nmea, camm)
+    Ok((nmea, camm))
 }
 
 /// Seconds between the GPS epoch (1980-01-06T00:00:00Z) and the Unix
@@ -512,14 +562,15 @@ fn parse_camm_packet(packet: &[u8], points: &mut PointSink, stats: &mut CammStat
     }
 }
 
-/// Packet payload sizes for one stream, from ffprobe -show_packets —
-/// `-f data` dumps concatenate payloads with no delimiters, so sample
-/// boundaries must come from the demuxer, not the byte stream itself.
-fn packet_sizes(path: &Path, stream_index: u32) -> Result<Vec<usize>, String> {
+/// Consume sizes and payload in lockstep, retaining only the largest
+/// supported CAMM prefix. Unknown packet tails are drained, never allocated.
+fn extract_camm_stream(
+    path: &Path,
+    stream_index: u32,
+    points: &mut PointSink,
+) -> Result<CammStats, String> {
     let idx = stream_index.to_string();
-    // One size per row keeps the output small — the default packet dump
-    // emits a dozen fields per packet for a stream we only need lengths for.
-    let bytes = run_tool_timed(
+    stream_tool(
         "ffprobe",
         &[
             "-v",
@@ -532,54 +583,63 @@ fn packet_sizes(path: &Path, stream_index: u32) -> Result<Vec<usize>, String> {
             "csv=p=0",
             &path.to_string_lossy(),
         ],
-        demux_timeout(path),
-    )?;
-    Ok(String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter_map(|line| line.rsplit(',').next()?.trim().parse::<usize>().ok())
-        .collect())
-}
-
-/// Decodes one camm data stream into track points + coverage stats.
-/// Packet boundaries come from ffprobe; each declared-size packet is
-/// then parsed per the spec. A short dump or a packet smaller than the
-/// spec minimum ends the walk — what was decoded stays decoded.
-fn extract_camm_stream(
-    path: &Path,
-    stream_index: u32,
-    points: &mut PointSink,
-) -> Result<CammStats, String> {
-    let sizes = packet_sizes(path, stream_index)?;
-    if sizes.is_empty() {
-        return Err(format!("stream #{stream_index} — no packets reported"));
-    }
-    let idx = stream_index.to_string();
-    let dump = run_tool_timed(
-        "ffmpeg",
-        &[
-            "-v",
-            "error",
-            "-i",
-            &path.to_string_lossy(),
-            "-map",
-            &format!("0:{idx}"),
-            "-c",
-            "copy",
-            "-f",
-            "data",
-            "-",
-        ],
-        demux_timeout(path),
-    )?;
-    let mut stats = CammStats {
-        packets: 0,
-        gps_points: 0,
-        gps_no_fix: 0,
-        imu_packets: 0,
-        unknown_packets: 0,
-    };
-    parse_camm_dump(&dump, &sizes, points, &mut stats);
-    Ok(stats)
+        path,
+        |sizes| {
+            stream_data(path, stream_index, |data| {
+                let mut stats = CammStats {
+                    packets: 0,
+                    gps_points: 0,
+                    gps_no_fix: 0,
+                    imu_packets: 0,
+                    unknown_packets: 0,
+                };
+                let mut data = BufReader::new(data);
+                let mut prefix = [0; CAMM_CASE6_LEN];
+                let mut ended = false;
+                for line in BufReader::new(sizes).lines() {
+                    let line = line.map_err(|e| e.to_string())?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let size = line
+                        .split(',')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|e| e.to_string())?;
+                    let keep = size.min(prefix.len() as u64) as usize;
+                    // The payload may end before the packet table does (a
+                    // cut-off recording): what was read stays read, and the
+                    // sizes are drained so ffprobe can finish.
+                    if ended {
+                        continue;
+                    }
+                    let whole = match data.read_exact(&mut prefix[..keep]) {
+                        Ok(()) => {
+                            let tail = size - keep as u64;
+                            std::io::copy(&mut data.by_ref().take(tail), &mut std::io::sink())
+                                .map_err(|e| e.to_string())?
+                                == tail
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    if !whole {
+                        stats.unknown_packets += 1;
+                        ended = true;
+                        continue;
+                    }
+                    parse_camm_dump(&prefix[..keep], &[keep], points, &mut stats);
+                }
+                std::io::copy(&mut data, &mut std::io::sink()).map_err(|e| e.to_string())?;
+                if stats.packets == 0 {
+                    return Err("no packets reported".into());
+                }
+                Ok(stats)
+            })
+        },
+    )
 }
 
 /// Walks a concatenated `-f data` dump using the demuxer's packet
@@ -604,39 +664,29 @@ fn parse_camm_dump(dump: &[u8], sizes: &[usize], points: &mut PointSink, stats: 
 
 /// Extracts a telemetry report for one video file.
 pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
-    let (stream_indexes, camm_indexes) = telemetry_streams(path);
     let mut unparsed = Vec::new();
+    let (stream_indexes, camm_indexes) = telemetry_streams(path).unwrap_or_else(|e| {
+        let e = e.lines().next().unwrap_or_default();
+        unparsed.push(format!("NMEA/CAMM stream inspection failed: {e}"));
+        Default::default()
+    });
     let mut points = PointSink::default();
     let mut sources: Vec<&str> = Vec::new();
     let mut camm_stats: Option<CammStats> = None;
 
     // Pass 1: dedicated data streams (dashcam NMEA subtitle/data tracks).
     for idx in &stream_indexes {
-        let idx = idx.to_string();
-        match run_tool(
-            "ffmpeg",
-            &[
-                "-v",
-                "error",
-                "-i",
-                &path.to_string_lossy(),
-                "-map",
-                &format!("0:{idx}"),
-                "-c",
-                "copy",
-                "-f",
-                "data",
-                "-",
-            ],
-        ) {
-            Ok(bytes) => {
-                let before = points.total;
-                scan_nmea_bytes(&bytes, &mut points);
+        let before = points.total;
+        match stream_data(path, *idx, |bytes| scan_nmea_reader(bytes, &mut points)) {
+            Ok(()) => {
+                if points.total == before {
+                    unparsed.push(format!("stream #{idx} — no decoded NMEA points"));
+                }
                 if points.total > before && !sources.contains(&"nmea-data-stream") {
                     sources.push("nmea-data-stream");
                 }
             }
-            Err(_) => unparsed.push(format!("stream #{idx} — payload dump failed")),
+            Err(e) => unparsed.push(format!("stream #{idx} — payload dump failed: {e}")),
         }
     }
 
@@ -713,16 +763,22 @@ pub fn extract_file(path: &Path) -> Result<TelemetryReport, String> {
         last_ts_unix: tss.last().copied(),
         max_speed_kmh: max_speed,
         points,
-        unparsed_streams: unparsed,
+        unparsed_streams: unparsed.clone(),
         camm: camm_stats,
-        note: build_note(
-            &source,
-            has_camm,
-            truncated.then_some(total_points),
-            bad_checksum,
-            unchecked,
-            file_scan_stopped.as_deref(),
-        ),
+        note: [
+            build_note(
+                &source,
+                has_camm,
+                truncated.then_some(total_points),
+                bad_checksum,
+                unchecked,
+                file_scan_stopped.as_deref(),
+            ),
+            unparsed.join(" · "),
+        ]
+        .join(" ")
+        .trim()
+        .to_string(),
     })
 }
 
@@ -818,12 +874,18 @@ pub fn save_extract(
     source: &Path,
     report: &TelemetryReport,
 ) -> Result<(), String> {
+    let stamp = crate::media_receipt::stamp(source);
     let source_sha256 = crate::audit::digest_file(source)?;
-    let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
-    if let Some(dir) = artifact.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let source_stamp =
+        stamp.filter(|before| crate::media_receipt::stamp(source).as_ref() == Some(before));
+    if report.selector.starts_with("vid_")
+        && crate::audit::indexed_source_hash(case_dir, &report.selector, source).is_some_and(
+            |expected| expected.len() == 64 && !expected.eq_ignore_ascii_case(&source_sha256),
+        )
+    {
+        return Err("현재 원본의 해시가 색인과 다릅니다. 기존 추출물을 보존했습니다.".into());
     }
-    crate::util::write_text_atomic(artifact, &text).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
     let name = artifact
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -834,6 +896,7 @@ pub fn save_extract(
         "selector": report.selector,
         "source_path": report.source_path,
         "source_sha256": source_sha256,
+        "source_stamp": source_stamp,
         "output_path": format!("artifacts/telemetry/{name}"),
         "output_sha256": crate::sha256::digest_bytes(text.as_bytes()),
         "telemetry_source": report.source,
@@ -842,9 +905,43 @@ pub fn save_extract(
         "truncated": report.truncated,
     })
     .to_string();
-    crate::audit::append_chained_jsonl(&case_dir.join(TELEMETRY_LOG_REL), &line).inspect_err(|_| {
-        let _ = fs::remove_file(artifact);
+    publish_extract(artifact, &text, || {
+        crate::audit::append_chained_jsonl(&case_dir.join(TELEMETRY_LOG_REL), &line)
     })
+}
+
+// Only the artifact is replaceable. Audit rows are always appended via
+// the lane writer, never restored from an old snapshot.
+fn publish_extract(
+    artifact: &Path,
+    text: &str,
+    log: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(dir) = artifact.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // Preserve an earlier extract even if publishing its replacement or
+    // appending the audit event fails.
+    let previous = match fs::read(artifact) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    crate::util::write_text_atomic(artifact, text).map_err(|e| e.to_string())?;
+    if let Err(error) = log() {
+        let restored = match previous {
+            Some(bytes) => crate::util::write_bytes_atomic(artifact, &bytes),
+            None => fs::remove_file(artifact),
+        };
+        if let Err(restore) = restored {
+            return Err(format!(
+                "{error} ({} 복원 실패: {restore})",
+                artifact.display()
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Artifact path for a selector, whether or not it exists yet.
@@ -863,16 +960,31 @@ pub fn artifact_path(case_dir: &Path, selector: &str) -> PathBuf {
 /// `trust: "unauth"` and a `trust_note` saying why (not logged, changed
 /// after logging, or the entry not usable here).
 pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
+    checked_reports(case_dir, None)
+}
+
+pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_json::Value {
     let dir = case_dir.join("artifacts/telemetry");
     let mut map = serde_json::Map::new();
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(_) => return serde_json::Value::Object(map),
     };
+    let index = crate::scan::index_values(case_dir);
+    let indexed: std::collections::HashMap<_, _> = index
+        .as_ref()
+        .ok()
+        .into_iter()
+        .flat_map(|(rows, _)| rows)
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect();
     let lane = crate::audit::read_lane_rows(&case_dir.join(TELEMETRY_LOG_REL));
+    let mut sources = crate::media_receipt::ReviewSources::default();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        if only.is_some_and(|selected| selected != path)
+            || path.extension().and_then(|e| e.to_str()) != Some("json")
+        {
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else {
@@ -896,6 +1008,7 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
             })
         });
         let sha256 = crate::sha256::digest_bytes(text.as_bytes());
+        let mut stamp = None;
         let (trust, note) = match (&lane, logged) {
             (Err(err), _) => (
                 "unauth".to_string(),
@@ -925,6 +1038,7 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
                 if let Some(source) = row.value.get("source_sha256") {
                     json["source_sha256"] = source.clone();
                 }
+                stamp = row.value["source_stamp"].as_str().map(str::to_string);
                 (row.code(), None)
             }
         };
@@ -936,6 +1050,44 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+        if json["trust"] != "unauth" {
+            let source = json["source_path"].as_str().map(Path::new);
+            let expected = json["source_sha256"].as_str();
+            let current = indexed.get(stem.as_str());
+            // Extracts logged before the stamp was: the index's own size and
+            // time of the bytes that had this hash.
+            let stamp = stamp.or_else(|| {
+                let row = current.filter(|row| {
+                    row["sha256"]
+                        .as_str()
+                        .zip(expected)
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                })?;
+                let nanos = u128::from(row["modified_unix"].as_u64()?) * 1_000_000_000
+                    + u128::from(row["modified_nanos"].as_u64()?);
+                Some(format!("{}:{nanos}", row["size_bytes"].as_u64()?))
+            });
+            if index.is_err()
+                || (stem.starts_with("vid_") && current.is_none())
+                || current.is_some_and(|row| {
+                    crate::model::record_os_path(row)
+                            .as_deref()
+                            .map(crate::scan::source_key)
+                            != source.map(crate::scan::source_key)
+                        || row["sha256"].as_str().is_some_and(|digest| {
+                            !expected.is_some_and(|h| digest.eq_ignore_ascii_case(h))
+                        })
+                })
+                // A detached source keeps its track, as its thumbnails do.
+                || !source.zip(expected).is_some_and(|(path, hash)| {
+                    sources.source_matches(path, None, hash, stamp.as_deref())
+                })
+            {
+                json["trust"] = "unauth".into();
+                json["trust_note"] =
+                    "현재 원본 경로 또는 해시를 확인할 수 없습니다. 다시 추출하십시오.".into();
+            }
+        }
         map.insert(stem, json);
     }
     serde_json::Value::Object(map)
@@ -944,6 +1096,13 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rmc_validates_the_calendar() {
+        assert!(rmc_unix("120000", "290225").is_none());
+        assert!(rmc_unix("120000", "290224").is_some());
+        assert!(rmc_unix("120000", "010325").is_some());
+    }
 
     #[test]
     fn parses_rmc_sentence() {
@@ -995,6 +1154,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn failed_audit_append_preserves_the_previous_extract() {
+        let dir = scratch("telemetry-rollback");
+        let path = dir.join("sample.json");
+        let fail = || Err("log unavailable".to_string());
+        assert!(publish_extract(&path, "new", fail).is_err());
+        assert!(!path.exists());
+        fs::write(&path, b"previous").unwrap();
+        assert!(publish_extract(&path, "new", fail).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        publish_extract(&path, "new", || Ok(())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Hunt 1228 P2-2: the free-box scan read only the first 4 MiB once it
@@ -1086,6 +1260,14 @@ mod tests {
         let trust = collected[&stem]["trust"].as_str().unwrap().to_string();
         assert!(trust == "auth" || trust == "sc", "{collected}");
         assert_eq!(collected[&stem]["source_sha256"], entry["source_sha256"]);
+
+        // The track of a detached drive stays; that of replaced bytes does not.
+        fs::rename(&source, root.join("away.bin")).unwrap();
+        assert_eq!(collect_reports(&case_dir)[&stem]["trust"], trust.as_str());
+        fs::write(&source, b"another recording").unwrap();
+        assert_eq!(collect_reports(&case_dir)[&stem]["trust"], "unauth");
+        fs::rename(root.join("away.bin"), &source).unwrap();
+        assert_eq!(collect_reports(&case_dir)[&stem]["trust"], trust.as_str());
 
         // Edited the way anyone with file access could.
         let text = fs::read_to_string(&artifact).unwrap();

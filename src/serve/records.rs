@@ -332,6 +332,9 @@ pub(crate) fn cached_index(
         serde_json::from_str::<serde_json::Value>(&text)
             .map_err(|_| "case index is not valid JSON")?,
     );
+    if !value["videos"].is_array() {
+        return Err("case index: videos must be an array".into());
+    }
     state_lock(state).index_cache = Some(IndexCache {
         path: index_path,
         mtime,
@@ -378,10 +381,20 @@ pub(crate) fn index_generation(state: &SharedState, case_dir: &Path) -> u64 {
 /// `checkpoint` key) is skipped; a line that does not parse — normally
 /// only the torn last line of a write in progress — is counted, never
 /// silently dropped, so the caller can report it.
-pub(crate) fn read_live_checkpoint(case_dir: &Path) -> (Vec<serde_json::Value>, usize) {
-    let Ok(text) = crate::util::read_to_string(&scan_progress_path(case_dir)) else {
-        return (Vec::new(), 0);
-    };
+fn read_live_checkpoint(case_dir: &Path) -> Result<(Vec<serde_json::Value>, usize), String> {
+    let path = scan_progress_path(case_dir);
+    let read =
+        || crate::util::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()));
+    let mut text = read()?;
+    if !text.ends_with('\n')
+        && text
+            .lines()
+            .next_back()
+            .is_some_and(|line| serde_json::from_str::<serde_json::Value>(line).is_err())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        text = read()?;
+    }
     let mut records = Vec::new();
     let mut skipped = 0usize;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -391,19 +404,24 @@ pub(crate) fn read_live_checkpoint(case_dir: &Path) -> (Vec<serde_json::Value>, 
             _ => skipped += 1,
         }
     }
-    (records, skipped)
+    Ok((records, skipped))
 }
 
 /// [`read_live_checkpoint`] memoized by path+mtime+len (NICE): a poll
 /// against an unchanged checkpoint costs one `stat` and an `Arc` clone.
 /// Like [`cached_index`], the state lock is never held while reading.
-pub(crate) fn cached_live_checkpoint(
-    state: &SharedState,
-    case_dir: &Path,
-) -> (Arc<Vec<serde_json::Value>>, usize) {
+type LiveRows = (Arc<Vec<serde_json::Value>>, usize);
+#[cfg(test)]
+pub(crate) fn cached_live_checkpoint(state: &SharedState, case_dir: &Path) -> LiveRows {
+    checked_live_checkpoint(state, case_dir).unwrap()
+}
+
+fn checked_live_checkpoint(state: &SharedState, case_dir: &Path) -> Result<LiveRows, String> {
     let path = scan_progress_path(case_dir);
-    let Ok(meta) = path.metadata() else {
-        return (Arc::new(Vec::new()), 0);
+    let meta = match path.metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Arc::new(Vec::new()), 0)),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
     let len = meta.len();
@@ -412,9 +430,9 @@ pub(crate) fn cached_live_checkpoint(
         && cache.mtime == mtime
         && cache.len == len
     {
-        return (Arc::clone(&cache.records), cache.skipped);
+        return Ok((Arc::clone(&cache.records), cache.skipped));
     }
-    let (records, skipped) = read_live_checkpoint(case_dir);
+    let (records, skipped) = read_live_checkpoint(case_dir)?;
     let records = Arc::new(records);
     state_lock(state).live_cache = Some(LiveCache {
         path,
@@ -423,7 +441,7 @@ pub(crate) fn cached_live_checkpoint(
         records: Arc::clone(&records),
         skipped,
     });
-    (records, skipped)
+    Ok((records, skipped))
 }
 
 /// Overlays live checkpoint records on the index list: a record whose id
@@ -546,7 +564,10 @@ pub(crate) fn api_records(request: &Request, state: &SharedState) -> String {
         .and_then(|v| v.as_array())
         .unwrap_or(&empty);
     let (live_records, live_skipped) = if live {
-        cached_live_checkpoint(state, &case_dir)
+        match checked_live_checkpoint(state, &case_dir) {
+            Ok(pair) => pair,
+            Err(e) => return api_err(&e),
+        }
     } else {
         (Arc::new(Vec::new()), 0)
     };
@@ -654,6 +675,11 @@ pub(crate) fn api_records_meta(state: &SharedState) -> String {
         return "{\"ok\":false,\"error\":\"no case open\"}".to_string();
     };
     let index = cached_index(state, &case_dir);
+    if let Err(e) = &index
+        && e != "no case index yet"
+    {
+        return api_err(e);
+    }
     let media = || review_media(&case_dir, index.as_deref().ok());
     // The proxy audit lane and output receipts can be checked independently
     // of the other lanes. Keep one index snapshot for both halves.
@@ -931,76 +957,19 @@ fn record_proxy_paths(
     if names.is_empty() {
         return out;
     }
-    // stem (sanitized id) → [(hash8, name)] for D5 names; legacy prefix →
-    // first name.
-    let mut fresh: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    let mut legacy: HashMap<String, String> = HashMap::new();
-    for name in names {
-        if let Some(body) = name
-            .strip_prefix("proxy_")
-            .and_then(|rest| rest.strip_suffix(".mp4"))
-        {
-            // Optional `_NNN` collision suffix, then `_<hash8>`.
-            let body = match body.rsplit_once('_') {
-                Some((head, tail))
-                    if tail.len() == 3 && tail.bytes().all(|b| b.is_ascii_digit()) =>
-                {
-                    head
-                }
-                _ => body,
-            };
-            if let Some((stem, hash)) = body.rsplit_once('_')
-                && hash.len() == 8
-                && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                && !stem.is_empty()
+    let inventory = crate::artifacts::ProxyInventory::new(names);
+    let mut consider =
+        |id: &str, source: Option<PathBuf>, logged_path: Option<&str>, ambiguous: bool| {
+            if !id.is_empty()
+                && !out.contains_key(id)
+                && let Some(name) = inventory.lookup(id, source.as_deref(), logged_path, ambiguous)
             {
-                fresh
-                    .entry(stem.to_string())
-                    .or_default()
-                    .push((hash.to_ascii_lowercase(), name.clone()));
+                out.insert(
+                    id.to_owned(),
+                    crate::audit::path_string(&dir.join(name)).into(),
+                );
             }
-        }
-        let mut from = 0;
-        while let Some(found) = name[from..].find("_proxy_") {
-            let at = from + found;
-            legacy
-                .entry(name[..at].to_string())
-                .or_insert_with(|| name.clone());
-            from = at + 1;
-        }
-    }
-    let path_of =
-        |name: &str| serde_json::Value::String(crate::audit::path_string(&dir.join(name)));
-    let mut consider = |id: &str, source: Option<PathBuf>, logged_path: Option<&str>| {
-        if id.is_empty() || out.contains_key(id) {
-            return;
-        }
-        let key = crate::video_export::sanitize_filename(id);
-        if let Some(candidates) = fresh.get(&key)
-            && let Some(source) = &source
-        {
-            let matching = |path: &Path| {
-                let key = crate::artifacts::source_hash8(path);
-                candidates.iter().find(|(hash, _)| *hash == key)
-            };
-            if let Some((_, name)) = matching(source).or_else(|| {
-                crate::util::canonicalize_display(source)
-                    .ok()
-                    .as_deref()
-                    .and_then(matching)
-            }) {
-                out.insert(id.to_string(), path_of(name));
-                return;
-            }
-        }
-        let mut keys = vec![key];
-        if let Some(logged) = logged_path {
-            keys.push(crate::video_export::sanitize_filename(logged));
-        }
-        if let Some(name) = keys.iter().find_map(|key| legacy.get(key)) {
-            out.insert(id.to_string(), path_of(name));
-        }
-    };
+        };
     let text = |value: &serde_json::Value, key: &str| {
         value
             .get(key)
@@ -1020,11 +989,21 @@ fn record_proxy_paths(
         for video in videos {
             if let Some(id) = text(video, "id") {
                 let source = crate::model::record_os_path(video);
-                consider(&id, source, None);
+                consider(&id, source, None, false);
             }
         }
     }
-    for item in read_lines("artifacts/carved/carve-log.jsonl") {
+    // Select the latest usable generation before looking for a proxy.
+    // Never fall through to an older source when the latest has none.
+    let carved = read_lines("artifacts/carved/carve-log.jsonl");
+    let mut counts = HashMap::new();
+    for item in &carved {
+        if let Some(id) = text(item, "id") {
+            *counts.entry(id).or_insert(0usize) += 1;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for item in carved.into_iter().rev() {
         let output = text(&item, "output_path");
         let Some(id) = text(&item, "id")
             .filter(|id| !id.is_empty())
@@ -1032,10 +1011,18 @@ fn record_proxy_paths(
         else {
             continue;
         };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
         let source = output
             .as_deref()
             .map(|path| crate::util::resolve_case_artifact_path(case_dir, path));
-        consider(&id, source, output.as_deref());
+        consider(
+            &id,
+            source,
+            output.as_deref(),
+            counts.get(&id).copied().unwrap_or_default() > 1,
+        );
     }
     for item in read_lines("evidence/logs/tsk-audit.jsonl") {
         if text(&item, "event").as_deref() != Some("recover-inode") {
@@ -1046,7 +1033,7 @@ fn record_proxy_paths(
         };
         let id = crate::tsk::recovered_record_id(&item);
         let source = crate::util::resolve_case_artifact_path(case_dir, &output);
-        consider(&id, Some(source), Some(&output));
+        consider(&id, Some(source), Some(&output), false);
     }
     for item in read_lines(&format!(
         "{}/{}",
@@ -1059,7 +1046,7 @@ fn record_proxy_paths(
             continue;
         };
         let source = crate::util::resolve_case_artifact_path(case_dir, &output);
-        consider(&id, Some(source), Some(&output));
+        consider(&id, Some(source), Some(&output), false);
     }
     out
 }
