@@ -169,7 +169,12 @@ function wireDualSync(videos, items) {
   const list = Array.from(videos);
   if (list.length < 2) return;
   const origins = new Map(list.map((v,i) => [v, playerOrigin(items[i])]));
-  const aligned = (src, dest) => Math.max(0, src.currentTime - origins.get(src)) + origins.get(dest);
+  // Never past the end of a shorter recording: the browser would stop
+  // there, and that would look like the examiner's own seek.
+  const aligned = (src, dest) => {
+    const time = Math.max(0, src.currentTime - origins.get(src)) + origins.get(dest);
+    return Number.isFinite(dest.duration) ? Math.min(time, dest.duration) : time;
+  };
   const pendingSeek = new WeakMap();
   const align = (src, dest) => {
     const time = aligned(src, dest);
