@@ -703,7 +703,13 @@ pub fn parse_creation_time(text: &str) -> Option<(u64, bool)> {
         index += 1;
         let time = text.get(index..index + 8)?;
         let time_bytes = time.as_bytes();
-        if time_bytes[2] != b':' || time_bytes[5] != b':' {
+        if time_bytes.iter().enumerate().any(|(i, b)| {
+            if i == 2 || i == 5 {
+                *b != b':'
+            } else {
+                !b.is_ascii_digit()
+            }
+        }) {
             return None;
         }
         let hour: i64 = time.get(0..2)?.parse().ok()?;
@@ -1032,6 +1038,7 @@ mod tests {
 
     #[test]
     fn rejects_impossible_dates_and_flags_assumed_zone() {
+        assert!(parse_creation_time("2026-01-01T-1:00:00Z").is_none());
         assert_eq!(parse_creation_time_unix("2021-02-30T00:00:00Z"), None);
         assert_eq!(parse_creation_time_unix("2021-02-29T00:00:00Z"), None);
         assert!(parse_creation_time_unix("2020-02-29T00:00:00Z").is_some());
