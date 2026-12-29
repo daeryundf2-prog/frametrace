@@ -664,6 +664,33 @@ fn package_case_into(
     }
     let (signoff_source, mut warnings) = copy_signoff(case_dir, &output_dir, &mut files)?;
     warnings.extend(review_warning);
+    // Check the packaged bytes, including captures whose directories went
+    // missing before enumeration. The log path is never opened as a file.
+    let captured: std::collections::HashMap<_, _> = files
+        .iter()
+        .map(|file| (rel_manifest_path(&file.relative_path), &file.sha256))
+        .collect();
+    let log = case_dir.join("evidence/logs/capture-log.jsonl");
+    for row in crate::audit::read_lane_rows(&log)?.rows {
+        if row.value["event"] != "frame-capture" {
+            continue;
+        }
+        let rel = row.value["output"]
+            .as_str()
+            .unwrap_or_default()
+            .replace('\\', "/");
+        if !rel.starts_with("artifacts/captures/")
+            || !captured.get(&rel).is_some_and(|hash| {
+                row.value["sha256"]
+                    .as_str()
+                    .is_some_and(|expected| hash.eq_ignore_ascii_case(expected))
+            })
+        {
+            warnings.push(format!(
+                "capture missing or SHA-256 mismatch in package: {rel}"
+            ));
+        }
+    }
     context.excluded_evidence.sort();
     if !context.excluded_evidence.is_empty() {
         warnings.push(format!(
@@ -1000,6 +1027,7 @@ fn optional_package_files() -> &'static [&'static str] {
         CARVE_REPORT_REL,
         "review/thumbs.json",
         "artifacts/logs/batch-log.jsonl",
+        "artifacts/logs/transcode-queue-log.jsonl",
         "db/timeline.jsonl",
     ]
 }
@@ -1024,6 +1052,9 @@ fn recursive_package_dirs() -> &'static [&'static str] {
     &[
         "evidence/logs",
         "artifacts/clips",
+        "artifacts/captures",
+        "artifacts/telemetry",
+        "artifacts/deepfake",
         "artifacts/joined",
         "artifacts/proxies",
         "artifacts/thumbnails",

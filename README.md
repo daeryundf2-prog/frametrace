@@ -32,6 +32,7 @@ This first implementation is the local core prototype:
 - An incomplete DAV reports the channels already observed. A damaged multi-camera walk cannot fall back to an interleaved export.
 - Carving checks the source bytes of completed artifacts before resuming. A mismatch restarts automatic scanning and stops a forced resume.
 - Video repair walks successive MP4 media payloads and OpenDML AVI movie lists. A new multi-section repair keeps the earlier single-section copy.
+- Case packages include frame captures, telemetry and screening results, and the transcode queue log. Missing or changed logged captures produce warnings.
 
 ## Tech Stack Direction
 
