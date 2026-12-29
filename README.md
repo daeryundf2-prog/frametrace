@@ -35,6 +35,7 @@ This first implementation is the local core prototype:
 - Case packages include frame captures, telemetry and screening results, and the transcode queue log. Missing or changed logged captures produce warnings.
 - Image listings reserve paths by image, partition offset and inode before extraction.
 - Headerless AVI recovery prefers a header from the same partition. Timing borrowed from a reference is an estimate.
+- Incident search uses the picture stream and labels uncertain durations as estimates. Historical rows stay available for review. The client summary counts confirmed videos separately from audio-only and unconfirmed candidates.
 
 ## Tech Stack Direction
 

@@ -34,7 +34,7 @@ const check = (name, ok, detail = '') => { if (!ok) failed++; console.log(`${ok 
 const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) { const v = await fn().catch(() => null); if (v) return v; if (Date.now() > end) return null; await new Promise((r) => setTimeout(r, 100)); } };
 
 {
-  const record = (id, name, extra = {}) => ({ id, name, originalPath: name, kind: 'video', channelCode: null, dirPath: '', duration: 60, ...extra });
+  const record = (id, name, extra = {}) => ({ id, name, originalPath: name, kind: 'video', channelCode: null, dirPath: '', duration: 60, pictureSpan: { start: 0, end: 60, guessed: false }, ...extra });
   const records = [
     record('front', '20261222_143000_F.mp4', { channelCode: 'F' }),
     record('rear', '20261222_143000_R.mp4', { channelCode: 'R' }),
@@ -42,7 +42,7 @@ const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) 
     record('joined', '20261222_143000_F_joined.mp4', { kind: 'joined', duration: 600 }),
     record('repaired', '20261222_144000_F.mp4', { kind: 'repaired' }),
     record('folder', '20261222_150000_export/ch01.mp4'),
-    record('unprobed', '20261222_160000.mp4', { duration: null }),
+    record('unprobed', '20261222_160000.mp4', { duration: null, pictureSpan: null }),
     record('late', '20261222_235930.mp4'),
     record('nodate', '20260230_100000.mp4'),
   ];
@@ -57,6 +57,21 @@ const until = async (fn, ms = 15000) => { const end = Date.now() + ms; for (;;) 
   check('u. the date of a folder is no recording time', find('2026-12-22', '15:00:10').startsWith('~'));
   check('u. an unknown length is marked as a guess', find('2026-12-22', '16:01:00') === '=unprobed?', find('2026-12-22', '16:01:00'));
   check('u. past midnight', find('2026-12-23', '00:00:10') === '=late', find('2026-12-23', '00:00:10'));
+  const probe = src30.slice(src30.indexOf('function rawProbe('), src30.indexOf('function streamRate('));
+  vm.runInContext(probe, context);
+  const audio = { codec_type: 'audio', duration: '60' };
+  const span = streams => context.pictureSpan({ ffprobe_ok: true, ffprobe: { streams, format: { start_time: '0', duration: '60' } } });
+  context.records = [
+    record('tail', '20261222_170000.mp4', { pictureSpan: span([{ codec_type: 'video', start_time: '0', duration: '10' }, audio]) }),
+    record('audio', '20261222_170000.wav', { pictureSpan: span([audio]) }),
+    record('history', '20261222_170000.mp4', { kind: 'history' }),
+    record('stale', '20261222_170000_F.mp4', { indexStatus: 'stale' }),
+    record('container', '20261222_180000.mp4', { pictureSpan: null }),
+  ];
+  check('u. only a current video track confirms a frame', find('2026-12-22', '17:00:09') === '=tail');
+  check('u. audio past the last frame gives no coverage', find('2026-12-22', '17:00:10').startsWith('~'));
+  check('u. container length alone is a guess', find('2026-12-22', '18:00:09') === '=container?');
+  context.records = records;
   const channels = vm.createContext({ t: (k) => k });
   vm.runInContext(src30.slice(src30.indexOf('// BlackVue:'), src30.indexOf('function channelLabel')) + src30.slice(src30.indexOf('function pairKeyOf'), src30.indexOf('// PERF-06: pair key')), channels);
   const channel = (p) => channels.channelCodeOf({ originalPath: p, name: p.split('/').pop() });

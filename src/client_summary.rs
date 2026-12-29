@@ -122,17 +122,22 @@ fn name_time(path: &str) -> Option<i64> {
 }
 
 /// The live recordings, and how many of them tell no time by their name.
-fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize), String> {
+fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize, usize), String> {
     let path = case_dir.join("db/videos.jsonl");
     let text = std::fs::read_to_string(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let mut stale = 0;
+    let mut unconfirmed = 0;
     let (mut found, mut untimed) = (Vec::new(), 0);
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let row: serde_json::Value = serde_json::from_str(line)
             .map_err(|err| format!("invalid row in {}: {err}", path.display()))?;
         if row["index_status"] == "stale" {
             stale += 1;
+            continue;
+        }
+        if !crate::validation::confirmed_index_video(&row) {
+            unconfirmed += 1;
             continue;
         }
         let Some(source) = row["source_path"].as_str() else {
@@ -149,7 +154,7 @@ fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize), St
             untimed += 1;
         }
     }
-    Ok((found, untimed, stale))
+    Ok((found, untimed, stale, unconfirmed))
 }
 
 fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
@@ -273,7 +278,7 @@ pub fn render(case_dir: &Path, moment: &Moment) -> Result<String, String> {
         device_at + moment.minutes * 60,
     );
     let deleted = crate::recovery_scan::checked_candidates(case_dir)?;
-    let (mut found, untimed_live, stale) = live_recordings(case_dir)?;
+    let (mut found, untimed_live, stale, unconfirmed) = live_recordings(case_dir)?;
     let timed_live = found.len();
     found.extend(deleted.iter().filter_map(deleted_recording));
     let untimed_deleted = deleted.len() - (found.len() - timed_live);
@@ -281,6 +286,7 @@ pub fn render(case_dir: &Path, moment: &Moment) -> Result<String, String> {
     found.sort_by_key(|recording| recording.start);
     let unplaced = Unplaced {
         live: untimed_live,
+        unconfirmed,
         deleted: untimed_deleted,
         not_searched: !crate::recovery_scan::scanned(case_dir),
     };
@@ -290,6 +296,7 @@ pub fn render(case_dir: &Path, moment: &Moment) -> Result<String, String> {
 /// What the summary cannot place in time, and says so.
 #[derive(Default)]
 struct Unplaced {
+    unconfirmed: usize,
     live: usize,
     deleted: usize,
     not_searched: bool,
@@ -322,6 +329,12 @@ fn page_with_stale(
     if stale > 0 {
         points.push(format!(
             "직전 스캔에서 확인 불가: 이전 색인 {stale}개는 잔존 집계에서 제외했습니다."
+        ));
+    }
+    if unplaced.unconfirmed > 0 {
+        points.push(format!(
+            "음성 전용 또는 영상 미확인 후보 {}개는 잔존 영상 수에서 제외했습니다.",
+            unplaced.unconfirmed
         ));
     }
     if unplaced.live > 0 {
@@ -547,6 +560,7 @@ mod tests {
             &[],
             &Unplaced {
                 live: 2,
+                unconfirmed: 0,
                 deleted: 0,
                 not_searched: true,
             },
@@ -575,5 +589,9 @@ fn redo_live_summary() {
     let html = render(&root, &Moment::parse("2026-01-01 10:30", 0, 1).unwrap()).unwrap();
     assert!(!html.contains("1개가 남아 있습니다"));
     assert!(html.contains("1개") && html.contains("확인 불가"));
+    std::fs::write(root.join("db/videos.jsonl"),r#"{"id":"v","source_path":"20260101_103000.wav","ffprobe_ok":true,"audio_codec":"pcm_s16le"}"#).unwrap();
+    let html = render(&root, &Moment::parse("2026-01-01 10:30", 0, 1).unwrap()).unwrap();
+    assert!(html.contains("영상 미확인 후보 1개"));
+    assert!(!html.contains("1개가 남아 있습니다"));
     std::fs::remove_dir_all(root).unwrap();
 }

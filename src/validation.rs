@@ -207,6 +207,19 @@ fn match_line(line: &str, selector: &str) -> Option<PathBuf> {
     matches.then(|| output_path.map(PathBuf::from)).flatten()
 }
 
+pub(crate) fn confirmed_index_video(row: &serde_json::Value) -> bool {
+    row["ffprobe_ok"] == true
+        && row["format_name"] != "bin"
+        && row["video_codec"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+        && row["ffprobe"]["streams"].as_array().is_none_or(|tracks| {
+            tracks.iter().any(|track| {
+                track["codec_type"] == "video" && track["disposition"]["attached_pic"] != 1
+            })
+        })
+}
+
 pub(crate) fn validation_status(probe: &ProbeSummary) -> (&'static str, &'static str) {
     if !probe.ok {
         return (

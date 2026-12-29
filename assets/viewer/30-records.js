@@ -889,6 +889,20 @@ function rawProbe(video) {
   if (typeof probe === "string") { try { probe = JSON.parse(probe); } catch { probe = null; } }
   return probe;
 }
+// Relative to the container clock. A format duration alone never
+// establishes picture coverage (audio may continue past the last frame).
+function pictureSpan(video) {
+  const probe = rawProbe(video);
+  const streams = Array.isArray(probe?.streams) ? probe.streams : [];
+  const track = streams.find(s => s?.codec_type === "video" && !s.disposition?.attached_pic);
+  if (!track) return video.ffprobe_ok && (streams.length || (video.audio_codec && !video.video_codec)) ? false : null;
+  const offset = track.start_time != null && probe.format?.start_time != null
+    ? Number(track.start_time) - Number(probe.format.start_time) : NaN;
+  const duration = Number(track.duration);
+  const start = Number.isFinite(offset) ? offset : 0;
+  return { start: Math.max(0, start), end: duration > 0 && Number.isFinite(duration) ? start + duration : null,
+    guessed: !Number.isFinite(offset) || !(duration > 0 && Number.isFinite(duration)) };
+}
 function streamRate(video, key) {
   const probe = rawProbe(video);
   const stream = (probe && Array.isArray(probe.streams) ? probe.streams : []).find(st => st && st.codec_type === "video");
@@ -1299,6 +1313,7 @@ const records = [
       modifiedUnix: video.modified_unix,
       inode: video.inode,
       fps: videoFps(video),
+      pictureSpan: pictureSpan(video),
       sourceStart: Number(rawProbe(video)?.format?.start_time),
       tickRate: streamRate(video, "r_frame_rate"),
       serverProxy: serverProxyOf(video),
