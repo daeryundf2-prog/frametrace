@@ -76,7 +76,7 @@ pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value,
     if let Some(mut previous) = previous_repair(case_dir, &source_sha256)
         && (previous["multi_section_scan"] == true
             || if avi {
-                first_riff_end(&data) == data.len()
+                riff_end(&data, 0) == data.len()
             } else {
                 mdat_ranges(&data).len() == 1
             })
@@ -498,9 +498,11 @@ pub(crate) fn avi_data_end(buf: &[u8], complete: bool) -> Option<usize> {
     }
 }
 
-fn first_riff_end(data: &[u8]) -> usize {
-    let declared = le32(data, 4).map_or(0, |size| size as usize + 8);
-    if declared >= 12 && data.get(declared..declared + 4) == Some(b"RIFF") {
+/// Where the RIFF section at `at` ends: at the next section, else with the
+/// file (the size of a section cut off mid-write is 0 or stale).
+fn riff_end(data: &[u8], at: usize) -> usize {
+    let declared = le32(data, at + 4).map_or(0, |size| at + 8 + size as usize);
+    if declared >= at + 12 && data.get(declared..declared + 4) == Some(b"RIFF") {
         declared
     } else {
         data.len()
@@ -514,28 +516,29 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
     stats.riff_size_wrong = declared != data.len();
     let mut hdrl: Option<(usize, usize)> = None;
     let mut movi = Vec::new();
-    let mut boundary = first_riff_end(data);
+    let mut boundary = riff_end(data, 0);
     let mut pos = 12usize;
     while pos + 8 <= data.len() {
         if pos == boundary
             && data.get(pos..pos + 4) == Some(b"RIFF")
             && data.get(pos + 8..pos + 12) == Some(b"AVIX")
         {
-            boundary = (pos + 8 + le32(data, pos + 4).unwrap_or_default() as usize).min(data.len());
+            boundary = riff_end(data, pos);
             pos += 12;
             continue;
         }
-        if pos + 8 > boundary {
-            break;
-        }
         let id = &data[pos..pos + 4];
-        let Some(size) = le32(data, pos + 4).map(|size| size as usize) else {
-            break;
-        };
-        if !printable(id) {
+        let size = le32(data, pos + 4).map_or(0, |size| size as usize);
+        let is_movi = id == b"LIST" && data.get(pos + 8..pos + 12) == Some(b"movi");
+        if pos + 8 > boundary || !printable(id) || (!is_movi && pos + 8 + size > boundary) {
+            // The rest of this section cannot be read; the next one can.
+            if pos < boundary && boundary < data.len() {
+                pos = boundary;
+                continue;
+            }
             break;
         }
-        if id == b"LIST" && data.get(pos + 8..pos + 12) == Some(b"movi") {
+        if is_movi {
             // A recording cut off mid-write leaves the movi size 0 or stale.
             let end = pos + 8 + size;
             let end = if size >= 4 {
@@ -543,12 +546,9 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
             } else {
                 boundary
             };
-            movi.push((pos + 12, end));
+            movi.push((pos + 12, end, boundary));
             pos = end + (size & 1);
             continue;
-        }
-        if pos + 8 + size > data.len() {
-            break;
         }
         if id == b"LIST" && data.get(pos + 8..pos + 12) == Some(b"hdrl") {
             hdrl = Some((pos, 8 + size));
@@ -567,14 +567,16 @@ fn repair_avi(data: &[u8]) -> Result<(Vec<u8>, AviStats), String> {
 
     // Walk the movi chain; the first chunk that does not parse ends it.
     let mut chunks: Vec<(usize, usize)> = Vec::new();
-    for (movi_start, movi_end) in movi {
+    for (movi_start, movi_end, boundary) in movi {
         let mut p = movi_start;
         while p + 8 <= movi_end {
             let id = &data[p..p + 4];
             let Some(size) = le32(data, p + 4).map(|size| size as usize) else {
                 break;
             };
-            if !is_movi_id(id) || p + 8 + size > movi_end {
+            // Some recorders count the list a few bytes short: the last
+            // picture may pass its end, but not its RIFF section's.
+            if !is_movi_id(id) || p + 8 + size > boundary {
                 break;
             }
             if id == b"LIST" {
@@ -1124,6 +1126,14 @@ fn mdat_ranges(data: &[u8]) -> Vec<(usize, usize)> {
         .filter(|(kind, _, _)| kind == b"mdat")
         .map(|(_, start, end)| (*start, (*end).min(data.len())))
         .collect();
+    // A recording cut off before its size was written leaves an empty box
+    // and the video behind it.
+    if let Some((_, start, end)) = top.last().filter(|(kind, _, _)| kind == b"mdat")
+        && end <= start
+        && let Some(last) = ranges.last_mut()
+    {
+        last.1 = data.len();
+    }
     if ranges.is_empty() {
         ranges.push((top.last().map_or(0, |(_, _, end)| *end), data.len()));
     }
@@ -1858,6 +1868,17 @@ mod tests {
         let second = list(b"movi", &chunk(b"00dc", &[0xff, 0xd8, 0, 1, 2]));
         data.extend(chunk(b"RIFF", &[b"AVIX".as_slice(), &second].concat()));
         assert_eq!(repair_avi(&data).unwrap().1.video_frames, 2);
+        // The first list's size leaves out its own four-byte name.
+        let at = data.windows(4).position(|id| id == b"movi").unwrap() - 4;
+        let short = size + 8 - (at as u32 + 4) - 4;
+        data[at..at + 4].copy_from_slice(&short.to_le_bytes());
+        let stats = repair_avi(&data).unwrap().1;
+        assert_eq!((stats.video_frames, stats.broken_at), (2, None));
+        // The last section was cut off before its sizes were written.
+        let next = size as usize + 8;
+        data[next + 4..next + 8].fill(0);
+        data[next + 16..next + 20].fill(0);
+        assert_eq!(repair_avi(&data).unwrap().1.video_frames, 2);
     }
 
     #[test]
@@ -2102,6 +2123,8 @@ mod tests {
     fn distinct_media_boxes_keep_their_own_boundaries() {
         let data = b"\0\0\0\x0cmdatAAAA\0\0\0\x08free\0\0\0\x0cmdatBBBB";
         assert_eq!(mdat_ranges(data), [(8, 12), (28, 32)]);
+        let unsized_box = b"\0\0\0\x08mdat\0\0\0\x02\x65\x88";
+        assert_eq!(mdat_ranges(unsized_box), [(8, unsized_box.len())]);
     }
 
     #[test]
