@@ -1347,9 +1347,17 @@ fn run_qa(command: QaCommands) -> Result<(), String> {
                 result.coverage.skipped_missing,
                 result.coverage.skipped_error
             );
+            if let Some(note) = result.index.carve_note() {
+                println!("{note}");
+            }
             if result.coverage.limited() {
                 println!(
-                    "coverage limitation: not every indexed file was revalidated; see the run entry in {}",
+                    "coverage limitation: not every {} file was revalidated; see the run entry in {}",
+                    if result.checks.iter().any(|check| check.carved) {
+                        "indexed or carved"
+                    } else {
+                        "indexed"
+                    },
                     result.log_path.display()
                 );
             }

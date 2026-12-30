@@ -50,8 +50,61 @@ pub struct MergeSourceSummary {
     pub case_dir: PathBuf,
     pub merged_records: usize,
     pub duplicate_records: usize,
+    /// Records not merged: the target has the path, and the contents
+    /// differ or could not be compared.
+    pub not_merged: Vec<NotMerged>,
     /// What happened to this source's review annotations.
     pub annotations: AnnotationMergeCounts,
+}
+
+/// What this merge found about one source record it did not merge.
+#[derive(Debug, Clone)]
+pub struct NotMerged {
+    pub id: String,
+    pub source_path: String,
+    /// The digests compared; `None` when there was none to compare.
+    pub sha256: Option<String>,
+    pub kept_id: String,
+    pub kept_sha256: Option<String>,
+}
+
+impl NotMerged {
+    /// Both contents were known here, and they differ.
+    pub fn differs(&self) -> bool {
+        self.sha256.is_some() && self.kept_sha256.is_some()
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id, "source_path": self.source_path, "sha256": self.sha256,
+            "kept_id": self.kept_id, "kept_sha256": self.kept_sha256,
+            "content": if self.differs() { "different" } else { "not-compared" },
+        })
+    }
+}
+
+const MERGE_LOG_REL_PATH: &str = "evidence/logs/case-merge-log.jsonl";
+
+/// The report's one line about records the latest merge did not merge, as
+/// its last audit entry states their number.
+pub fn latest_not_merged_note(case_dir: &Path) -> Option<String> {
+    let lane = match audit::read_lane_rows(&case_dir.join(MERGE_LOG_REL_PATH)) {
+        Ok(lane) => lane,
+        Err(err) => return Some(format!("합치기 감사 기록을 읽지 못함: {err}")),
+    };
+    let latest = lane
+        .rows
+        .iter()
+        .rfind(|row| row.value["event"] == "merge-cases")?;
+    let count = latest.value["merge_not_merged_total"].as_u64()?;
+    Some(format!(
+        "가장 최근 합치기에서 합치지 못한 기록 {count}건 — 목록은 합치기 감사 기록({MERGE_LOG_REL_PATH}){}",
+        if latest.usable() {
+            ""
+        } else {
+            " · 이 PC에서 인증 안 된 항목"
+        }
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +216,7 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
     for (source_root, source_lines, _) in &sources {
         let mut merged = 0usize;
         let mut duplicates = 0usize;
+        let mut not_merged = Vec::new();
         let mut mapping: Vec<MergedIdMapping> = Vec::new();
         for line in source_lines {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -180,16 +234,39 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 let mut kept: serde_json::Value =
                     serde_json::from_str(&existing_lines[position])
                         .map_err(|err| format!("invalid merged record: {err}"))?;
-                let same = merge_digest(&kept)
-                    .zip(merge_digest(&value))
-                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(&b));
+                let (kept_sha256, sha256) = (merge_digest(&kept), merge_digest(&value));
+                let same = kept_sha256
+                    .as_ref()
+                    .zip(sha256.as_ref())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
                 let mut provenance =
                     serde_json::json!({"source_case": source_root, "record": value});
                 if !same {
                     provenance["identity_conflict"] = true.into();
+                    let record = NotMerged {
+                        id: original_id.clone(),
+                        source_path: source_path.clone(),
+                        sha256,
+                        kept_id: string_field(&kept, "id"),
+                        kept_sha256,
+                    };
+                    let hash = |sha: &Option<String>| match sha {
+                        Some(sha) => format!("sha256 {sha}"),
+                        None => "no hash".to_string(),
+                    };
                     eprintln!(
-                        "warning: {source_path}: different or unknown hash, annotations withheld"
+                        "warning: {source_path}: {}, annotations withheld: {original_id} of {} ({}) / {} of this case ({})",
+                        if record.differs() {
+                            "different content, not merged"
+                        } else {
+                            "could not compare, not merged"
+                        },
+                        source_root.display(),
+                        hash(&record.sha256),
+                        record.kept_id,
+                        hash(&record.kept_sha256),
                     );
+                    not_merged.push(record);
                 }
                 let entries = kept
                     .as_object_mut()
@@ -202,6 +279,7 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                     entries.push(provenance);
                 }
                 if same {
+                    duplicates += 1;
                     mapping.push(MergedIdMapping {
                         original_id: original_id.clone(),
                         new_id: string_field(&kept, "id"),
@@ -209,7 +287,6 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                     });
                 }
                 existing_lines[position] = kept.to_string();
-                duplicates += 1;
                 continue;
             }
             let new_id = format!("vid_{next_number:06}");
@@ -261,6 +338,7 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
             case_dir: source_root.clone(),
             merged_records: merged,
             duplicate_records: duplicates,
+            not_merged,
             annotations: AnnotationMergeCounts::default(),
         });
         mappings.push(mapping);
@@ -349,9 +427,23 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
     };
     staged.discard();
     let mut audit_lines = Vec::new();
+    let not_merged_total: usize = summaries.iter().map(|s| s.not_merged.len()).sum();
     for (summary, counts) in summaries.iter_mut().zip(outcome.per_source) {
+        // Only a merge that left records out has these fields; the total
+        // is that of all its sources.
+        let not_merged = if not_merged_total == 0 {
+            String::new()
+        } else {
+            let different = summary.not_merged.iter().filter(|r| r.differs()).count();
+            let records: Vec<_> = summary.not_merged.iter().map(NotMerged::to_json).collect();
+            format!(
+                ",\"not_merged_different\":{different},\"not_merged_not_compared\":{},\"not_merged\":{},\"merge_not_merged_total\":{not_merged_total}",
+                records.len() - different,
+                serde_json::Value::from(records),
+            )
+        };
         audit_lines.push(format!(
-            "{{\"schema_version\":1,\"event\":\"merge-cases\",\"generated_unix\":{},\"label\":\"{}\",\"source_case\":\"{}\",\"merged_records\":{},\"duplicate_records\":{},\"marks_merged\":{},\"tags_merged\":{},\"notes_appended\":{},\"marks_conflicted\":{},\"history_rows_copied\":{},\"annotations_unmapped\":{}}}",
+            "{{\"schema_version\":1,\"event\":\"merge-cases\",\"generated_unix\":{},\"label\":\"{}\",\"source_case\":\"{}\",\"merged_records\":{},\"duplicate_records\":{},\"marks_merged\":{},\"tags_merged\":{},\"notes_appended\":{},\"marks_conflicted\":{},\"history_rows_copied\":{},\"annotations_unmapped\":{}{}}}",
             generated_unix,
             LABEL,
             json_escape(&summary.case_dir.to_string_lossy()),
@@ -363,11 +455,12 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
             counts.marks_conflicted,
             counts.history_rows_copied,
             counts.annotations_unmapped,
+            not_merged,
         ));
         summary.annotations = counts;
     }
     for line in audit_lines {
-        audit::append_chained_jsonl(&case_dir.join("evidence/logs/case-merge-log.jsonl"), &line)
+        audit::append_chained_jsonl(&case_dir.join(MERGE_LOG_REL_PATH), &line)
             .map_err(|err| {
                 format!(
                     "merge-cases applied the merge (index files and database updated) but could not write its audit entry: {err}"
@@ -1756,6 +1849,68 @@ mod tests {
             }
             fs::remove_dir_all(t).unwrap();
             fs::remove_dir_all(source).unwrap();
+        }
+    }
+
+    /// Only a record whose content was found equal is a duplicate. Any
+    /// other one of the same path is not merged, and said to be so.
+    #[test]
+    fn only_equal_content_is_counted_as_a_duplicate() {
+        for (tag, ours, theirs, content) in [
+            ("same", Some("aa"), Some("AA"), "equal"),
+            ("other", Some("aa"), Some("bb"), "different"),
+            ("ours-unhashed", None, Some("bb"), "not_compared"),
+            ("theirs-unhashed", Some("aa"), None, "not_compared"),
+            ("both-unhashed", None, None, "not_compared"),
+        ] {
+            let same = content == "equal";
+            let target = temp_case(
+                &format!("content-{tag}-t"),
+                Some(&row("vid_000007", "/ev/shared.mp4", 10, ours)),
+            );
+            let source = temp_case(
+                &format!("content-{tag}-s"),
+                Some(&row("vid_000001", "/ev/shared.mp4", 10, theirs)),
+            );
+            annotate(&source, "vid_000001", "important", None, None, &["x"]);
+            for _ in 0..2 {
+                let result = merge_cases(&target, std::slice::from_ref(&source)).unwrap();
+                assert_eq!(result.total_records, 1, "{tag}");
+                assert_eq!(result.merged_records, 0, "{tag}");
+                assert_eq!(result.duplicate_records, usize::from(same), "{tag}");
+                assert_eq!(result.sources[0].not_merged.len(), usize::from(!same));
+                assert_eq!(mark_of(&target, "vid_000007").is_some(), same, "{tag}");
+                let audited = audit_entries(&target).pop().unwrap();
+                assert_eq!(audited["duplicate_records"], usize::from(same), "{tag}");
+                let note = latest_not_merged_note(&target);
+                if same {
+                    assert!(audited.get("not_merged").is_none(), "{audited}");
+                    assert_eq!(note, None);
+                    continue;
+                }
+                assert_eq!(audited[format!("not_merged_{content}")], 1, "{audited}");
+                let named = &audited["not_merged"][0];
+                assert_eq!(named["id"], "vid_000001");
+                assert_eq!(named["source_path"], "/ev/shared.mp4");
+                assert_eq!(named["sha256"].as_str(), theirs);
+                assert_eq!(named["kept_id"], "vid_000007");
+                // The latest merge only, not a sum over all of them.
+                assert!(note.unwrap().contains("합치지 못한 기록 1건"), "{tag}");
+            }
+            // All sources of one merge count, whichever comes last; the
+            // next merge starts anew.
+            let clean = temp_case(
+                &format!("content-{tag}-c"),
+                Some(&row("vid_000001", "/ev/new.mp4", 10, Some("cc"))),
+            );
+            merge_cases(&target, &[source.clone(), clean.clone()]).unwrap();
+            assert_eq!(latest_not_merged_note(&target).is_some(), !same, "{tag}");
+            merge_cases(&target, std::slice::from_ref(&clean)).unwrap();
+            assert_eq!(latest_not_merged_note(&target), None, "{tag}");
+            fs::remove_dir_all(clean).unwrap();
+            for dir in [target, source] {
+                fs::remove_dir_all(dir).unwrap();
+            }
         }
     }
 }
