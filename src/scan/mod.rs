@@ -5,8 +5,7 @@ use crate::ffprobe;
 use crate::model::{ProbeSummary, ScanOptions, ScanResult, VideoRecord};
 use crate::sha256;
 use crate::util::{
-    canonicalize_display, json_escape, now_unix, path_to_file_url, read_to_string, unique_path,
-    write_text_atomic,
+    canonicalize_display, json_escape, now_unix, path_to_file_url, unique_path, write_text_atomic,
 };
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};

@@ -1054,6 +1054,7 @@ pub fn resolve_video_source(case_dir: &Path, selector: &str) -> Result<PathBuf, 
             .map_err(|err| format!("failed to canonicalize source path: {err}"));
     }
 
+    let selector = &*crate::case_move::selector(case_dir, selector);
     if let Some(found) = resolve_through_records(case_dir, selector, id_shaped) {
         return found;
     }
@@ -1066,6 +1067,7 @@ pub fn resolve_video_source(case_dir: &Path, selector: &str) -> Result<PathBuf, 
         )
     })?;
 
+    let moved = crate::case_move::Moved::of(case_dir);
     for line in text.lines().skip(1) {
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() < 3 {
@@ -1073,6 +1075,10 @@ pub fn resolve_video_source(case_dir: &Path, selector: &str) -> Result<PathBuf, 
         }
         let id = fields[0];
         let source_path = tsv_unescape(fields[1]);
+        let source_path = moved
+            .as_ref()
+            .and_then(|moved| moved.path(&source_path))
+            .map_or(source_path, |path| crate::audit::path_string(&path));
         let relative_path = tsv_unescape(fields[2]);
         let matched = if id_shaped {
             selector == id
@@ -1109,7 +1115,7 @@ fn resolve_through_records(
     selector: &str,
     id_shaped: bool,
 ) -> Option<Result<PathBuf, String>> {
-    let text = read_to_string(&case_dir.join("db/videos.jsonl")).ok()?;
+    let text = crate::case_move::read_index(case_dir, "db/videos.jsonl").ok()?;
     let rows: Vec<serde_json::Value> = text
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

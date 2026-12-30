@@ -250,7 +250,7 @@ pub(super) fn load_existing_record_lines(
     case_dir: &Path,
 ) -> Result<Vec<IndexedRecordLine>, String> {
     let path = case_dir.join("db/videos.jsonl");
-    let lines = match read_to_string(&path) {
+    let lines = match crate::case_move::read_index(case_dir, "db/videos.jsonl") {
         Ok(text) => json_record_lines(&text),
         Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(format!("failed to read {}: {err}", path.display())),

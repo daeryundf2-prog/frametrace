@@ -185,7 +185,7 @@ pub fn consistency_report(case_dir: &Path, output_dir: &Path) -> Result<QaReport
     let mut mismatches = Vec::new();
     let mut malformed = 0usize;
     if jsonl_path.is_file() {
-        let text = read_to_string(&jsonl_path)
+        let text = crate::case_move::read_index(case_dir, "db/videos.jsonl")
             .map_err(|err| format!("failed to read {}: {err}", jsonl_path.display()))?;
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             match serde_json::from_str::<serde_json::Value>(line) {
@@ -773,7 +773,7 @@ fn read_expected_manifest(path: &Path) -> Result<Vec<ExpectedEvidence>, String> 
 
 fn read_indexed_evidence(case_dir: &Path) -> Result<Vec<IndexedEvidence>, String> {
     let path = case_dir.join("db/videos.jsonl");
-    let text = read_to_string(&path)
+    let text = crate::case_move::read_index(case_dir, "db/videos.jsonl")
         .map_err(|err| format!("failed to read indexed evidence {}: {err}", path.display()))?;
     Ok(text
         .lines()

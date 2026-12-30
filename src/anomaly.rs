@@ -5,7 +5,7 @@
 //! `evidence/logs/anomaly-log.jsonl` and surfaced in the case report.
 
 use crate::audit;
-use crate::util::{json_escape, now_unix, read_to_string};
+use crate::util::{json_escape, now_unix};
 use std::path::{Path, PathBuf};
 
 pub const LABEL: &str = "candidate-finding";
@@ -1574,7 +1574,7 @@ pub(crate) fn packed_date_seconds(frame: &crate::dav::DavFrame) -> Option<i64> {
 
 pub fn read_indexed_rows(case_dir: &Path) -> Result<Vec<IndexedRow>, String> {
     let path = case_dir.join("db/videos.jsonl");
-    let text = match read_to_string(&path) {
+    let text = match crate::case_move::read_index(case_dir, "db/videos.jsonl") {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => {

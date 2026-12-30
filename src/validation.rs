@@ -99,6 +99,7 @@ pub fn resolve_artifact_path(case_dir: &Path, selector: &str) -> Result<PathBuf,
         return Ok(path);
     }
 
+    let selector = &*crate::case_move::selector(case_dir, selector);
     for rel_log in ARTIFACT_LOGS {
         let log_path = case_dir.join(rel_log);
         let existing: Vec<PathBuf> = resolve_all_from_log(&log_path, selector)
@@ -142,6 +143,7 @@ pub fn resolve_artifact_pair(
     output_path: &Path,
 ) -> Result<PathBuf, String> {
     let wanted = output_path.to_string_lossy();
+    let wanted = crate::case_move::selector(case_dir, &wanted);
     for rel_log in ARTIFACT_LOGS {
         // R9 P3: only entries usable here resolve a target to validate.
         let Ok(lane) = audit::read_lane_rows(&case_dir.join(rel_log)) else {
@@ -179,7 +181,7 @@ fn resolve_all_from_log(log_path: &Path, selector: &str) -> Vec<PathBuf> {
     };
     let mut out: Vec<PathBuf> = Vec::new();
     for row in lane.usable() {
-        let Some(path) = match_line(&row.raw, selector) else {
+        let Some(path) = match_entry(&row.value, selector) else {
             continue;
         };
         if !out.contains(&path) {
@@ -194,10 +196,9 @@ fn resolve_from_log(log_path: &Path, selector: &str) -> Option<PathBuf> {
     resolve_all_from_log(log_path, selector).into_iter().next()
 }
 
-/// The output path of one log line when its id / inode / selector /
+/// The output path of one log entry when its id / inode / selector /
 /// output path equals `selector`.
-fn match_line(line: &str, selector: &str) -> Option<PathBuf> {
-    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+fn match_entry(value: &serde_json::Value, selector: &str) -> Option<PathBuf> {
     let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
     let output_path = field("output_path");
     let matches = field("id") == Some(selector)

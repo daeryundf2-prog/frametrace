@@ -1140,13 +1140,20 @@ fn read_lane_rows_text(
     }
     verification.location_unverified = location.unverified.or(outcome.unknown);
     let verified = verified.min(verification.entries);
+    let moved = binding.and_then(|at| crate::case_move::Moved::of(&at.root));
     let mut rows: Vec<LaneRow> = lines
         .iter()
         .enumerate()
         .map(|(index, line)| LaneRow {
             index,
             raw: (*line).to_string(),
-            value: serde_json::from_str(line).unwrap_or(serde_json::Value::Null),
+            value: {
+                let mut value = serde_json::from_str(line).unwrap_or(serde_json::Value::Null);
+                if let Some(moved) = &moved {
+                    moved.entry(&mut value);
+                }
+                value
+            },
             trust: if index < verified {
                 verification.line_trust(index)
             } else {
@@ -1554,7 +1561,8 @@ pub fn append_chained_jsonl(path: &Path, body_json: &str) -> Result<(), String> 
     // Keyed mode is opt-in: no configured key → the exact same unkeyed
     // entries this function has always written.
     let key = crate::audit_key::configured()?;
-    append_chained_jsonl_keyed(path, body_json, key.as_ref())
+    let body = crate::case_move::placed(path, body_json);
+    append_chained_jsonl_keyed(path, &body, key.as_ref())
 }
 
 /// `append_chained_jsonl` with an explicit key, so tests and tools can
@@ -3206,7 +3214,7 @@ fn recorded_entry_hash(line: &str) -> Option<String> {
 /// differ only in non-Unicode units share one lossy display string, and
 /// the old string match handed the first one's hash to the other.
 pub fn indexed_source_hash(case_dir: &Path, selector: &str, source_path: &Path) -> Option<String> {
-    let text = read_to_string(&case_dir.join("db/videos.jsonl")).ok()?;
+    let text = crate::case_move::read_index(case_dir, "db/videos.jsonl").ok()?;
     // Callers pass the resolved (canonical) path and the index records
     // canonical paths, so no filesystem call is made here.
     let rows: Vec<serde_json::Value> = text

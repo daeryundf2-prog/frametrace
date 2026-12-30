@@ -22,23 +22,23 @@ pub(super) fn as_seen_by_the_system(
 }
 
 pub(crate) struct Desk {
+    pub(crate) root: PathBuf,
     pub(crate) case: PathBuf,
 }
 
 impl Drop for Desk {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(self.case.parent().unwrap());
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
 impl Desk {
     pub(crate) fn new(name: &str) -> Self {
         let root = crate::util::unique_dir(&std::env::temp_dir().join(format!("ft-again-{name}")));
-        let case = crate::util::canonicalize_display(&root)
-            .unwrap()
-            .join("case");
+        let root = crate::util::canonicalize_display(&root).unwrap();
+        let case = root.join("case");
         handlers::init_case(&case, &handlers::InitCaseOptions::default()).unwrap();
-        Self { case }
+        Self { root, case }
     }
 
     fn image(&self, name: &str, bytes: &[u8]) -> PathBuf {

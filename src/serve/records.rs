@@ -319,13 +319,14 @@ pub(crate) fn cached_index(
     // The file exists: a failed read is the moment another process swaps
     // it (Windows refuses opens during the replace) — read again shortly
     // instead of telling the viewer there is no index.
-    let mut read = crate::util::read_to_string(&index_path);
+    let read_now = || crate::case_move::read_index(case_dir, "db/video_index.json");
+    let mut read = read_now();
     for _ in 0..4 {
         if read.is_ok() || !index_path.is_file() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
-        read = crate::util::read_to_string(&index_path);
+        read = read_now();
     }
     let text = read.map_err(index_error)?;
     let value = Arc::new(
@@ -964,7 +965,7 @@ fn record_proxy_paths(
     if names.is_empty() {
         return out;
     }
-    let inventory = crate::artifacts::ProxyInventory::new(names);
+    let inventory = crate::artifacts::ProxyInventory::new(case_dir, names);
     let mut consider =
         |id: &str, source: Option<PathBuf>, logged_path: Option<&str>, ambiguous: bool| {
             if !id.is_empty()

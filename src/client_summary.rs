@@ -124,7 +124,7 @@ fn name_time(path: &str) -> Option<i64> {
 /// The live recordings, and how many of them tell no time by their name.
 fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize, usize), String> {
     let path = case_dir.join("db/videos.jsonl");
-    let text = std::fs::read_to_string(&path)
+    let text = crate::case_move::read_index(case_dir, "db/videos.jsonl")
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let mut stale = 0;
     let mut no_video = 0;

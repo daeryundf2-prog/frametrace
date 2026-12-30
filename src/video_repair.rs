@@ -242,7 +242,7 @@ fn reference_avi_header(
     case_dir: &Path,
     origin: Option<(&str, u64)>,
 ) -> Option<(PathBuf, Vec<u8>)> {
-    let text = fs::read_to_string(case_dir.join("db/videos.jsonl")).ok()?;
+    let text = crate::case_move::read_index(case_dir, "db/videos.jsonl").ok()?;
     let wanted = origin.and_then(|(image, offset)| {
         crate::card_volume::CardVolume::load(case_dir, Path::new(image), offset, None).ok()
     });
@@ -1570,7 +1570,7 @@ fn walk_nals_from(
 /// Healthy videos of the case to borrow a codec configuration from, best
 /// first: same channel (front/rear), then same extension.
 fn reference_candidates(case_dir: &Path, source: &Path) -> Vec<PathBuf> {
-    let Ok(text) = fs::read_to_string(case_dir.join("db/videos.jsonl")) else {
+    let Ok(text) = crate::case_move::read_index(case_dir, "db/videos.jsonl") else {
         return Vec::new();
     };
     let name = source

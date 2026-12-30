@@ -405,10 +405,15 @@ pub(crate) fn viewer_proxy_names(
 pub(crate) struct ProxyInventory {
     fresh: std::collections::HashMap<(String, String), String>,
     legacy: std::collections::HashMap<String, String>,
+    /// A proxy is named after the path its source had then.
+    moved: Option<crate::case_move::Moved>,
 }
 impl ProxyInventory {
-    pub(crate) fn new(names: &[String]) -> Self {
-        let mut inventory = Self::default();
+    pub(crate) fn new(case_dir: &Path, names: &[String]) -> Self {
+        let mut inventory = Self {
+            moved: crate::case_move::Moved::of(case_dir),
+            ..Self::default()
+        };
         for name in names {
             if let Some(body) = name
                 .strip_prefix("proxy_")
@@ -461,11 +466,27 @@ impl ProxyInventory {
             }) {
                 return Some(name);
             }
+            if let Some(name) = self
+                .former(path)
+                .iter()
+                .find_map(|former| find(Path::new(former)))
+            {
+                return Some(name);
+            }
         }
         if !ambiguous && let Some(name) = self.legacy.get(&key) {
             return Some(name);
         }
-        logged_path.and_then(|p| self.legacy.get(&sanitize_filename(p)))
+        let legacy = |p: &str| self.legacy.get(&sanitize_filename(p));
+        logged_path.and_then(|p| {
+            legacy(p).or_else(|| self.former(Path::new(p)).iter().find_map(|p| legacy(p)))
+        })
+    }
+
+    fn former(&self, path: &Path) -> Vec<String> {
+        self.moved
+            .as_ref()
+            .map_or_else(Vec::new, |moved| moved.former(path))
     }
 }
 
@@ -474,7 +495,7 @@ pub(crate) fn indexed_proxies(
     index: &serde_json::Value,
 ) -> std::collections::HashMap<String, PathBuf> {
     let names = viewer_proxy_names(case_dir, Some(index), &mut Default::default());
-    let inventory = ProxyInventory::new(&names);
+    let inventory = ProxyInventory::new(case_dir, &names);
     let tsv_only = !crate::case_db::case_db_path(case_dir).is_file();
     let mut result = std::collections::HashMap::new();
     for row in index["videos"].as_array().into_iter().flatten() {
@@ -688,30 +709,49 @@ pub fn find_existing_proxy(case_dir: &Path, selector: &str) -> Option<PathBuf> {
 /// `proxy_<record id>_<hash8>[_NNN].mp4`, or — backward compatible — a
 /// proxy written before D5 under `<sanitize(selector)>_proxy_*.mp4`.
 pub fn existing_proxies(case_dir: &Path, selector: &str) -> Vec<PathBuf> {
-    let stem = resolve_video_source(case_dir, selector)
-        .ok()
+    // A proxy is named after the path its source had then.
+    let former = |path: &Path| {
+        crate::case_move::Moved::of(case_dir).map_or_else(Vec::new, |moved| moved.former(path))
+    };
+    let stems: Vec<_> = resolve_video_source(case_dir, selector)
         .map(|source_path| {
             let record_id = artifact_record_id(case_dir, selector, &source_path);
-            format!(
-                "proxy_{}_{}",
-                sanitize_filename(&record_id),
-                source_hash8(&source_path)
-            )
-        });
+            let mut paths = vec![source_path.clone()];
+            paths.extend(former(&source_path).into_iter().map(PathBuf::from));
+            paths
+                .iter()
+                .map(|path| {
+                    format!(
+                        "proxy_{}_{}",
+                        sanitize_filename(&record_id),
+                        source_hash8(path)
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let path_free = |name: &str| {
-        stem.as_deref()
-            .and_then(|stem| name.strip_prefix(stem)?.strip_suffix(".mp4"))
-            .is_some_and(|rest| {
+        stems
+            .iter()
+            .filter_map(|stem| name.strip_prefix(stem.as_str())?.strip_suffix(".mp4"))
+            .any(|rest| {
                 rest.is_empty()
                     || rest
                         .strip_prefix('_')
                         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
             })
     };
-    let legacy = format!("{}_proxy_", sanitize_filename(selector));
+    let mut legacy = former(Path::new(selector));
+    legacy.push(selector.to_owned());
+    for name in &mut legacy {
+        *name = format!("{}_proxy_", sanitize_filename(name));
+    }
     let dir = case_dir.join("artifacts/proxies");
     matching_proxy_names(case_dir, None, &mut Default::default(), |name| {
-        path_free(name) || name.starts_with(&legacy)
+        path_free(name)
+            || legacy
+                .iter()
+                .any(|legacy| name.starts_with(legacy.as_str()))
     })
     .into_iter()
     .map(|name| dir.join(name))
