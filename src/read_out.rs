@@ -362,10 +362,10 @@ impl Lane {
 /// Everything in the case that is said to be a file of an image.
 fn claims(root: &Path, lane: &Lane) -> Vec<Claim> {
     // An image may lie in the case, and is moved with it.
-    let moved = crate::case_move::Moved::of(root);
-    let now_at = |image: &str| {
-        let moved = moved.as_ref().and_then(|moved| moved.path(image));
-        moved.unwrap_or_else(|| PathBuf::from(image))
+    let files = crate::case_move::Files::of(root);
+    let now_at = |image: &str, stamp: &serde_json::Value| match &files {
+        Some(files) => files.image(image, stamp.as_str()),
+        None => PathBuf::from(image),
     };
     let mut claims = Vec::new();
     let mut taken = HashSet::new();
@@ -395,7 +395,7 @@ fn claims(root: &Path, lane: &Lane) -> Vec<Claim> {
         claims.push(Claim {
             ids: vec![id.to_owned()],
             made_of: made_of(&owner["image_stamp"], &image, offset),
-            image_at: now_at(&image),
+            image_at: now_at(&image, &owner["image_stamp"]),
             image,
             offset,
             path,
@@ -449,7 +449,7 @@ fn claims(root: &Path, lane: &Lane) -> Vec<Claim> {
         claims.push(Claim {
             ids,
             image: image.to_owned(),
-            image_at: now_at(image),
+            image_at: now_at(image, &row["image_stamp"]),
             offset: row["partition_offset"].as_u64().unwrap_or(0),
             path,
             made_of: made_of(
@@ -481,7 +481,7 @@ fn claims(root: &Path, lane: &Lane) -> Vec<Claim> {
                 .into_iter()
                 .collect(),
             image: image.to_owned(),
-            image_at: now_at(image),
+            image_at: now_at(image, &record["image_stamp"]),
             offset: record["partition_offset"].as_u64().unwrap_or(0),
             path: crate::util::resolve_case_artifact_path(root, path),
             made_of: MadeOf::ReadOut,
@@ -754,12 +754,16 @@ impl ReadOuts {
     fn read(root: &Path) -> Self {
         let lane = Lane::load(root);
         let mut out = Self::default();
-        let mut stamps: HashMap<String, Option<String>> = HashMap::new();
+        let mut stamps: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let files = crate::case_move::Files::of(root);
         for claim in claims(root, &lane) {
-            let stamp = stamps.entry(claim.image.clone()).or_insert_with(|| {
+            let stamp = stamps.entry(claim.image_at.clone()).or_insert_with(|| {
                 out.images.push(claim.image_at.clone());
                 crate::card_volume::known_image_stamp(&claim.image_at)
             });
+            if let Some(files) = &files {
+                out.files.extend(files.watched(&claim.path));
+            }
             let Some((state, _)) = state_of(&claim, &lane, stamp.as_deref()) else {
                 continue;
             };
@@ -962,7 +966,7 @@ fn compare(
     mut claims: Vec<Claim>,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Vec<(Claim, Result<&'static str, String>)> {
-    let place = |claim: &Claim| (claim.image.clone(), claim.offset, claim.native());
+    let place = |claim: &Claim| (claim.image_at.clone(), claim.offset, claim.native());
     claims.sort_by_key(&place);
     let total = claims.len();
     let lane = Lane::load(case);
@@ -1064,7 +1068,7 @@ fn open_claims(case: &Path, strict: bool) -> Vec<Claim> {
         .into_iter()
         .filter(|claim| {
             let stamp: &Option<(String, bool)> = stamps
-                .entry(claim.image.clone())
+                .entry(claim.image_at.clone())
                 .or_insert_with(|| crate::card_volume::image_stamp_now(&claim.image_at));
             let Some((stamp, strong)) = stamp else {
                 return false;

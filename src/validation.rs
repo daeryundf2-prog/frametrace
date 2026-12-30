@@ -99,7 +99,6 @@ pub fn resolve_artifact_path(case_dir: &Path, selector: &str) -> Result<PathBuf,
         return Ok(path);
     }
 
-    let selector = &*crate::case_move::selector(case_dir, selector);
     for rel_log in ARTIFACT_LOGS {
         let log_path = case_dir.join(rel_log);
         let existing: Vec<PathBuf> = resolve_all_from_log(&log_path, selector)
@@ -143,7 +142,6 @@ pub fn resolve_artifact_pair(
     output_path: &Path,
 ) -> Result<PathBuf, String> {
     let wanted = output_path.to_string_lossy();
-    let wanted = crate::case_move::selector(case_dir, &wanted);
     for rel_log in ARTIFACT_LOGS {
         // R9 P3: only entries usable here resolve a target to validate.
         let Ok(lane) = audit::read_lane_rows(&case_dir.join(rel_log)) else {
@@ -155,8 +153,10 @@ pub fn resolve_artifact_pair(
             let id_matches = field("id") == Some(id)
                 || field("inode") == Some(id)
                 || field("selector") == Some(id);
-            if id_matches && field("output_path") == Some(wanted.as_ref()) {
-                let path = PathBuf::from(wanted.as_ref());
+            if id_matches
+                && crate::case_move::names(value, "output_path", &wanted)
+                && let Some(path) = field("output_path").map(PathBuf::from)
+            {
                 if path.is_file() {
                     return canonicalize_display(&path)
                         .map_err(|err| format!("failed to canonicalize validation target: {err}"));
@@ -204,7 +204,7 @@ fn match_entry(value: &serde_json::Value, selector: &str) -> Option<PathBuf> {
     let matches = field("id") == Some(selector)
         || field("inode") == Some(selector)
         || field("selector") == Some(selector)
-        || output_path == Some(selector);
+        || crate::case_move::names(value, "output_path", selector);
     matches.then(|| output_path.map(PathBuf::from)).flatten()
 }
 

@@ -979,7 +979,7 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
         .filter_map(|row| Some((row["id"].as_str()?, row)))
         .collect();
     let lane = crate::audit::read_lane_rows(&case_dir.join(TELEMETRY_LOG_REL));
-    let moved = crate::case_move::Moved::of(case_dir);
+    let files = crate::case_move::Files::of(case_dir);
     let read_outs = crate::read_out::ReadOuts::load(case_dir);
     let mut sources = crate::media_receipt::ReviewSources::default();
     for entry in entries.flatten() {
@@ -999,9 +999,6 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
             continue;
         }
         let mut json = json;
-        if let Some(moved) = &moved {
-            moved.entry(&mut json);
-        }
         let rel = format!(
             "artifacts/telemetry/{}",
             entry.file_name().to_string_lossy()
@@ -1047,6 +1044,9 @@ pub(crate) fn checked_reports(case_dir: &Path, only: Option<&Path>) -> serde_jso
                 (row.code(), None)
             }
         };
+        if let Some(files) = &files {
+            files.entry(&mut json);
+        }
         json["trust"] = serde_json::Value::String(trust);
         if let Some(note) = note {
             json["trust_note"] = serde_json::Value::String(note);

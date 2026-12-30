@@ -802,7 +802,7 @@ fn an_image_in_the_case_moves_with_it() {
     let own = fs::read(&file).unwrap();
     fs::write(&file, twin(&own)).unwrap();
     settle(&case, true);
-    assert!(ReadOuts::load(&case).foreign(id));
+    assert_eq!(ReadOuts::load(&case).sha256(id), None);
     fs::write(&file, own).unwrap();
     settle(&case, true);
     assert_eq!(ReadOuts::load(&case).sha256(id), Some(&*hash));
@@ -822,17 +822,22 @@ fn a_file_missing_or_exchanged_in_a_moved_case_is_said_so() {
     assert_eq!(images.check_pages("lost and exchanged"), 0);
     let read_outs = ReadOuts::load(&case).to_json();
     let why = |at: usize| read_outs[rows[at]["id"].as_str().unwrap()]["unconfirmed"].clone();
-    assert_eq!(why(0), "꺼낸 파일이 없음");
-    assert!(file(1).is_file() && why(1).is_string(), "{read_outs}");
-    assert!(images.read(&rows[0]).is_err() || !file(0).exists());
-    assert!(images.read(&rows[1]).is_err());
+    // The other file is not opened for the record.
+    for at in [0, 1] {
+        assert_eq!(why(at), "꺼낸 파일이 없음");
+        let id = rows[at]["id"].as_str().unwrap();
+        assert!(crate::video_export::resolve_video_source(&case, id).is_err());
+    }
     let checks = crate::anomaly::scan_case(&case, true).unwrap().checks;
     let status = |at: usize| {
         let check = checks.iter().find(|check| rows[at]["id"] == check.id);
         check.unwrap().status.to_string()
     };
     assert_ne!(status(0), "match");
-    assert_eq!(status(1), "mismatch");
+    assert_ne!(status(1), "match");
+    handlers::make_report(&case, false, false, None).unwrap();
+    let report = fs::read_to_string(case.join("reports").join("case-report.html")).unwrap();
+    assert!(report.contains("영상 1개는 기록된 자리의 파일이 없거나 다르고"));
 }
 
 /// The folder was copied, and the first one worked on: each case has its own

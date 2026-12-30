@@ -1661,9 +1661,7 @@ fn page_index(case_dir: &Path, text: &str, report: bool) -> String {
 /// and where the case was when its records were made.
 fn with_image_warnings(case_dir: &Path, index_json: String, paths: bool) -> String {
     let mut lines = crate::card_volume::not_compared(case_dir);
-    if let Some(moved) = crate::case_move::Moved::of(case_dir) {
-        lines.extend(moved.notes(paths));
-    }
+    lines.extend(crate::case_move::notes(case_dir, paths));
     let Ok(mut index) = serde_json::from_str::<serde_json::Value>(&index_json) else {
         return index_json;
     };

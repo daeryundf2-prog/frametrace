@@ -294,10 +294,10 @@ fn carve_events(case_dir: &Path, events: &mut Vec<TimelineEvent>) -> Result<usiz
         .and_then(|value| value.as_array())
         .cloned()
         .unwrap_or_default();
-    if let Some(moved) = crate::case_move::Moved::of(case_dir) {
+    if let Some(files) = crate::case_move::Files::of(case_dir) {
         snapshot_artifacts
             .iter_mut()
-            .for_each(|artifact| moved.entry(artifact));
+            .for_each(|artifact| files.entry(artifact));
     }
     let field = |value: &serde_json::Value, key: &str| -> String {
         value

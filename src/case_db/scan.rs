@@ -64,13 +64,8 @@ pub fn load_video_record_lines(case_dir: &Path) -> Result<Vec<String>, String> {
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|err| format!("failed to query SQLite records: {err}"))?;
-    let lines = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("failed to read SQLite records: {err}"))?;
-    Ok(match crate::case_move::Moved::of(case_dir) {
-        Some(moved) => moved.index_lines(lines),
-        None => lines,
-    })
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("failed to read SQLite records: {err}"))
 }
 
 /// `(matched_ids, indexed_ids)` for `/api/records?q=`: ids whose FTS
@@ -145,21 +140,6 @@ pub fn load_video_ids(case_dir: &Path) -> Result<Vec<VideoIdRow>, String> {
     let mut out = Vec::new();
     for row in rows {
         out.push(row.map_err(|err| format!("failed to read SQLite video id row: {err}"))?);
-    }
-    if crate::case_move::Moved::of(case_dir).is_some() {
-        let now: std::collections::HashMap<_, _> = load_video_record_lines(case_dir)?
-            .iter()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter_map(|row| {
-                let path = crate::model::record_path_key(&row);
-                Some((row["id"].as_str()?.to_owned(), path))
-            })
-            .collect();
-        for row in &mut out {
-            if let Some(path) = now.get(&row.id) {
-                row.source_path.clone_from(path);
-            }
-        }
     }
     Ok(out)
 }

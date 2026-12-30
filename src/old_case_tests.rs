@@ -310,7 +310,7 @@ fn a_moved_case_of_an_older_version_shows_what_it_showed() {
         let html = old.case().join("reports").join("case-report.html");
         let html = fs::read_to_string(html).unwrap();
         let at = html.find("케이스 폴더가 옮겨짐").unwrap();
-        html[at..].chars().take(200).collect::<String>()
+        html[at..].chars().take(900).collect::<String>()
     };
     assert!(report(false).contains("새 이름"));
     assert!(!report(true).contains("이름"));
@@ -319,7 +319,7 @@ fn a_moved_case_of_an_older_version_shows_what_it_showed() {
     fs::remove_file(old.image()).unwrap();
     old.shows_the_video();
     fs::write(old.video(), b"exchanged").unwrap();
-    assert_eq!(old.rehash(), "mismatch");
+    assert_ne!(old.rehash(), "match");
     assert!(ReadOuts::load(&old.case()).sha256("vid_000001").is_none());
     fs::remove_file(old.video()).unwrap();
     let read_outs = ReadOuts::load(&old.case()).to_json();

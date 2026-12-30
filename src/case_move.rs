@@ -1,103 +1,63 @@
-//! A case whose folder was renamed, moved or copied.
+//! Files of a case whose folder was renamed, moved or copied.
 //!
-//! The index and the audit lanes name files by their full path, so what lies
-//! in the case was looked for where the case used to be. The records stay as
-//! they are written; here a recorded path below a former folder of the case
-//! is read as the same path below the folder it has now.
+//! The index and the audit lanes name files by their full path. What lay in
+//! the case is then no longer where its records say. This module does not
+//! work out where the case used to be: another case may be there now, and a
+//! list of former folders could be planted. One file at a time is found
+//! again, and only by its content:
 //!
-//! Former folders are taken from the case itself, never guessed from a path:
-//! an inspection names its own listing, which lies in the case, a lane names
-//! outputs, one of which must be found at the same place in the case, and an
-//! entry made after a move names the folder ([`CASE_FIELD`]).
-//! What a path leads to is still judged by its hash like any other file.
-//! Nothing outside the case is reached by it: a path with `..`, or one a
-//! link leads out of the case, stays as recorded.
+//! **A recorded path is read as the same place in this case (from its
+//! `artifacts` or `evidence` folder on) only when the file recorded there is
+//! gone or is another one, and the file in the case has the SHA-256 that was
+//! recorded for that path.** Without a recorded hash, or with another file
+//! there, the record stays as it is written.
 //!
-//! The path of an image stays as recorded too: it is part of record ids.
+//! One path names no file yet: the place kept for a video that is listed in
+//! an image and was not read out. That is kept in this case.
+//!
+//! This is for readers. The records are not rewritten, and what a scan or a
+//! merge carries over is carried over as it was written.
 
-use crate::util::{canonicalize_display, json_escape, strip_windows_extended_prefix};
+use crate::util::{canonicalize_display, strip_windows_extended_prefix};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
-pub(crate) struct Moved {
-    case: PathBuf,
-    /// Without the display spelling, to compare with other such paths.
-    real: PathBuf,
-    /// Former folders of the case, as recorded.
-    roots: Vec<String>,
-    /// Folders that were looked at, and whether they are in the case.
-    folders: RefCell<HashMap<PathBuf, bool>>,
+/// Fields of a record that name a file, each with those that have its hash.
+const HASHED: [(&str, &[&str]); 5] = [
+    ("output_path", &["sha256", "output_sha256"]),
+    ("target_path", &["target_sha256"]),
+    ("source_path", &["source_sha256"]),
+    ("file_path", &["sha256"]),
+    ("frametrace_target_path", &["frametrace_target_sha256"]),
+];
+
+/// The path as written stays beside the one it is read as.
+fn recorded_field(field: &str) -> String {
+    format!("recorded_{field}")
 }
 
-/// A recorded full path of this or another system.
-struct Recorded<'a> {
-    windows: bool,
-    text: &'a str,
-    /// Where each part begins, and the part.
-    parts: Vec<(usize, &'a str)>,
+fn hash_of<'a>(entry: &'a Value, fields: &[&str]) -> Option<&'a str> {
+    let mut hashes = fields.iter().filter_map(|field| entry[*field].as_str());
+    hashes.find(|hash| hash.len() == 64)
 }
 
-impl<'a> Recorded<'a> {
-    /// `None` for a relative path and for one with `.` or `..`.
-    fn new(text: &'a str) -> Option<Self> {
-        // `\\?\C:\x` and `\\?\UNC\server\share` name `C:\x` and
-        // `\\server\share`.
-        let prefix = [r"\\?\UNC\", r"\\?\"]
-            .iter()
-            .find(|prefix| text.starts_with(**prefix))
-            .map_or(0, |prefix| prefix.len());
-        let bytes = text.as_bytes();
-        let drive = bytes.len() > 2
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && matches!(bytes[2], b'\\' | b'/');
-        let windows = drive || text.starts_with(r"\\") || cfg!(windows) && text.starts_with("//");
-        if !windows && !text.starts_with('/') {
-            return None;
-        }
-        let mut parts = Vec::new();
-        let mut at = prefix;
-        for part in text[prefix..].split(|c| c == '/' || windows && c == '\\') {
-            if matches!(part, "." | "..") {
-                return None;
-            }
-            if !part.is_empty() {
-                parts.push((at, part));
-            }
-            at += part.len() + 1;
-        }
-        Some(Self {
-            windows,
-            text,
-            parts,
-        })
-    }
+/// The parts of a path of this or another system; `None` with `.` or `..`.
+fn parts(path: &str) -> Option<Vec<&str>> {
+    let drive = path.as_bytes().get(1) == Some(&b':');
+    let windows = cfg!(windows) || drive || path.starts_with(r"\\") || !path.contains('/');
+    let parts: Vec<_> = path
+        .split(|c| c == '/' || windows && c == '\\')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let plain = !parts.iter().any(|part| matches!(*part, "." | ".."));
+    (plain && !parts.is_empty()).then_some(parts)
+}
 
-    /// The parts below `root`.
-    fn below(&self, root: &Recorded) -> Option<Vec<&'a str>> {
-        let same =
-            |a: &str, b: &str| a == b || self.windows && a.to_lowercase() == b.to_lowercase();
-        (self.windows == root.windows
-            && !root.parts.is_empty()
-            && self.parts.len() > root.parts.len()
-            && self
-                .parts
-                .iter()
-                .zip(&root.parts)
-                .all(|((_, a), (_, b))| same(a, b)))
-        .then(|| {
-            let rest = &self.parts[root.parts.len()..];
-            rest.iter().map(|(_, part)| *part).collect()
-        })
-    }
-
-    /// The folder that holds part `at`.
-    fn before(&self, at: usize) -> &'a str {
-        self.text[..self.parts[at].0].trim_end_matches(['/', '\\'])
-    }
+fn absolute(path: &str) -> bool {
+    path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':')
 }
 
 /// `parts` below `folder`; `None` when one of them is no plain name here.
@@ -116,441 +76,505 @@ fn join(folder: &Path, parts: &[&str]) -> Option<PathBuf> {
     Some(path)
 }
 
-impl Moved {
-    /// `None` for a case that is where it was made, and for a package: it
-    /// speaks of the case it was made of.
-    pub(crate) fn of(case: &Path) -> Option<Self> {
-        let real = case.canonicalize().ok()?;
-        if real.join("package-manifest.json").exists() {
-            return None;
+/// Where an extraction puts a file, from `artifacts` on.
+fn extracted(path: &str) -> Option<Vec<&str>> {
+    let parts = parts(path)?;
+    let mut at = parts.windows(2).enumerate();
+    let (at, _) = at.find(|(_, two)| *two == ["artifacts", "extracted"])?;
+    let tail = parts[at..].to_vec();
+    // Another one behind it: which of them is meant is not known.
+    let one = !tail[2..]
+        .windows(2)
+        .any(|two| *two == ["artifacts", "extracted"]);
+    (one && tail.len() > 2).then_some(tail)
+}
+
+/// The hashes the audit lanes have for paths, as written there.
+#[derive(Default)]
+struct Hashes {
+    /// By path; `None` when there are several.
+    of: HashMap<String, Option<String>>,
+    /// The last read-out to a place of `artifacts/extracted`.
+    read: HashMap<Vec<String>, String>,
+    /// Files compared with their images: stamp and hash.
+    compared: HashSet<(String, String)>,
+}
+
+impl Hashes {
+    fn read(case: &Path) -> Arc<Self> {
+        type Known = HashMap<PathBuf, (String, Arc<Hashes>)>;
+        static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
+        let lanes = || {
+            let all = crate::audit::KNOWN_CHAIN_LANES.iter();
+            all.map(|rel| crate::audit::join_rel(case, rel))
+        };
+        let mut state = crate::audit_key::verification_keys().map_or_else(
+            |err| err,
+            |keys| crate::audit_key::key_set_fingerprint(&keys),
+        );
+        for lane in lanes() {
+            state.push_str(&format!("{:?}", crate::card_volume::file_stamp(&lane)));
         }
-        let case = strip_windows_extended_prefix(&real);
-        // Asked with every entry that is read or written.
-        static KNOWN: LazyLock<Mutex<HashMap<PathBuf, Former>>> = LazyLock::new(Default::default);
         let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-        let former = known
-            .entry(case.clone())
-            .or_insert_with(|| Former::new(&case));
-        former.update();
-        let roots = former.roots.clone();
-        drop(known);
-        (!roots.is_empty()).then(|| Self {
-            case,
-            real,
-            roots,
-            folders: RefCell::default(),
-        })
-    }
-
-    /// Where the file is now that was recorded at `path`; `None` when the
-    /// record holds as it is.
-    pub(crate) fn path(&self, path: &str) -> Option<PathBuf> {
-        let path = Recorded::new(path)?;
-        let here = self.case.to_string_lossy();
-        let roots = self.roots.iter().map(String::as_str).chain([&*here]);
-        let (_, root, below) = roots
-            .filter_map(|root| {
-                let of = Recorded::new(root)?;
-                Some((of.parts.len(), root, path.below(&of)?))
-            })
-            .max_by_key(|(depth, ..)| *depth)?;
-        if root == here {
-            return None;
+        if let Some((seen, hashes)) = known.get(case)
+            && *seen == state
+        {
+            return hashes.clone();
         }
-        self.inside(join(&self.case, &below)?)
-    }
-
-    /// `path`, unless a link leads it out of the case.
-    fn inside(&self, path: PathBuf) -> Option<PathBuf> {
-        let linked = path
-            .symlink_metadata()
-            .is_ok_and(|meta| !meta.is_file() && !meta.is_dir());
-        let resolves = |path: &Path| {
-            path.canonicalize()
-                .is_ok_and(|real| real.starts_with(&self.real))
-        };
-        if linked && !resolves(&path) {
-            return None;
+        let mut hashes = Self::default();
+        for lane in lanes() {
+            // Entries that may not be used prove nothing.
+            if let Ok(rows) = crate::audit::read_lane_rows_as_recorded(&lane) {
+                rows.usable().for_each(|row| hashes.add(&row.value));
+            }
         }
-        let folder = path.parent()?.to_owned();
-        let known = self.folders.borrow().get(&folder).copied();
-        let inside = known.unwrap_or_else(|| {
-            // What is not there yet will be made in the last one that is.
-            let inside = folder
-                .ancestors()
-                .find(|folder| folder.symlink_metadata().is_ok())
-                .is_some_and(resolves);
-            self.folders.borrow_mut().insert(folder, inside);
-            inside
-        });
-        inside.then_some(path)
+        let hashes = Arc::new(hashes);
+        known.insert(case.to_owned(), (state, hashes.clone()));
+        hashes
     }
 
-    /// The paths a file of the case was recorded at.
-    pub(crate) fn former(&self, path: &Path) -> Vec<String> {
-        let Ok(below) = path.strip_prefix(&self.case) else {
-            return Vec::new();
-        };
-        let parts: Vec<_> = below
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy())
-            .collect();
-        self.roots
-            .iter()
-            .map(|root| {
-                let root = strip_windows_extended_prefix(Path::new(root));
-                let root = root.to_string_lossy();
-                let windows = Recorded::new(&root).is_some_and(|root| root.windows);
-                let mark = if windows { r"\" } else { "/" };
-                format!("{root}{mark}{}", parts.join(mark))
-            })
-            .collect()
-    }
-
-    /// What a report says of it; without `paths` in a redacted one.
-    pub(crate) fn notes(&self, paths: bool) -> Vec<String> {
-        const MOVED: &str = "케이스 폴더가 옮겨짐";
-        const KEPT: &str = "기록 자체는 그대로 둠";
-        if !paths {
-            return vec![format!(
-                "{MOVED}: 기록에 적힌 예전 폴더 아래의 파일을 지금 폴더에서 읽음 ({KEPT})"
-            )];
+    fn add(&mut self, entry: &Value) {
+        for (field, hash) in HASHED {
+            let (Some(path), Some(hash)) = (entry[field].as_str(), hash_of(entry, hash)) else {
+                continue;
+            };
+            let hash = hash.to_ascii_lowercase();
+            let of = self.of.entry(path.to_owned());
+            let of = of.or_insert_with(|| Some(hash.clone()));
+            if of.as_ref() != Some(&hash) {
+                *of = None;
+            }
         }
-        let case = self.case.display();
-        let note = |root| {
-            format!("{MOVED}: 기록에 적힌 {root} 아래의 파일을 지금 위치 {case} 에서 읽음 ({KEPT})")
-        };
-        self.roots.iter().map(note).collect()
-    }
-
-    /// The paths in an entry of a lane, or in a JSON result of the case.
-    pub(crate) fn entry(&self, entry: &mut Value) {
-        // Its path is the id that marks are kept under.
-        let id = match entry["event"].as_str() {
-            Some("carve-file") => &entry["id"],
-            Some("recover-inode") => &entry["inode"],
-            _ => &Value::Bool(true),
-        };
-        if id.is_null() || id == "" {
+        let Some(sha256) = entry["sha256"].as_str() else {
             return;
-        }
-        for (key, value) in entry.as_object_mut().into_iter().flatten() {
-            if (key.ends_with("_path") && key != "image_path" || key == "from")
-                && let Some(to) = value.as_str().and_then(|path| self.path(path))
-            {
-                *value = crate::audit::path_string(&to).into();
-            }
-        }
-    }
-
-    /// Where the file of each index row is now. A row is left alone when
-    /// another one is of that file already: the case was indexed again after
-    /// it had been moved.
-    fn destinations(&self, rows: &[Option<Value>]) -> Vec<Option<PathBuf>> {
-        let mut to: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                let row = row.as_ref()?;
-                let path = row["source_path"].as_str()?;
-                // A row of another case is of the file there.
-                let other = row["merged_from"].as_str().and_then(Recorded::new);
-                if other.is_some_and(|other| {
-                    Recorded::new(path).is_some_and(|path| path.below(&other).is_some())
-                }) {
-                    return None;
-                }
-                if !row["source_path_raw_hex"].is_string() {
-                    return self.path(path);
-                }
-                let path = crate::model::record_os_path(row)?;
-                let below = self.roots.iter().find_map(|root| {
-                    let below = path.strip_prefix(root).ok()?;
-                    below
-                        .components()
-                        .all(|part| matches!(part, Component::Normal(_)))
-                        .then_some(below)
-                })?;
-                self.inside(self.case.join(below))
-            })
-            .collect();
-        let mut taken: HashSet<String> = rows
-            .iter()
-            .zip(&to)
-            .filter(|(_, to)| to.is_none())
-            .filter_map(|(row, _)| crate::model::record_os_path(row.as_ref()?))
-            .map(|path| crate::lazy_extract::path_key(&path))
-            .collect();
-        for stale in [false, true] {
-            for (row, to) in rows.iter().zip(&mut to) {
-                if let (Some(row), Some(path)) = (row, &*to)
-                    && (row["index_status"] == "stale") == stale
-                    && !taken.insert(crate::lazy_extract::path_key(path))
-                {
-                    *to = None;
+        };
+        match entry["event"].as_str() {
+            Some("extract-inode" | "recover-inode") => {
+                if let Some(tail) = entry["output_path"].as_str().and_then(extracted) {
+                    let tail = tail.into_iter().map(str::to_owned).collect();
+                    self.read.insert(tail, sha256.to_owned());
                 }
             }
+            Some("compare-read-out") => {
+                if let Some(stamp) = entry["file_stamp"].as_str() {
+                    let known = (stamp.to_owned(), sha256.to_ascii_lowercase());
+                    self.compared.insert(known);
+                }
+            }
+            _ => {}
         }
-        to
-    }
-
-    /// Index rows, one of them a line; what is no row stays as it is.
-    pub(crate) fn index_lines(&self, lines: Vec<String>) -> Vec<String> {
-        let mut rows: Vec<Option<Value>> = lines
-            .iter()
-            .map(|line| serde_json::from_str(line).ok().filter(Value::is_object))
-            .collect();
-        let moved = self.index_rows(&mut rows);
-        lines
-            .into_iter()
-            .zip(rows)
-            .zip(moved)
-            .map(|((line, row), moved)| match row {
-                Some(row) if moved => row.to_string(),
-                _ => line,
-            })
-            .collect()
-    }
-
-    /// Answers which rows were changed.
-    fn index_rows(&self, rows: &mut [Option<Value>]) -> Vec<bool> {
-        let to = self.destinations(rows);
-        rows.iter_mut()
-            .zip(to)
-            .map(|(row, to)| {
-                let (Some(Value::Object(row)), Some(to)) = (row, to) else {
-                    return false;
-                };
-                row.insert("source_path".into(), crate::audit::path_string(&to).into());
-                match crate::model::path_raw_hex(&to) {
-                    Some(raw) => row.insert("source_path_raw_hex".into(), raw.into()),
-                    None => row.shift_remove("source_path_raw_hex"),
-                };
-                if row.contains_key("file_url") {
-                    let url = crate::util::path_to_file_url(&to);
-                    row.insert("file_url".into(), url.into());
-                }
-                // A scan after the move did not find it at the old place.
-                if to.is_file() {
-                    row.shift_remove("index_status");
-                    row.shift_remove("stale_since_unix");
-                }
-                true
-            })
-            .collect()
     }
 }
 
-/// The text of `db/videos.jsonl` or `db/video_index.json` with the paths the
-/// files of the case have now.
+/// Reads the file once while the system reports the same one.
+fn digest(path: &Path, stamp: &str) -> Option<String> {
+    type Read = HashMap<PathBuf, (String, String)>;
+    // Held while reading: who asks for the same file waits for the answer.
+    static READ: LazyLock<Mutex<Read>> = LazyLock::new(Default::default);
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((seen, digest)) = read.get(path)
+        && seen == stamp
+    {
+        return Some(digest.clone());
+    }
+    let digest = crate::audit::digest_file(path).ok()?;
+    let (after, _) = crate::card_volume::file_stamp(path)?;
+    if after != stamp {
+        return None;
+    }
+    read.insert(path.to_owned(), (after, digest.clone()));
+    Some(digest)
+}
+
+#[derive(Debug, PartialEq)]
+enum Now {
+    AsRecorded,
+    At(PathBuf),
+    /// A file is at that place in the case, and is not proven to be it.
+    NotProven,
+}
+
+pub(crate) struct Files {
+    case: PathBuf,
+    /// Without the display spelling, to compare with other such paths.
+    real: PathBuf,
+    hashes: OnceCell<Arc<Hashes>>,
+}
+
+impl Files {
+    /// `None` for a package: it speaks of the case it was made of.
+    pub(crate) fn of(case: &Path) -> Option<Self> {
+        let real = case.canonicalize().ok()?;
+        (!real.join("package-manifest.json").exists()).then(|| Self {
+            case: strip_windows_extended_prefix(&real),
+            real,
+            hashes: OnceCell::new(),
+        })
+    }
+
+    fn hashes(&self) -> &Hashes {
+        self.hashes.get_or_init(|| Hashes::read(&self.case))
+    }
+
+    /// The files at the place of `path` in the case; none for a path that is
+    /// in the case as it is, or that a link leads out of it.
+    fn candidates(&self, path: &str) -> Vec<PathBuf> {
+        if Path::new(path).starts_with(&self.case) {
+            return Vec::new();
+        }
+        let Some(parts) = parts(path) else {
+            return Vec::new();
+        };
+        // A relative path begins with the name of the case folder, or in it.
+        let relative = !absolute(path);
+        let own = self.case.file_name().and_then(|name| name.to_str());
+        (1..parts.len().saturating_sub(1))
+            .filter(|at| matches!(parts[*at], "artifacts" | "evidence"))
+            .filter(|at| !relative || *at == 1 && Some(parts[0]) != own)
+            .filter(|_| !relative || !matches!(parts[0], "artifacts" | "evidence"))
+            .filter_map(|at| join(&self.case, &parts[at..]))
+            .filter(|path| {
+                path.canonicalize()
+                    .is_ok_and(|real| real.starts_with(&self.real) && real.is_file())
+            })
+            .collect()
+    }
+
+    /// What else the answer for a record of `path` depends on.
+    pub(crate) fn watched(&self, path: &Path) -> Vec<PathBuf> {
+        self.candidates(&path.to_string_lossy())
+    }
+
+    fn is(&self, path: &Path, sha256: &str) -> bool {
+        let Some((stamp, strong)) = crate::card_volume::file_stamp(path) else {
+            return false;
+        };
+        let sha256 = sha256.to_ascii_lowercase();
+        // Compared before, and every change since would show in the stamp.
+        let known = (stamp, sha256);
+        strong && self.hashes().compared.contains(&known)
+            || digest(path, &known.0).is_some_and(|digest| digest == known.1)
+    }
+
+    fn now(&self, path: &str, sha256: Option<&str>) -> Now {
+        let candidates = self.candidates(path);
+        if candidates.is_empty() {
+            return Now::AsRecorded;
+        }
+        let there = absolute(path)
+            .then(|| Path::new(path))
+            .filter(|there| there.is_file());
+        // Another name of the same folder.
+        if there
+            .and_then(|there| there.canonicalize().ok())
+            .is_some_and(|there| {
+                candidates
+                    .iter()
+                    .any(|here| here.canonicalize().is_ok_and(|here| here == there))
+            })
+        {
+            return Now::AsRecorded;
+        }
+        let Some(sha256) = sha256 else {
+            return if there.is_some() {
+                Now::AsRecorded
+            } else {
+                Now::NotProven
+            };
+        };
+        if there.is_some_and(|there| self.is(there, sha256)) {
+            return Now::AsRecorded;
+        }
+        match candidates.into_iter().find(|here| self.is(here, sha256)) {
+            Some(here) => Now::At(here),
+            None => Now::NotProven,
+        }
+    }
+
+    /// The new paths in an entry of a lane, or in a JSON result of the case.
+    fn entry_now(&self, entry: &Value) -> Vec<(&'static str, PathBuf)> {
+        let mut now = Vec::new();
+        for (field, hash) in HASHED {
+            // Its path is the id that marks are kept under.
+            let id = match entry["event"].as_str() {
+                Some("carve-file") => &entry["id"],
+                Some("recover-inode") => &entry["inode"],
+                _ => &Value::Bool(true),
+            };
+            if field == "output_path" && (id.is_null() || id == "") {
+                continue;
+            }
+            if let (Some(path), Some(hash)) = (entry[field].as_str(), hash_of(entry, hash))
+                && let Now::At(here) = self.now(path, Some(hash))
+            {
+                now.push((field, here));
+            }
+        }
+        now
+    }
+
+    pub(crate) fn entry(&self, entry: &mut Value) {
+        for (field, here) in self.entry_now(entry) {
+            let now = crate::audit::path_string(&here).into();
+            entry[recorded_field(field)] = std::mem::replace(&mut entry[field], now);
+        }
+    }
+
+    /// Where an image is that was made in the case, while the system reports
+    /// the file that was inspected: it is too large to be read for this.
+    pub(crate) fn image(&self, image: &str, stamp: Option<&str>) -> PathBuf {
+        let recorded = PathBuf::from(image);
+        if stamp.is_none() || recorded.is_file() {
+            return recorded;
+        }
+        self.candidates(image)
+            .into_iter()
+            .find(|here| crate::card_volume::known_image_stamp(here).as_deref() == stamp)
+            .unwrap_or(recorded)
+    }
+
+    fn row_now(&self, row: &Value) -> Now {
+        let Some(path) = row["source_path"].as_str() else {
+            return Now::AsRecorded;
+        };
+        if row["source_path_raw_hex"].is_string() {
+            return Now::AsRecorded;
+        }
+        let planned = (row["listed_source"].is_object() && row["merged_from"].is_null())
+            .then(|| extracted(path))
+            .flatten();
+        if !self.outside(path) {
+            return Now::AsRecorded;
+        }
+        let read = |tail: &Vec<&str>| {
+            let tail: Vec<_> = tail.iter().map(|part| part.to_string()).collect();
+            self.hashes().read.get(&tail).cloned()
+        };
+        let hash = row["sha256"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| planned.as_ref().and_then(read))
+            .or_else(|| self.hashes().of.get(path).cloned().flatten());
+        let now = self.now(path, hash.as_deref());
+        if now != Now::AsRecorded || hash.is_some() {
+            return now;
+        }
+        // Not read out yet: its place is in this case.
+        match planned.and_then(|tail| join(&self.case, &tail)) {
+            Some(place) if !Path::new(path).exists() && self.is_free(&place) => Now::At(place),
+            _ => now,
+        }
+    }
+
+    fn outside(&self, path: &str) -> bool {
+        !Path::new(path).starts_with(&self.case)
+    }
+
+    fn is_free(&self, place: &Path) -> bool {
+        place.symlink_metadata().is_err()
+            && place
+                .ancestors()
+                .find(|folder| folder.symlink_metadata().is_ok())
+                .and_then(|folder| folder.canonicalize().ok())
+                .is_some_and(|folder| folder.starts_with(&self.real))
+    }
+
+    /// Where the file of each index row is, for those that are elsewhere. A
+    /// row is left alone when another one is of that file already: the case
+    /// was indexed again after it had been moved.
+    pub(crate) fn rows<'a>(
+        &self,
+        rows: impl ExactSizeIterator<Item = &'a Value> + Clone,
+    ) -> Vec<Option<PathBuf>> {
+        let mut now: Vec<_> = rows
+            .clone()
+            .map(|row| match self.row_now(row) {
+                Now::At(here) => Some(here),
+                _ => None,
+            })
+            .collect();
+        if now.iter().all(Option::is_none) {
+            return now;
+        }
+        let mut taken: HashSet<String> = rows
+            .clone()
+            .zip(&now)
+            .filter(|(_, now)| now.is_none())
+            .filter_map(|(row, _)| crate::model::record_os_path(row))
+            .map(|path| crate::lazy_extract::path_key(&path))
+            .collect();
+        for stale in [false, true] {
+            for (row, now) in rows.clone().zip(&mut now) {
+                if let Some(path) = &*now
+                    && (row["index_status"] == "stale") == stale
+                    && !taken.insert(crate::lazy_extract::path_key(path))
+                {
+                    *now = None;
+                }
+            }
+        }
+        now
+    }
+
+    /// Index rows as they are to be read; answers whether one was changed.
+    fn place_rows(&self, rows: &mut [Value]) -> bool {
+        let now = self.rows(rows.iter());
+        let mut changed = false;
+        for (row, now) in rows.iter_mut().zip(now) {
+            let (Value::Object(row), Some(now)) = (row, now) else {
+                continue;
+            };
+            changed = true;
+            let path = crate::audit::path_string(&now).into();
+            if let Some(recorded) = row.insert("source_path".into(), path) {
+                row.insert(recorded_field("source_path"), recorded);
+            }
+            if row.contains_key("file_url") {
+                let url = crate::util::path_to_file_url(&now);
+                row.insert("file_url".into(), url.into());
+            }
+            // A scan after the move did not find it at the old place.
+            if now.is_file() {
+                row.shift_remove("index_status");
+                row.shift_remove("stale_since_unix");
+            }
+        }
+        changed
+    }
+}
+
+/// The entries of a lane as they are to be read.
+pub(crate) fn place_lane(case: &Path, lane: &mut Arc<crate::audit::LaneRows>) {
+    let Some(files) = Files::of(case) else {
+        return;
+    };
+    let now: Vec<_> = lane
+        .usable()
+        .filter(|row| !files.entry_now(&row.value).is_empty())
+        .map(|row| row.index)
+        .collect();
+    if !now.is_empty() {
+        let lane = Arc::make_mut(lane);
+        now.iter()
+            .for_each(|at| files.entry(&mut lane.rows[*at].value));
+    }
+}
+
+/// The text of `db/videos.jsonl` or `db/video_index.json` as it is to be
+/// read. Whatever writes the index reads the file itself.
 pub(crate) fn read_index(case: &Path, rel: &str) -> std::io::Result<String> {
     let text = crate::util::read_to_string(&crate::audit::join_rel(case, rel))?;
-    let Some(moved) = Moved::of(case) else {
+    let Some(files) = Files::of(case) else {
         return Ok(text);
     };
     if rel.ends_with(".jsonl") {
-        let lines = text.lines().map(str::to_owned).collect();
-        let mut text = moved.index_lines(lines).join("\n");
-        text.push('\n');
-        return Ok(text);
+        // A line that is no row stays what it is.
+        let row = |line| serde_json::from_str(line).unwrap_or(Value::Null);
+        let mut rows: Vec<Value> = text.lines().map(row).collect();
+        if !files.place_rows(&mut rows) {
+            return Ok(text);
+        }
+        let lines = text.lines().zip(rows);
+        return Ok(lines
+            .map(|(line, row)| match row {
+                row if row[recorded_field("source_path")].is_string() => format!("{row}\n"),
+                _ => format!("{line}\n"),
+            })
+            .collect());
     }
     let Ok(mut index) = serde_json::from_str::<Value>(&text) else {
         return Ok(text);
     };
-    let Some(videos) = index.get_mut("videos").and_then(Value::as_array_mut) else {
-        return Ok(text);
+    let changed = index["videos"]
+        .as_array_mut()
+        .is_some_and(|videos| files.place_rows(videos));
+    Ok(if changed { index.to_string() } else { text })
+}
+
+/// Whether rows of the index are of files elsewhere that this case may have
+/// a place for: what is read then depends on more than the index.
+pub(crate) fn may_change(case: &Path, index: &Value) -> bool {
+    let Ok(case) = canonicalize_display(case) else {
+        return false;
     };
-    let mut rows: Vec<_> = std::mem::take(videos).into_iter().map(Some).collect();
-    moved.index_rows(&mut rows);
-    videos.extend(rows.into_iter().flatten());
-    Ok(index.to_string())
+    let rows = index["videos"].as_array().into_iter().flatten();
+    rows.filter_map(|row| {
+        let recorded = row[recorded_field("source_path")].as_str();
+        recorded.or_else(|| row["source_path"].as_str())
+    })
+    .any(|path| {
+        !Path::new(path).starts_with(&case)
+            && parts(path).is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| matches!(*part, "artifacts" | "evidence"))
+            })
+    })
 }
 
-/// In an entry of a lane: the folder the case was at then. Written once the
-/// case was moved, so that entries of any kind are understood after the next
-/// move as well.
-const CASE_FIELD: &str = "case_folder";
+/// Whether `entry` has `path` in `field`, now or as it was written.
+pub(crate) fn names(entry: &Value, field: &str, path: &str) -> bool {
+    entry[field] == path || entry[recorded_field(field)] == path
+}
 
-/// `body`, to be appended to `lane`, with [`CASE_FIELD`] in a moved case.
-pub(crate) fn placed<'a>(lane: &Path, body: &'a str) -> std::borrow::Cow<'a, str> {
-    let moved = crate::audit::lane_binding_of(lane).and_then(|at| Moved::of(&at.root));
-    if let Some(moved) = moved
-        && let Ok(Value::Object(mut entry)) = serde_json::from_str(body)
-    {
-        let folder = crate::audit::path_string(&moved.case);
-        entry.insert(CASE_FIELD.into(), folder.into());
-        return Value::Object(entry).to_string().into();
+/// The paths the sources of the proxies had when these were made, by the
+/// path they have now: a proxy is named after the former.
+pub(crate) fn proxy_sources(case: &Path) -> HashMap<String, Vec<String>> {
+    let lane = crate::audit::join_rel(case, "artifacts/proxies/proxy-log.jsonl");
+    let mut sources: HashMap<String, Vec<String>> = HashMap::new();
+    let Ok(lane) = crate::audit::read_lane_rows_cached(&lane) else {
+        return sources;
+    };
+    for entry in lane.usable().map(|row| &row.value) {
+        let was = entry[recorded_field("source_path")].as_str();
+        if let (Some(now), Some(was)) = (entry["source_path"].as_str(), was) {
+            let all = sources.entry(now.to_owned()).or_default();
+            if !all.iter().any(|known| known == was) {
+                all.push(was.to_owned());
+            }
+        }
     }
-    body.into()
+    sources
 }
 
-/// A path given to select a record may be the recorded one.
-pub(crate) fn selector<'a>(case: &Path, given: &'a str) -> std::borrow::Cow<'a, str> {
-    if Recorded::new(given).is_some()
-        && let Some(path) = Moved::of(case).and_then(|moved| moved.path(given))
-    {
-        return crate::audit::path_string(&path).into();
+/// What the report says of it; without `paths` in a redacted one.
+pub(crate) fn notes(case: &Path, paths: bool) -> Vec<String> {
+    let index = crate::audit::join_rel(case, "db/videos.jsonl");
+    let (Some(files), Ok(text)) = (Files::of(case), crate::util::read_to_string(&index)) else {
+        return Vec::new();
+    };
+    let rows = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let (mut found, mut first, mut unproven) = (0, None, 0);
+    for row in rows {
+        match files.row_now(&row) {
+            Now::At(here) if here.is_file() => {
+                found += 1;
+                first = first.or_else(|| Some((row["source_path"].clone(), here)));
+            }
+            Now::NotProven => unproven += 1,
+            _ => {}
+        }
     }
-    given.into()
-}
-
-/// The folders the case was at when its records were written. The records
-/// are only added to, so each part of them is read once.
-struct Former {
-    case: PathBuf,
-    roots: Vec<String>,
-    /// How a recorded path below a folder that is known begins in JSON.
-    known: Vec<String>,
-    /// Outputs that were not found, by the folder they speak for.
-    missed: HashMap<String, u8>,
-    inspections: HashSet<PathBuf>,
-    /// How much of each lane was read.
-    lanes: HashMap<&'static str, u64>,
-}
-
-impl Former {
-    fn new(case: &Path) -> Self {
-        let mut former = Self {
-            case: case.to_owned(),
-            roots: Vec::new(),
-            known: Vec::new(),
-            missed: HashMap::new(),
-            inspections: HashSet::new(),
-            lanes: HashMap::new(),
+    let mut notes = Vec::new();
+    if let Some((was, here)) = first {
+        let example = if paths {
+            let was = was.as_str().unwrap_or("-");
+            format!(" (예: 기록 {was} → 지금 {})", here.display())
+        } else {
+            String::new()
         };
-        former.add(&case.to_string_lossy());
-        former
+        notes.push(format!(
+            "케이스 폴더가 옮겨짐: 영상 {found}개는 기록된 자리에 없어, 기록된 해시와 같은 것을 확인하고 지금 케이스 폴더의 파일을 읽음{example}. 기록 자체는 그대로 둠"
+        ));
     }
-
-    fn update(&mut self) {
-        let lanes = crate::audit::KNOWN_CHAIN_LANES;
-        let size = |rel| {
-            crate::audit::join_rel(&self.case, rel)
-                .metadata()
-                .map_or(0, |meta| meta.len())
-        };
-        let sizes: Vec<_> = lanes.iter().map(|rel| (*rel, size(rel))).collect();
-        // Another case, or a repaired one, is there now.
-        if sizes.iter().any(|(rel, size)| *size < self.read_of(rel))
-            || self.inspections.iter().any(|path| !path.exists())
-        {
-            *self = Self::new(&self.case);
-        }
-        let folder = self.case.join("db").join("filesystem");
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let summary = name
-                .to_str()
-                .is_some_and(|name| name.starts_with("tsk-inspection-") && name.ends_with(".json"));
-            if summary && !self.inspections.contains(&entry.path()) {
-                self.inspection(&entry.path());
-            }
-        }
-        for (rel, size) in sizes {
-            let read = self.read_of(rel);
-            if size > read
-                && let Ok(text) = added(&crate::audit::join_rel(&self.case, rel), read)
-            {
-                text.lines().for_each(|line| self.line(line));
-                self.lanes.insert(rel, read + text.len() as u64);
-            }
-        }
+    if unproven > 0 {
+        notes.push(format!(
+            "영상 {unproven}개는 기록된 자리의 파일이 없거나 다르고, 지금 케이스 폴더의 같은 자리에 있는 파일도 기록된 해시로 확인되지 않아 읽지 않음 — 바뀐 파일일 수 있으니 확인하십시오"
+        ));
     }
-
-    fn read_of(&self, rel: &str) -> u64 {
-        self.lanes.get(rel).copied().unwrap_or(0)
-    }
-
-    fn add(&mut self, root: &str) {
-        let mark = if root.contains('\\') { r"\" } else { "/" };
-        let begins = json_escape(&format!("{root}{mark}"));
-        if root.is_empty() || self.known.contains(&begins) {
-            return;
-        }
-        self.known.push(begins);
-        // Another name of the folder it is in: a link, a short name.
-        if !canonicalize_display(Path::new(root)).is_ok_and(|real| real == self.case) {
-            self.roots.push(root.to_owned());
-        }
-    }
-
-    /// An inspection names its listing, which is beside it.
-    fn inspection(&mut self, summary: &Path) {
-        let Some(value) = std::fs::read(summary)
-            .ok()
-            .and_then(|text| serde_json::from_slice::<Value>(&text).ok())
-        else {
-            return;
-        };
-        self.inspections.insert(summary.to_owned());
-        if let Some(path) = value["entries_jsonl_path"].as_str().and_then(Recorded::new)
-            && let [.., (_, "db"), (_, "filesystem"), (_, name)] = path.parts[..]
-            && path.parts.len() > 3
-            && summary.with_file_name(name).is_file()
-        {
-            self.add(path.before(path.parts.len() - 3));
-        }
-    }
-
-    /// A line of a lane.
-    fn line(&mut self, line: &str) {
-        if let Some((_, value)) = line.split_once("\"output_path\":")
-            && let Some(begins) = value.strip_prefix('"')
-            && !self.known.iter().any(|root| begins.starts_with(root))
-            && let Some(Ok(path)) = serde_json::Deserializer::from_str(value)
-                .into_iter::<String>()
-                .next()
-        {
-            self.output(&path);
-        }
-        if line.contains(CASE_FIELD)
-            && let Ok(entry) = serde_json::from_str::<Value>(line)
-            && let Some(folder) = entry[CASE_FIELD].as_str()
-        {
-            self.add(folder);
-        }
-    }
-
-    /// The case was at the folder above `artifacts`, when the same output is
-    /// in the case now.
-    fn output(&mut self, path: &str) {
-        const TRIES: u8 = 64;
-        let Some(path) = Recorded::new(path) else {
-            return;
-        };
-        for at in 1..path.parts.len().saturating_sub(1) {
-            if path.parts[at].1 != "artifacts" {
-                continue;
-            }
-            let root = path.before(at);
-            let missed = self.missed.entry(root.to_owned()).or_default();
-            if *missed >= TRIES {
-                continue;
-            }
-            let parts: Vec<_> = path.parts[at..].iter().map(|(_, part)| *part).collect();
-            if join(&self.case, &parts).is_some_and(|here| here.is_file()) {
-                return self.add(root);
-            }
-            *missed += 1;
-        }
-    }
-}
-
-/// The whole lines of `lane` from byte `read` on.
-fn added(lane: &Path, read: u64) -> std::io::Result<String> {
-    use std::io::{Read, Seek};
-    let mut file = std::fs::File::open(lane)?;
-    // An entry may be being written; a disk that takes no lock has no writer.
-    let _ = fs2::FileExt::lock_shared(&file);
-    file.seek(std::io::SeekFrom::Start(read))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    bytes.truncate(
-        bytes
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(0, |at| at + 1),
-    );
-    String::from_utf8(bytes).map_err(std::io::Error::other)
+    notes
 }
 
 #[cfg(test)]

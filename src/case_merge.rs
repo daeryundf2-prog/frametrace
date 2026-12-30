@@ -391,7 +391,7 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
 /// error, fail loudly rather than merge nothing).
 fn read_index_lines(case_dir: &Path, required: bool) -> Result<Vec<String>, String> {
     let path = case_dir.join("db/videos.jsonl");
-    let text = match crate::case_move::read_index(case_dir, "db/videos.jsonl") {
+    let text = match read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound && !required => {
             return Ok(Vec::new());

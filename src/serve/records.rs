@@ -313,6 +313,8 @@ pub(crate) fn cached_index(
         && cache.path == index_path
         && cache.mtime == mtime
         && cache.len == len
+        // Files of a moved case may come and go; one page asks many times.
+        && (!cache.moved || cache.read.elapsed() < Duration::from_secs(2))
     {
         return Ok(Arc::clone(&cache.value));
     }
@@ -336,7 +338,10 @@ pub(crate) fn cached_index(
     if !value["videos"].is_array() {
         return Err("case index: videos must be an array".into());
     }
+    let moved = crate::case_move::may_change(case_dir, &value);
     state_lock(state).index_cache = Some(IndexCache {
+        moved,
+        read: std::time::Instant::now(),
         path: index_path,
         mtime,
         len,

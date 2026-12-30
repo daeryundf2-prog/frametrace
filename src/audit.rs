@@ -776,6 +776,15 @@ impl LaneRows {
         }
     }
 
+    /// With the paths the files of a moved case have now.
+    fn placed(self, lane: &Path) -> Self {
+        let mut rows = std::sync::Arc::new(self);
+        if let Some(at) = lane_binding_of(lane) {
+            crate::case_move::place_lane(&at.root, &mut rows);
+        }
+        std::sync::Arc::unwrap_or_clone(rows)
+    }
+
     /// Entries that may feed claims ([`LaneRow::usable`]).
     pub fn usable(&self) -> impl DoubleEndedIterator<Item = &LaneRow> {
         self.rows.iter().filter(|row| row.usable())
@@ -920,6 +929,12 @@ impl LaneRows {
 /// read: it is "keys held" with nothing authenticated, and `key_error`
 /// says so (not a tamper verdict).
 pub fn read_lane_rows(path: &Path) -> Result<LaneRows, String> {
+    read_lane_rows_as_recorded(path).map(|rows| rows.placed(path))
+}
+
+/// [`read_lane_rows`] with every path as it was written, also in a case that
+/// was moved since ([`crate::case_move`]).
+pub(crate) fn read_lane_rows_as_recorded(path: &Path) -> Result<LaneRows, String> {
     match crate::audit_key::verification_keys() {
         Ok(keys) => read_lane_rows_inner(path, &keys, None),
         Err(err) => read_lane_rows_inner(path, &[], Some(key_config_error_note(&err))),
@@ -935,7 +950,7 @@ pub(crate) fn read_lane_rows_with_key_error(path: &Path, err: &str) -> Result<La
 
 /// [`read_lane_rows`] with an explicit verification key set.
 pub fn read_lane_rows_with_keys(path: &Path, keys: &[AuditKey]) -> Result<LaneRows, String> {
-    read_lane_rows_inner(path, keys, None)
+    read_lane_rows_inner(path, keys, None).map(|rows| rows.placed(path))
 }
 
 /// R9 P5/I9: the wording for an audit key configuration that exists but
@@ -1061,6 +1076,15 @@ fn read_lane_rows_inner(
 // for byte-identical logs, with the same case binding and verification
 // policy. Never cache a failed verification or a repair referencing files.
 pub(crate) fn read_lane_rows_cached(path: &Path) -> Result<std::sync::Arc<LaneRows>, String> {
+    let mut rows = cached_lane_rows(path)?;
+    // Not cached: the files of a moved case may come and go.
+    if let Some(at) = lane_binding_of(path) {
+        crate::case_move::place_lane(&at.root, &mut rows);
+    }
+    Ok(rows)
+}
+
+fn cached_lane_rows(path: &Path) -> Result<std::sync::Arc<LaneRows>, String> {
     use std::sync::{Arc, Mutex};
     struct Last {
         text: String,
@@ -1140,20 +1164,13 @@ fn read_lane_rows_text(
     }
     verification.location_unverified = location.unverified.or(outcome.unknown);
     let verified = verified.min(verification.entries);
-    let moved = binding.and_then(|at| crate::case_move::Moved::of(&at.root));
     let mut rows: Vec<LaneRow> = lines
         .iter()
         .enumerate()
         .map(|(index, line)| LaneRow {
             index,
             raw: (*line).to_string(),
-            value: {
-                let mut value = serde_json::from_str(line).unwrap_or(serde_json::Value::Null);
-                if let Some(moved) = &moved {
-                    moved.entry(&mut value);
-                }
-                value
-            },
+            value: serde_json::from_str(line).unwrap_or(serde_json::Value::Null),
             trust: if index < verified {
                 verification.line_trust(index)
             } else {
@@ -1561,8 +1578,7 @@ pub fn append_chained_jsonl(path: &Path, body_json: &str) -> Result<(), String> 
     // Keyed mode is opt-in: no configured key → the exact same unkeyed
     // entries this function has always written.
     let key = crate::audit_key::configured()?;
-    let body = crate::case_move::placed(path, body_json);
-    append_chained_jsonl_keyed(path, &body, key.as_ref())
+    append_chained_jsonl_keyed(path, body_json, key.as_ref())
 }
 
 /// `append_chained_jsonl` with an explicit key, so tests and tools can

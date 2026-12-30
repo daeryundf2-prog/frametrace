@@ -5,7 +5,8 @@ use crate::ffprobe;
 use crate::model::{ProbeSummary, ScanOptions, ScanResult, VideoRecord};
 use crate::sha256;
 use crate::util::{
-    canonicalize_display, json_escape, now_unix, path_to_file_url, unique_path, write_text_atomic,
+    canonicalize_display, json_escape, now_unix, path_to_file_url, read_to_string, unique_path,
+    write_text_atomic,
 };
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
@@ -378,6 +379,7 @@ pub fn index_listed_videos(
             && file.path.is_file()
         {
             let mut record = record.clone();
+            record.source_path = file.path.clone();
             record.source_profile = detector::detect_source_profile(
                 card_path,
                 &record.extension,

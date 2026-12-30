@@ -729,8 +729,6 @@ fn r9_p3_every_lane_row_reader_goes_through_read_lane_rows() {
         // Reads the completion marker (not the lane); the lane goes
         // through `check_bound_import_entry` → `read_lane_rows_with_keys`.
         ("e01.rs", "raw_import_status_with_keys"),
-        // Takes nothing from a lane but the folder the case was at.
-        ("case_move.rs", "update"),
         // Reads the packaged report / sign-off record, not a lane.
         ("package.rs", "verify_package_db_and_signoff"),
     ];

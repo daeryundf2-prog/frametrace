@@ -337,6 +337,15 @@ pub fn artifact_record_id(case_dir: &Path, selector: &str, source_path: &Path) -
     {
         return row.id.clone();
     }
+    // The same in a case that was moved.
+    if let Ok((rows, _)) = crate::scan::index_values(case_dir)
+        && let Some(row) = rows
+            .iter()
+            .find(|row| row["source_path"] == source.as_str())
+        && let Some(id) = row["id"].as_str()
+    {
+        return id.to_owned();
+    }
     let same_file = |logged: &str| {
         let resolved = crate::util::resolve_case_artifact_path(case_dir, logged);
         resolved == source_path
@@ -405,13 +414,13 @@ pub(crate) fn viewer_proxy_names(
 pub(crate) struct ProxyInventory {
     fresh: std::collections::HashMap<(String, String), String>,
     legacy: std::collections::HashMap<String, String>,
-    /// A proxy is named after the path its source had then.
-    moved: Option<crate::case_move::Moved>,
+    /// [`crate::case_move::proxy_sources`]
+    former: std::collections::HashMap<String, Vec<String>>,
 }
 impl ProxyInventory {
     pub(crate) fn new(case_dir: &Path, names: &[String]) -> Self {
         let mut inventory = Self {
-            moved: crate::case_move::Moved::of(case_dir),
+            former: crate::case_move::proxy_sources(case_dir),
             ..Self::default()
         };
         for name in names {
@@ -483,10 +492,9 @@ impl ProxyInventory {
         })
     }
 
-    fn former(&self, path: &Path) -> Vec<String> {
-        self.moved
-            .as_ref()
-            .map_or_else(Vec::new, |moved| moved.former(path))
+    fn former(&self, path: &Path) -> &[String] {
+        let former = self.former.get(&audit::path_string(path));
+        former.map_or(&[], Vec::as_slice)
     }
 }
 
@@ -710,8 +718,10 @@ pub fn find_existing_proxy(case_dir: &Path, selector: &str) -> Option<PathBuf> {
 /// proxy written before D5 under `<sanitize(selector)>_proxy_*.mp4`.
 pub fn existing_proxies(case_dir: &Path, selector: &str) -> Vec<PathBuf> {
     // A proxy is named after the path its source had then.
+    let sources = crate::case_move::proxy_sources(case_dir);
     let former = |path: &Path| {
-        crate::case_move::Moved::of(case_dir).map_or_else(Vec::new, |moved| moved.former(path))
+        let former = sources.get(&audit::path_string(path));
+        former.cloned().unwrap_or_default()
     };
     let stems: Vec<_> = resolve_video_source(case_dir, selector)
         .map(|source_path| {
