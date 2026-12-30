@@ -773,7 +773,7 @@ fn read_expected_manifest(path: &Path) -> Result<Vec<ExpectedEvidence>, String> 
 
 fn read_indexed_evidence(case_dir: &Path) -> Result<Vec<IndexedEvidence>, String> {
     let path = case_dir.join("db/videos.jsonl");
-    let text = crate::case_move::read_index(case_dir, "db/videos.jsonl")
+    let text = read_to_string(&path)
         .map_err(|err| format!("failed to read indexed evidence {}: {err}", path.display()))?;
     Ok(text
         .lines()

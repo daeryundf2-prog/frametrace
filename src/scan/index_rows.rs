@@ -7,6 +7,7 @@
 //! absent at that scan) are flagged rather than presented as present
 //! evidence. An mtime of 0 is a "no timestamp" placeholder, never 1970.
 
+use crate::util::read_to_string;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,7 +69,7 @@ impl IndexRows {
 /// error (never "no videos").
 pub fn read_index_rows(case_dir: &Path) -> Result<IndexRows, String> {
     let path = case_dir.join("db/videos.jsonl");
-    let text = match crate::case_move::read_index(case_dir, "db/videos.jsonl") {
+    let text = match read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(IndexRows::default()),
         Err(err) => {
@@ -132,7 +133,7 @@ pub(crate) fn parse_index_rows(text: &str) -> IndexRows {
 /// Preserve fields needed by stream-aware consumers and account for every nonblank line.
 pub(crate) fn index_values(case_dir: &Path) -> Result<(Vec<serde_json::Value>, usize), String> {
     let path = case_dir.join("db/videos.jsonl");
-    let text = match crate::case_move::read_index(case_dir, "db/videos.jsonl") {
+    let text = match read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], 0)),
         Err(e) => return Err(format!("{}: {e}", path.display())),

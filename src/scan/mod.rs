@@ -379,7 +379,6 @@ pub fn index_listed_videos(
             && file.path.is_file()
         {
             let mut record = record.clone();
-            record.source_path = file.path.clone();
             record.source_profile = detector::detect_source_profile(
                 card_path,
                 &record.extension,

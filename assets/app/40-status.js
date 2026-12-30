@@ -360,7 +360,7 @@ function schedulePoll(ms) {
 // or a clip export.
 function pollActive(st) {
   if (!st) return false;
-  if (st.busy || Number(st.clips_running) > 0) return true;
+  if (st.busy || Number(st.clips_running) > 0 || st.moved_files) return true;
   return typeof caseJob !== "undefined" && !!caseJob && !caseJob.outcome;
 }
 let lastStatus = null;
@@ -544,6 +544,12 @@ function applyStatus(st) {
     });
   }
   refreshTotalCount(st);
+  // A file of a moved case is read in full before it is shown.
+  const moved = $("movedFiles");
+  if (moved) {
+    moved.hidden = !st.moved_files;
+    moved.textContent = st.moved_files ? `옮긴 파일 확인 중 ${st.moved_files.done}/${st.moved_files.total}` : "";
+  }
 
   // ---- plain-DOM pieces that follow the status ----
   const partial = st.phase === "review-partial";

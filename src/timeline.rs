@@ -155,7 +155,7 @@ fn collect_events(
 /// `creation_time` tag. Returns how many index rows produced no event.
 fn index_events(case_dir: &Path, events: &mut Vec<TimelineEvent>) -> Result<usize, String> {
     let path = case_dir.join("db/videos.jsonl");
-    let text = match crate::case_move::read_index(case_dir, "db/videos.jsonl") {
+    let text = match read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(err) => {
@@ -288,17 +288,12 @@ fn carve_events(case_dir: &Path, events: &mut Vec<TimelineEvent>) -> Result<usiz
         .as_ref()
         .and_then(|value| value.get("carved_unix"))
         .and_then(serde_json::Value::as_u64);
-    let mut snapshot_artifacts: Vec<serde_json::Value> = snapshot
+    let snapshot_artifacts: Vec<serde_json::Value> = snapshot
         .as_ref()
         .and_then(|value| value.get("artifacts"))
         .and_then(|value| value.as_array())
         .cloned()
         .unwrap_or_default();
-    if let Some(files) = crate::case_move::Files::of(case_dir) {
-        snapshot_artifacts
-            .iter_mut()
-            .for_each(|artifact| files.entry(artifact));
-    }
     let field = |value: &serde_json::Value, key: &str| -> String {
         value
             .get(key)

@@ -1530,6 +1530,30 @@ fn playable_selector(
     Ok(candidate.to_string_lossy().to_string())
 }
 
+/// Where the file of a record is now that a moved case read out itself, to
+/// make a preview of it. An indexed video is looked up by its id.
+pub(super) fn moved_source(
+    request: &Request,
+    state: &SharedState,
+    case_dir: &Path,
+    id: &str,
+) -> Option<String> {
+    let recorded = if id.starts_with("vid_") {
+        let index = super::records::cached_index(state, case_dir).ok()?;
+        let row = index["videos"]
+            .as_array()?
+            .iter()
+            .find(|row| row["id"] == id)?;
+        row["source_path"].as_str()?.to_owned()
+    } else {
+        body_value(&request.body, "path")?
+    };
+    let roots = state_lock(state).media_roots.clone();
+    super::http::reject_remote_path(&recorded, &roots).ok()?;
+    let now = super::moved::to_show(case_dir, Path::new(&recorded))?;
+    now.to_str().map(str::to_owned)
+}
+
 /// `POST /api/proxy`: return (or lazily generate via `make-proxy`) the
 /// review proxy for an indexed video so the viewer can offer smooth
 /// playback of heavy originals without forcing a full proxy pass.
@@ -1550,7 +1574,9 @@ pub(crate) fn api_proxy(request: &Request, state: &SharedState) -> String {
     if id.trim().is_empty() {
         return "{\"ok\":false,\"error\":\"증거 id가 비어 있습니다.\"}".to_string();
     }
-    let selector = match playable_selector(request, state, &case_dir, &id) {
+    let selector = match moved_source(request, state, &case_dir, &id)
+        .map_or_else(|| playable_selector(request, state, &case_dir, &id), Ok)
+    {
         Ok(selector) => selector,
         Err(MediaRefusal::Outside) => {
             return api_err("색인된 영상 또는 허용된 경로의 파일만 프록시로 재생할 수 있습니다.");

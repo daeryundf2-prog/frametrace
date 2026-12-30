@@ -776,15 +776,6 @@ impl LaneRows {
         }
     }
 
-    /// With the paths the files of a moved case have now.
-    fn placed(self, lane: &Path) -> Self {
-        let mut rows = std::sync::Arc::new(self);
-        if let Some(at) = lane_binding_of(lane) {
-            crate::case_move::place_lane(&at.root, &mut rows);
-        }
-        std::sync::Arc::unwrap_or_clone(rows)
-    }
-
     /// Entries that may feed claims ([`LaneRow::usable`]).
     pub fn usable(&self) -> impl DoubleEndedIterator<Item = &LaneRow> {
         self.rows.iter().filter(|row| row.usable())
@@ -929,12 +920,6 @@ impl LaneRows {
 /// read: it is "keys held" with nothing authenticated, and `key_error`
 /// says so (not a tamper verdict).
 pub fn read_lane_rows(path: &Path) -> Result<LaneRows, String> {
-    read_lane_rows_as_recorded(path).map(|rows| rows.placed(path))
-}
-
-/// [`read_lane_rows`] with every path as it was written, also in a case that
-/// was moved since ([`crate::case_move`]).
-pub(crate) fn read_lane_rows_as_recorded(path: &Path) -> Result<LaneRows, String> {
     match crate::audit_key::verification_keys() {
         Ok(keys) => read_lane_rows_inner(path, &keys, None),
         Err(err) => read_lane_rows_inner(path, &[], Some(key_config_error_note(&err))),
@@ -950,7 +935,7 @@ pub(crate) fn read_lane_rows_with_key_error(path: &Path, err: &str) -> Result<La
 
 /// [`read_lane_rows`] with an explicit verification key set.
 pub fn read_lane_rows_with_keys(path: &Path, keys: &[AuditKey]) -> Result<LaneRows, String> {
-    read_lane_rows_inner(path, keys, None).map(|rows| rows.placed(path))
+    read_lane_rows_inner(path, keys, None)
 }
 
 /// R9 P5/I9: the wording for an audit key configuration that exists but
@@ -1076,15 +1061,6 @@ fn read_lane_rows_inner(
 // for byte-identical logs, with the same case binding and verification
 // policy. Never cache a failed verification or a repair referencing files.
 pub(crate) fn read_lane_rows_cached(path: &Path) -> Result<std::sync::Arc<LaneRows>, String> {
-    let mut rows = cached_lane_rows(path)?;
-    // Not cached: the files of a moved case may come and go.
-    if let Some(at) = lane_binding_of(path) {
-        crate::case_move::place_lane(&at.root, &mut rows);
-    }
-    Ok(rows)
-}
-
-fn cached_lane_rows(path: &Path) -> Result<std::sync::Arc<LaneRows>, String> {
     use std::sync::{Arc, Mutex};
     struct Last {
         text: String,
@@ -3230,7 +3206,7 @@ fn recorded_entry_hash(line: &str) -> Option<String> {
 /// differ only in non-Unicode units share one lossy display string, and
 /// the old string match handed the first one's hash to the other.
 pub fn indexed_source_hash(case_dir: &Path, selector: &str, source_path: &Path) -> Option<String> {
-    let text = crate::case_move::read_index(case_dir, "db/videos.jsonl").ok()?;
+    let text = read_to_string(&case_dir.join("db/videos.jsonl")).ok()?;
     // Callers pass the resolved (canonical) path and the index records
     // canonical paths, so no filesystem call is made here.
     let rows: Vec<serde_json::Value> = text

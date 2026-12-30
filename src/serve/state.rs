@@ -749,9 +749,6 @@ pub(crate) fn new_instance_id() -> String {
 
 /// Cached parse of `db/video_index.json`, keyed by path + mtime + length.
 pub(crate) struct IndexCache {
-    /// Rows are of files at another place than the case.
-    pub(crate) moved: bool,
-    pub(crate) read: std::time::Instant,
     pub(crate) path: PathBuf,
     pub(crate) mtime: SystemTime,
     pub(crate) len: u64,

@@ -235,7 +235,6 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
     };
     let by_id: std::collections::HashMap<_, _> =
         targets.iter().map(|t| (artifact_name(&t.id), t)).collect();
-    let files = crate::case_move::Files::of(case_dir);
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -248,9 +247,6 @@ pub fn collect_reports(case_dir: &Path) -> serde_json::Value {
             continue;
         };
         if let Ok(mut report) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(files) = &files {
-                files.entry(&mut report);
-            }
             // A path-bound report made before source hashes is useful as
             // history. It must not suppress a fresh screening.
             if let Some(target) = by_id.get(id)

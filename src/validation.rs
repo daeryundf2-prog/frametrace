@@ -153,10 +153,8 @@ pub fn resolve_artifact_pair(
             let id_matches = field("id") == Some(id)
                 || field("inode") == Some(id)
                 || field("selector") == Some(id);
-            if id_matches
-                && crate::case_move::names(value, "output_path", &wanted)
-                && let Some(path) = field("output_path").map(PathBuf::from)
-            {
+            if id_matches && field("output_path") == Some(wanted.as_ref()) {
+                let path = PathBuf::from(wanted.as_ref());
                 if path.is_file() {
                     return canonicalize_display(&path)
                         .map_err(|err| format!("failed to canonicalize validation target: {err}"));
@@ -181,7 +179,7 @@ fn resolve_all_from_log(log_path: &Path, selector: &str) -> Vec<PathBuf> {
     };
     let mut out: Vec<PathBuf> = Vec::new();
     for row in lane.usable() {
-        let Some(path) = match_entry(&row.value, selector) else {
+        let Some(path) = match_line(&row.raw, selector) else {
             continue;
         };
         if !out.contains(&path) {
@@ -196,15 +194,16 @@ fn resolve_from_log(log_path: &Path, selector: &str) -> Option<PathBuf> {
     resolve_all_from_log(log_path, selector).into_iter().next()
 }
 
-/// The output path of one log entry when its id / inode / selector /
+/// The output path of one log line when its id / inode / selector /
 /// output path equals `selector`.
-fn match_entry(value: &serde_json::Value, selector: &str) -> Option<PathBuf> {
+fn match_line(line: &str, selector: &str) -> Option<PathBuf> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
     let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
     let output_path = field("output_path");
     let matches = field("id") == Some(selector)
         || field("inode") == Some(selector)
         || field("selector") == Some(selector)
-        || crate::case_move::names(value, "output_path", selector);
+        || output_path == Some(selector);
     matches.then(|| output_path.map(PathBuf::from)).flatten()
 }
 

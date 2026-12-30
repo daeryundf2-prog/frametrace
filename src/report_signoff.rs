@@ -218,7 +218,7 @@ pub struct SignoffBindings {
 /// The parseable rows of the case index `db/videos.jsonl` (plain data, not
 /// a chained lane). Missing = empty; unreadable = error.
 fn index_rows(root: &std::path::Path) -> Result<Vec<serde_json::Value>, String> {
-    match crate::case_move::read_index(root, "db/videos.jsonl") {
+    match std::fs::read_to_string(root.join("db/videos.jsonl")) {
         Ok(text) => Ok(text
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

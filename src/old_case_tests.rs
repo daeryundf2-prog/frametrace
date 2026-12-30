@@ -13,8 +13,6 @@ const VIDEO: &[u8] = include_bytes!("../tests/fixtures/case-of-4152b10/video.avi
 
 struct OldCase {
     root: PathBuf,
-    /// Where the case is now; it was made at `case`.
-    at: PathBuf,
 }
 
 impl Drop for OldCase {
@@ -36,8 +34,7 @@ impl OldCase {
     fn open(name: &str) -> Self {
         let root = crate::util::unique_dir(&std::env::temp_dir().join(format!("ft-old-{name}")));
         let root = crate::util::canonicalize_display(&root).unwrap();
-        let at = root.join("case");
-        let old = Self { root, at };
+        let old = Self { root };
         fs::write(old.image(), card(VIDEO)).unwrap();
         let recorded =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/case-of-4152b10/case");
@@ -157,14 +154,7 @@ impl OldCase {
     }
 
     fn case(&self) -> PathBuf {
-        self.at.clone()
-    }
-
-    fn move_to(&mut self, name: &str) {
-        let to = self.root.join(name);
-        fs::create_dir_all(to.parent().unwrap()).unwrap();
-        fs::rename(&self.at, &to).unwrap();
-        self.at = to;
+        self.root.join("case")
     }
 
     fn image(&self) -> PathBuf {
@@ -179,8 +169,7 @@ impl OldCase {
     }
 
     fn proxy(&self) -> PathBuf {
-        let made_of = self.root.join("case").join("artifacts").join("extracted");
-        let hash = crate::artifacts::source_hash8(&made_of.join("REC_0001.AVI"));
+        let hash = crate::artifacts::source_hash8(&self.video());
         let name = format!("proxy_vid_000001_{hash}.mp4");
         self.case().join("artifacts").join("proxies").join(name)
     }
@@ -297,31 +286,4 @@ fn a_file_of_another_card_is_replaced_on_request() {
     assert_eq!(old.rehash(), "match");
     // The proxy was made of the other file.
     assert!(crate::artifacts::existing_proxies(&old.case(), "vid_000001").is_empty());
-}
-
-#[test]
-fn a_moved_case_of_an_older_version_shows_what_it_showed() {
-    let mut old = OldCase::open("moved");
-    old.move_to("새 이름");
-    old.shows_the_video();
-    assert_eq!(old.rehash(), "match");
-    let report = |redact: bool| {
-        handlers::make_report(&old.case(), false, redact, None).unwrap();
-        let html = old.case().join("reports").join("case-report.html");
-        let html = fs::read_to_string(html).unwrap();
-        let at = html.find("케이스 폴더가 옮겨짐").unwrap();
-        html[at..].chars().take(900).collect::<String>()
-    };
-    assert!(report(false).contains("새 이름"));
-    assert!(!report(true).contains("이름"));
-    old.move_to("보관함/2026/사건 (2)");
-    // Without its image as well, but for the hash.
-    fs::remove_file(old.image()).unwrap();
-    old.shows_the_video();
-    fs::write(old.video(), b"exchanged").unwrap();
-    assert_ne!(old.rehash(), "match");
-    assert!(ReadOuts::load(&old.case()).sha256("vid_000001").is_none());
-    fs::remove_file(old.video()).unwrap();
-    let read_outs = ReadOuts::load(&old.case()).to_json();
-    assert_eq!(read_outs["vid_000001"]["unconfirmed"], "꺼낸 파일이 없음");
 }

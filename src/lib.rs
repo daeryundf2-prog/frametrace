@@ -9,7 +9,6 @@ pub mod carve;
 pub mod case_compare;
 pub mod case_db;
 pub mod case_merge;
-pub(crate) mod case_move;
 pub mod checkpoint;
 pub mod cli;
 pub mod client_summary;

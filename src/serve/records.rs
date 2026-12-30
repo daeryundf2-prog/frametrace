@@ -313,22 +313,19 @@ pub(crate) fn cached_index(
         && cache.path == index_path
         && cache.mtime == mtime
         && cache.len == len
-        // Files of a moved case may come and go; one page asks many times.
-        && (!cache.moved || cache.read.elapsed() < Duration::from_secs(2))
     {
         return Ok(Arc::clone(&cache.value));
     }
     // The file exists: a failed read is the moment another process swaps
     // it (Windows refuses opens during the replace) — read again shortly
     // instead of telling the viewer there is no index.
-    let read_now = || crate::case_move::read_index(case_dir, "db/video_index.json");
-    let mut read = read_now();
+    let mut read = crate::util::read_to_string(&index_path);
     for _ in 0..4 {
         if read.is_ok() || !index_path.is_file() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
-        read = read_now();
+        read = crate::util::read_to_string(&index_path);
     }
     let text = read.map_err(index_error)?;
     let value = Arc::new(
@@ -338,10 +335,7 @@ pub(crate) fn cached_index(
     if !value["videos"].is_array() {
         return Err("case index: videos must be an array".into());
     }
-    let moved = crate::case_move::may_change(case_dir, &value);
     state_lock(state).index_cache = Some(IndexCache {
-        moved,
-        read: std::time::Instant::now(),
         path: index_path,
         mtime,
         len,
@@ -790,7 +784,9 @@ fn records_meta(
             scan.insert("videos".to_string(), serde_json::Value::Array(Vec::new()));
             // The pages of rows are cached by the index alone.
             let read_outs = crate::read_out::ReadOuts::load(case_dir);
-            scan.insert("read_outs".to_string(), read_outs.to_json());
+            let mut read_outs = read_outs.to_json();
+            super::moved::explain(case_dir, &map["videos"], &mut read_outs);
+            scan.insert("read_outs".to_string(), read_outs);
             serde_json::Value::Object(scan)
         }
         Some(other) => other.clone(),
@@ -970,7 +966,7 @@ fn record_proxy_paths(
     if names.is_empty() {
         return out;
     }
-    let inventory = crate::artifacts::ProxyInventory::new(case_dir, names);
+    let inventory = crate::artifacts::ProxyInventory::new(names);
     let mut consider =
         |id: &str, source: Option<PathBuf>, logged_path: Option<&str>, ambiguous: bool| {
             if !id.is_empty()

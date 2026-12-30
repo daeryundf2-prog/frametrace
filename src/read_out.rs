@@ -76,9 +76,7 @@ const AFTER: &str = "image_file_changed";
 /// A file of the case and what it is said to be.
 struct Claim {
     ids: Vec<String>,
-    /// The image as recorded, and where that file is now.
     image: String,
-    image_at: PathBuf,
     offset: u64,
     path: PathBuf,
     /// The image file the record was made from.
@@ -201,7 +199,7 @@ impl Claim {
             What::Live {
                 volume: Some(volume),
                 ..
-            } => crate::recovery_scan::image_key(&self.image_at, self.offset)
+            } => crate::recovery_scan::image_key(Path::new(&self.image), self.offset)
                 .is_some_and(|now| volume.split('+').next() != Some(&now)),
             _ => false,
         };
@@ -331,12 +329,9 @@ impl Lane {
 
     /// Whether the image file as it is now was inspected.
     fn inspected(&self, claim: &Claim, stamp: &str) -> bool {
-        let names = [
-            image_name(&claim.image),
-            image_name(&claim.image_at.to_string_lossy()),
-        ];
+        let name = image_name(&claim.image);
         self.inspections.iter().any(|seen| {
-            names.contains(&seen.image)
+            seen.image == name
                 && seen.offset == claim.offset
                 && seen.stamp.as_deref() == Some(stamp)
         })
@@ -361,12 +356,6 @@ impl Lane {
 
 /// Everything in the case that is said to be a file of an image.
 fn claims(root: &Path, lane: &Lane) -> Vec<Claim> {
-    // An image may lie in the case, and is moved with it.
-    let files = crate::case_move::Files::of(root);
-    let now_at = |image: &str, stamp: &serde_json::Value| match &files {
-        Some(files) => files.image(image, stamp.as_str()),
-        None => PathBuf::from(image),
-    };
     let mut claims = Vec::new();
     let mut taken = HashSet::new();
     let mut older = HashMap::new();
@@ -395,7 +384,6 @@ fn claims(root: &Path, lane: &Lane) -> Vec<Claim> {
         claims.push(Claim {
             ids: vec![id.to_owned()],
             made_of: made_of(&owner["image_stamp"], &image, offset),
-            image_at: now_at(&image, &owner["image_stamp"]),
             image,
             offset,
             path,
@@ -449,7 +437,6 @@ fn claims(root: &Path, lane: &Lane) -> Vec<Claim> {
         claims.push(Claim {
             ids,
             image: image.to_owned(),
-            image_at: now_at(image, &row["image_stamp"]),
             offset: row["partition_offset"].as_u64().unwrap_or(0),
             path,
             made_of: made_of(
@@ -481,7 +468,6 @@ fn claims(root: &Path, lane: &Lane) -> Vec<Claim> {
                 .into_iter()
                 .collect(),
             image: image.to_owned(),
-            image_at: now_at(image, &record["image_stamp"]),
             offset: record["partition_offset"].as_u64().unwrap_or(0),
             path: crate::util::resolve_case_artifact_path(root, path),
             made_of: MadeOf::ReadOut,
@@ -601,7 +587,7 @@ pub(crate) struct ReadOuts {
     proven: HashSet<(String, String)>,
     /// By id: the hash confirmed last, and the one its read-out wrote down.
     last: HashMap<String, (String, Option<String>)>,
-    images: Vec<PathBuf>,
+    images: Vec<String>,
     files: Vec<PathBuf>,
 }
 
@@ -724,7 +710,7 @@ impl ReadOuts {
             let images: Vec<_> = read
                 .images
                 .iter()
-                .map(|image| crate::card_volume::known_image_stamp(image))
+                .map(|image| crate::card_volume::known_image_stamp(Path::new(image)))
                 .collect();
             let files: Vec<_> = read
                 .files
@@ -754,16 +740,12 @@ impl ReadOuts {
     fn read(root: &Path) -> Self {
         let lane = Lane::load(root);
         let mut out = Self::default();
-        let mut stamps: HashMap<PathBuf, Option<String>> = HashMap::new();
-        let files = crate::case_move::Files::of(root);
+        let mut stamps: HashMap<String, Option<String>> = HashMap::new();
         for claim in claims(root, &lane) {
-            let stamp = stamps.entry(claim.image_at.clone()).or_insert_with(|| {
-                out.images.push(claim.image_at.clone());
-                crate::card_volume::known_image_stamp(&claim.image_at)
+            let stamp = stamps.entry(claim.image.clone()).or_insert_with(|| {
+                out.images.push(claim.image.clone());
+                crate::card_volume::known_image_stamp(Path::new(&claim.image))
             });
-            if let Some(files) = &files {
-                out.files.extend(files.watched(&claim.path));
-            }
             let Some((state, _)) = state_of(&claim, &lane, stamp.as_deref()) else {
                 continue;
             };
@@ -831,7 +813,7 @@ fn compare_one(
     if matches!(&claim.what, What::Find { record, .. } if record.is_null()) {
         return Err(NO_RECORD.into());
     }
-    let image = &*claim.image_at;
+    let image = Path::new(&claim.image);
     let stamp = || {
         crate::card_volume::file_stamp(&claim.path)
             .map(|(stamp, _)| stamp)
@@ -966,7 +948,7 @@ fn compare(
     mut claims: Vec<Claim>,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Vec<(Claim, Result<&'static str, String>)> {
-    let place = |claim: &Claim| (claim.image_at.clone(), claim.offset, claim.native());
+    let place = |claim: &Claim| (claim.image.clone(), claim.offset, claim.native());
     claims.sort_by_key(&place);
     let total = claims.len();
     let lane = Lane::load(case);
@@ -974,12 +956,11 @@ fn compare(
     let mut rest = claims.into_iter().peekable();
     while let Some(first) = rest.next() {
         let at = place(&first);
-        let image = first.image_at.clone();
         let mut group = vec![first];
         while let Some(next) = rest.next_if(|claim| place(claim) == at) {
             group.push(next);
         }
-        let image = &*image;
+        let image = Path::new(&at.0);
         let Some((stamp, _)) = crate::card_volume::image_stamp_now(image) else {
             done.extend(group.into_iter().map(|claim| {
                 let why = format!("이미지가 제자리에 없음({})", claim.image);
@@ -1067,9 +1048,10 @@ fn open_claims(case: &Path, strict: bool) -> Vec<Claim> {
     claims(case, &lane)
         .into_iter()
         .filter(|claim| {
+            let image = Path::new(&claim.image);
             let stamp: &Option<(String, bool)> = stamps
-                .entry(claim.image_at.clone())
-                .or_insert_with(|| crate::card_volume::image_stamp_now(&claim.image_at));
+                .entry(claim.image.clone())
+                .or_insert_with(|| crate::card_volume::image_stamp_now(image));
             let Some((stamp, strong)) = stamp else {
                 return false;
             };
@@ -1191,7 +1173,7 @@ pub(crate) fn confirm(
         claims(case, &lane)
             .into_iter()
             .filter(|claim| {
-                let stamp = crate::card_volume::image_stamp(&claim.image_at);
+                let stamp = crate::card_volume::image_stamp(Path::new(&claim.image));
                 state_of(claim, &lane, stamp.as_deref())
                     .is_some_and(|(state, _)| state.sha256().is_none())
                     && (ids.is_empty() || claim.ids.iter().any(|id| ids.contains(id)))
@@ -1234,7 +1216,7 @@ pub(crate) fn confirm(
             }
             Ok(_) => {
                 let lane = Lane::load(case);
-                let stamp = crate::card_volume::image_stamp(&claim.image_at);
+                let stamp = crate::card_volume::image_stamp(Path::new(&claim.image));
                 let state = state_of(&claim, &lane, stamp.as_deref());
                 let why = state.and_then(|(state, _)| state.why().map(str::to_owned));
                 done.left.push((id, why.unwrap_or_default()));
@@ -1269,8 +1251,8 @@ pub(crate) fn stale_images(case: &Path) -> Vec<StaleImage> {
     let lane = Lane::load(case);
     let mut images: Vec<StaleImage> = Vec::new();
     for claim in claims(case, &lane) {
-        let image = claim.image_at.clone();
-        if !crate::card_volume::image_stamp(&claim.image_at)
+        let image = PathBuf::from(&claim.image);
+        if !crate::card_volume::image_stamp(&image)
             .is_some_and(|stamp| claim.stale(&stamp) && !lane.inspected(&claim, &stamp))
         {
             continue;

@@ -55,19 +55,12 @@ pub(super) struct IndexedRecordLine {
     /// structured fields are derived through serde.
     pub(super) json_line: String,
     pub(super) record: VideoRecord,
-    /// Where the file is in a case that was moved. A scan finds the record
-    /// by it; the record itself is carried on as it was written.
-    pub(super) now: Option<PathBuf>,
 }
 
 impl IndexedRecordLine {
     /// Lossless id key of this record's source (see [`source_key`]).
     pub(super) fn key(&self) -> String {
-        source_key(self.path())
-    }
-
-    fn path(&self) -> &Path {
-        self.now.as_deref().unwrap_or(&self.record.source_path)
+        source_key(&self.record.source_path)
     }
 
     pub(super) fn from_record(record: &VideoRecord) -> Self {
@@ -76,7 +69,6 @@ impl IndexedRecordLine {
             source_path: record.source_path.to_string_lossy().to_string(),
             json_line: record.to_json(),
             record: record.clone(),
-            now: None,
         }
     }
 
@@ -200,7 +192,7 @@ pub(super) fn merge_existing_with_scan(
         } else if stale_keys.contains(&key) {
             // Duplicate spelling of an already-decided record; skip.
             continue;
-        } else if source_presence(existing.path()) != SourcePresence::Missing {
+        } else if source_presence(&existing.record.source_path) != SourcePresence::Missing {
             // (Checked on the lossless OS path: the lossy display string of
             // a non-Unicode name does not exist on disk.)
             // The file EXISTS on disk — it merely belongs to a different
@@ -289,17 +281,7 @@ pub(super) fn load_existing_record_lines(
             source_path: record.source_path.to_string_lossy().to_string(),
             json_line: line.to_string(),
             record,
-            now: None,
         });
-    }
-    if let Some(files) = crate::case_move::Files::of(case_dir) {
-        let rows: Vec<serde_json::Value> = records
-            .iter()
-            .map(|record| serde_json::from_str(&record.json_line).unwrap_or_default())
-            .collect();
-        for (record, now) in records.iter_mut().zip(files.rows(rows.iter())) {
-            record.now = now;
-        }
     }
     Ok(records)
 }

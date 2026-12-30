@@ -361,17 +361,16 @@ pub(crate) fn print_source_changes(case_dir: &Path, row: &case_db::EvidenceSourc
 pub fn make_review(case_dir: &Path, redact_paths: bool, build_proxies: bool) -> Result<(), String> {
     ensure_case(case_dir)?;
     let index_path = case_dir.join("db/video_index.json");
-    let index_json =
-        crate::case_move::read_index(case_dir, "db/video_index.json").map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                format!(
-                    "no case index yet at {} — run scan-folder (or import-e01) before make-review",
-                    index_path.display()
-                )
-            } else {
-                format!("failed to read {}: {err}", index_path.display())
-            }
-        })?;
+    let index_json = read_to_string(&index_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "no case index yet at {} — run scan-folder (or import-e01) before make-review",
+                index_path.display()
+            )
+        } else {
+            format!("failed to read {}: {err}", index_path.display())
+        }
+    })?;
     crate::read_out::settle(case_dir, false);
     let manifest_path = case_dir.join("case.json");
     let manifest_json = read_to_string(&manifest_path)
@@ -795,17 +794,16 @@ pub fn make_report(
 ) -> Result<(), String> {
     ensure_case(case_dir)?;
     let index_path = case_dir.join("db/video_index.json");
-    let index_json =
-        crate::case_move::read_index(case_dir, "db/video_index.json").map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                format!(
-                    "no case index yet at {} — run scan-folder (or import-e01) before make-review",
-                    index_path.display()
-                )
-            } else {
-                format!("failed to read {}: {err}", index_path.display())
-            }
-        })?;
+    let index_json = read_to_string(&index_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "no case index yet at {} — run scan-folder (or import-e01) before make-review",
+                index_path.display()
+            )
+        } else {
+            format!("failed to read {}: {err}", index_path.display())
+        }
+    })?;
     crate::read_out::settle(case_dir, true);
     let anomaly_scan = crate::anomaly::scan_case(case_dir, rehash)?;
     println!(
@@ -829,7 +827,7 @@ pub fn make_report(
     // R6-S1: embedded into the report's script — JSON values only.
     let index_json = page_index(case_dir, &index_json, true);
     let manifest_json = page_json_input("case.json", &manifest_json);
-    let index_json = with_image_warnings(case_dir, index_json, !redact_paths);
+    let index_json = with_image_warnings(case_dir, index_json);
     // D11: a log that exists but cannot be read is named in the report
     // (and on stderr) — never rendered as an empty "none" section.
     let mut read_errors: std::collections::BTreeMap<String, String> = Default::default();
@@ -1657,11 +1655,9 @@ fn page_index(case_dir: &Path, text: &str, report: bool) -> String {
     index.to_string()
 }
 
-/// Adds to the warnings: images taken for one card without comparing them,
-/// and where the case was when its records were made.
-fn with_image_warnings(case_dir: &Path, index_json: String, paths: bool) -> String {
-    let mut lines = crate::card_volume::not_compared(case_dir);
-    lines.extend(crate::case_move::notes(case_dir, paths));
+/// Adds images taken for one card without comparing them to the warnings.
+fn with_image_warnings(case_dir: &Path, index_json: String) -> String {
+    let lines = crate::card_volume::not_compared(case_dir);
     let Ok(mut index) = serde_json::from_str::<serde_json::Value>(&index_json) else {
         return index_json;
     };

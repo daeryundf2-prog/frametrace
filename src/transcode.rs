@@ -11,7 +11,7 @@
 
 use crate::artifacts::{ProxyOptions, generate_proxy};
 use crate::audit;
-use crate::util::{json_escape, now_unix};
+use crate::util::{json_escape, now_unix, read_to_string};
 use std::path::Path;
 
 const QUEUE_LOG: &str = "artifacts/logs/transcode-queue-log.jsonl";
@@ -106,7 +106,7 @@ pub fn run_queue(
     only: Option<&[String]>,
     force: bool,
 ) -> Result<QueueSummary, String> {
-    let index_text = crate::case_move::read_index(case_dir, "db/video_index.json")
+    let index_text = read_to_string(&case_dir.join("db/video_index.json"))
         .map_err(|e| format!("failed to read video index: {e}"))?;
     let index: serde_json::Value =
         serde_json::from_str(&index_text).map_err(|e| format!("bad video index: {e}"))?;

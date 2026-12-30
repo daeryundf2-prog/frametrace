@@ -1867,7 +1867,7 @@ fn modified_unix(meta: &std::fs::Metadata) -> Option<u64> {
 /// Reads `db/videos.jsonl` into an id-keyed map of raw rows.
 fn index_rows(case_dir: &Path) -> Result<BTreeMap<String, Value>, String> {
     let path = case_dir.join("db/videos.jsonl");
-    let text = crate::case_move::read_index(case_dir, "db/videos.jsonl").map_err(|err| {
+    let text = std::fs::read_to_string(&path).map_err(|err| {
         format!(
             "failed to read {}: {err} (run scan-folder first)",
             path.display()

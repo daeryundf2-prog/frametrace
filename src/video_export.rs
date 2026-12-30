@@ -1109,7 +1109,7 @@ fn resolve_through_records(
     selector: &str,
     id_shaped: bool,
 ) -> Option<Result<PathBuf, String>> {
-    let text = crate::case_move::read_index(case_dir, "db/videos.jsonl").ok()?;
+    let text = read_to_string(&case_dir.join("db/videos.jsonl")).ok()?;
     let rows: Vec<serde_json::Value> = text
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -1129,7 +1129,7 @@ fn resolve_through_records(
             let matches: Vec<&serde_json::Value> = rows
                 .iter()
                 .filter(|row| {
-                    crate::case_move::names(row, "source_path", selector)
+                    field(row, "source_path").as_deref() == Some(selector)
                         || field(row, "relative_path").as_deref() == Some(selector)
                 })
                 .collect();

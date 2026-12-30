@@ -81,7 +81,6 @@ fn listed_name(image: &Path) -> String {
 /// The image files of a desk and what each one holds.
 struct Images {
     desk: Desk,
-    root: PathBuf,
     cards: [Card; 4],
     /// By the name an index gives the image.
     at: HashMap<String, usize>,
@@ -91,10 +90,8 @@ struct Images {
 
 impl Images {
     fn new(name: &str) -> Self {
-        let desk = Desk::new(name);
         Self {
-            root: desk.root.clone(),
-            desk,
+            desk: Desk::new(name),
             cards: cards(),
             at: HashMap::new(),
             indexed: Default::default(),
@@ -102,7 +99,7 @@ impl Images {
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.root.join(name)
+        self.desk.case.parent().unwrap().join(name)
     }
 
     /// Writes a card at `name`; an image that is there keeps its times, as
@@ -118,14 +115,6 @@ impl Images {
         }
         self.at.insert(listed_name(&path), card);
         path
-    }
-
-    /// Renames the folder of the case, or puts it into another one.
-    fn move_case(&mut self, name: &str) {
-        let to = self.root.join(name);
-        fs::create_dir_all(to.parent().unwrap()).unwrap();
-        fs::rename(&self.desk.case, &to).unwrap();
-        self.desk.case = to;
     }
 
     /// Unplugs a drive, or plugs it in again.
@@ -303,13 +292,13 @@ impl Dice {
 
 /// Images are inspected, indexed, read out, saved over, touched, unplugged
 /// and plugged in, in any order.
-fn shuffled(seeds: std::ops::Range<u64>, steps: usize, change_time: bool, moves: bool) {
+fn shuffled(seeds: std::ops::Range<u64>, steps: usize, change_time: bool) {
     let (reports, stated) = std::thread::scope(|scope| {
         let runs: Vec<_> = seeds
             .map(|seed| {
                 scope.spawn(move || {
                     NO_CHANGE_TIME.set(!change_time);
-                    one_order(seed, steps, change_time, moves)
+                    one_order(seed, steps, change_time)
                 })
             })
             .collect();
@@ -323,7 +312,7 @@ fn shuffled(seeds: std::ops::Range<u64>, steps: usize, change_time: bool, moves:
 }
 
 /// Answers how many reports were made and how many hashes they stated.
-fn one_order(seed: u64, steps: usize, every_page: bool, moves: bool) -> (usize, usize) {
+fn one_order(seed: u64, steps: usize, every_page: bool) -> (usize, usize) {
     const PLACES: [&str; 4] = [
         "drive/a.img",
         "drive/copy.img",
@@ -340,10 +329,6 @@ fn one_order(seed: u64, steps: usize, every_page: bool, moves: bool) -> (usize, 
     images.inspect(&images.path(PLACES[0])).unwrap();
     let mut story = String::new();
     for step in 0..steps {
-        if moves && step % 4 == 3 {
-            story.push_str(" move");
-            images.move_case(["사건 (1)", "보관/2026/사건", "case"][step / 4 % 3]);
-        }
         let place = PLACES[dice.roll(4)];
         let path = images.path(place);
         let act = dice.roll(14);
@@ -429,14 +414,14 @@ fn one_order(seed: u64, steps: usize, every_page: bool, moves: bool) -> (usize, 
 
 #[test]
 fn a_stated_hash_is_what_the_image_holds_whatever_happened_before() {
-    shuffled(1..15, 30, true, false);
+    shuffled(1..15, 30, true);
 }
 
 /// The same where the system does not show that an image was saved over:
 /// a report compares again.
 #[test]
 fn a_report_states_only_true_hashes_without_a_time_of_change() {
-    shuffled(101..106, 30, false, false);
+    shuffled(101..106, 30, false);
 }
 
 /// The second reading of a bad card saved over a local copy while the first
@@ -710,173 +695,4 @@ fn a_case_reached_by_another_name_keeps_its_hashes() {
             assert!(state["sha256"].is_string(), "{id} by {case:?}: {read_outs}");
         }
     }
-}
-
-/// The index and the log of the read-outs.
-fn recorded(case: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    [
-        "db/videos.jsonl",
-        "db/video_index.json",
-        "evidence/logs/tsk-audit.jsonl",
-    ]
-    .iter()
-    .map(|rel| (PathBuf::from(rel), fs::read(case.join(rel)).unwrap()))
-    .collect()
-}
-
-/// A card whose two recordings and deleted one were read out and confirmed.
-fn read_out_case(name: &str) -> Images {
-    let mut images = Images::new(name);
-    let image = images.put("card.img", 0);
-    images.inspect(&image).unwrap();
-    for row in images.rows() {
-        assert!(images.read(&row).unwrap());
-    }
-    let case = images.desk.case.clone();
-    scan_deleted_with(&case, None, Backend::Native).unwrap();
-    for row in crate::recovery_scan::viewer_candidates(&case) {
-        let preview = case.join(row["preview_path"].as_str().unwrap());
-        assert!(crate::recovery_scan::ensure_candidate(&case, &preview).unwrap());
-    }
-    settle(&case, false);
-    assert_eq!(images.check_pages("made"), 3);
-    images
-}
-
-#[test]
-fn a_moved_case_keeps_what_was_read_out() {
-    let mut images = read_out_case("moved");
-    let before = images.rows();
-    let logs = recorded(&images.desk.case);
-    for (name, unplugged) in [("이름 바꿈", false), ("다른 곳/2026 (2)/사건", true)] {
-        images.move_case(name);
-        let case = images.desk.case.clone();
-        // Nothing has to be read out of the image or compared again.
-        assert_eq!(
-            images.check_pages(name),
-            3,
-            "{:?}",
-            ReadOuts::load(&case).to_json()
-        );
-        for (row, old) in images.rows().iter().zip(&before) {
-            assert_eq!(row["id"], old["id"]);
-            let path = Path::new(row["source_path"].as_str().unwrap());
-            assert!(path.starts_with(&case) && path.is_file(), "{row}");
-            let selector = row["id"].as_str().unwrap();
-            let found = crate::video_export::resolve_video_source(&case, selector);
-            assert_eq!(found.as_deref(), Ok(path));
-        }
-        if unplugged {
-            fs::rename(images.path("card.img"), images.path("away.img")).unwrap();
-            for row in images.rows() {
-                assert!(images.read(&row).unwrap(), "{row}");
-            }
-            fs::rename(images.path("away.img"), images.path("card.img")).unwrap();
-        }
-        assert_eq!(recorded(&case), logs, "opening rewrites no record");
-    }
-    // Indexed again at the new place: the same records.
-    images.inspect(&images.path("card.img")).unwrap();
-    let ids = |rows: &[serde_json::Value]| -> Vec<_> {
-        rows.iter().map(|row| row["id"].clone()).collect()
-    };
-    assert_eq!(ids(&images.rows()), ids(&before));
-    assert_eq!(images.report("moved"), 3);
-}
-
-/// A raw image made of an E01 set lies in the case and moves with it.
-#[test]
-fn an_image_in_the_case_moves_with_it() {
-    let mut images = Images::new("moved-image");
-    let image = images.put("case/evidence/images/card.raw", 0);
-    images.inspect(&image).unwrap();
-    let row = images.row(NAMES[0]);
-    let (id, hash) = (row["id"].as_str().unwrap(), images.cards[0].hash(NAMES[0]));
-    images.read(&row).unwrap();
-    settle(&images.desk.case, false);
-    images.move_case("옮긴 사건");
-    let case = images.desk.case.clone();
-    assert_eq!(ReadOuts::load(&case).sha256(id), Some(&*hash));
-    // Compared with it there, not only remembered.
-    let file = PathBuf::from(images.row(NAMES[0])["source_path"].as_str().unwrap());
-    let own = fs::read(&file).unwrap();
-    fs::write(&file, twin(&own)).unwrap();
-    settle(&case, true);
-    assert_eq!(ReadOuts::load(&case).sha256(id), None);
-    fs::write(&file, own).unwrap();
-    settle(&case, true);
-    assert_eq!(ReadOuts::load(&case).sha256(id), Some(&*hash));
-}
-
-#[test]
-fn a_file_missing_or_exchanged_in_a_moved_case_is_said_so() {
-    let mut images = read_out_case("moved-lost");
-    images.move_case("옮긴 사건");
-    let case = images.desk.case.clone();
-    let rows = images.rows();
-    let file = |at: usize| PathBuf::from(rows[at]["source_path"].as_str().unwrap());
-    fs::remove_file(file(0)).unwrap();
-    // The same size, one byte exchanged.
-    fs::write(file(1), twin(&fs::read(file(1)).unwrap())).unwrap();
-    fs::remove_file(images.path("card.img")).unwrap();
-    assert_eq!(images.check_pages("lost and exchanged"), 0);
-    let read_outs = ReadOuts::load(&case).to_json();
-    let why = |at: usize| read_outs[rows[at]["id"].as_str().unwrap()]["unconfirmed"].clone();
-    // The other file is not opened for the record.
-    for at in [0, 1] {
-        assert_eq!(why(at), "꺼낸 파일이 없음");
-        let id = rows[at]["id"].as_str().unwrap();
-        assert!(crate::video_export::resolve_video_source(&case, id).is_err());
-    }
-    let checks = crate::anomaly::scan_case(&case, true).unwrap().checks;
-    let status = |at: usize| {
-        let check = checks.iter().find(|check| rows[at]["id"] == check.id);
-        check.unwrap().status.to_string()
-    };
-    assert_ne!(status(0), "match");
-    assert_ne!(status(1), "match");
-    handlers::make_report(&case, false, false, None).unwrap();
-    let report = fs::read_to_string(case.join("reports").join("case-report.html")).unwrap();
-    assert!(report.contains("영상 1개는 기록된 자리의 파일이 없거나 다르고"));
-}
-
-/// The folder was copied, and the first one worked on: each case has its own
-/// files.
-#[test]
-fn a_copied_case_does_not_read_the_files_of_the_first() {
-    let mut images = read_out_case("copied");
-    let first = images.desk.case.clone();
-    images.move_case("사본");
-    let copy = images.desk.case.clone();
-    // Something else is where the case was.
-    let row = images.row(NAMES[0]);
-    let own = PathBuf::from(row["source_path"].as_str().unwrap());
-    let there = first.join(own.strip_prefix(&copy).unwrap());
-    fs::create_dir_all(there.parent().unwrap()).unwrap();
-    fs::write(&there, b"of another case").unwrap();
-    assert!(own.starts_with(&copy), "{row}");
-    assert_eq!(images.check_pages("copied"), 3);
-    fs::remove_file(&own).unwrap();
-    assert_eq!(images.check_pages("copied and lost"), 2);
-}
-
-/// A folder that leads out of the case is not followed for a moved record.
-#[cfg(unix)]
-#[test]
-fn a_moved_case_opens_nothing_outside_itself() {
-    let mut images = read_out_case("moved-out");
-    let extracted = Path::new("artifacts").join("extracted");
-    images.move_case("옮김");
-    let case = images.desk.case.clone();
-    let outside = images.path("outside");
-    fs::rename(case.join(&extracted), &outside).unwrap();
-    std::os::unix::fs::symlink(&outside, case.join(&extracted)).unwrap();
-    let id = images.rows()[0]["id"].as_str().unwrap().to_owned();
-    assert!(crate::video_export::resolve_video_source(&case, &id).is_err());
-    assert_eq!(images.check_pages("led out"), 1);
-}
-
-#[test]
-fn a_stated_hash_is_what_the_image_holds_wherever_the_case_is() {
-    shuffled(301..309, 30, true, true);
 }

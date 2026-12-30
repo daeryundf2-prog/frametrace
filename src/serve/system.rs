@@ -668,6 +668,7 @@ pub(crate) fn api_status(state: &SharedState) -> String {
         })
     });
     body["progress"] = progress;
+    body["moved_files"] = super::moved::progress();
     body["enrichment"] = enrichment.unwrap_or(serde_json::Value::Null);
     body["index_generation"] = index_generation.into();
     // Marks accepted while a hash/make-review step held the case DB;
