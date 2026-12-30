@@ -494,6 +494,7 @@ function hookHostEvents() {
 }
 
 let prevCaseDir = null, prevPhaseKey = "";
+let movedNotices = 0;
 function applyStatus(st) {
   hookHostEvents();
   const S = storeState();
@@ -550,6 +551,9 @@ function applyStatus(st) {
     moved.hidden = !st.moved_files;
     moved.textContent = st.moved_files ? `옮긴 파일 확인 중 ${st.moved_files.done}/${st.moved_files.total}` : "";
   }
+  const notices = Number(st.moved_notice?.count) || 0;
+  if (notices > movedNotices) toast(st.moved_notice.text, st.moved_notice.refused ? "err" : "warn");
+  movedNotices = notices;
 
   // ---- plain-DOM pieces that follow the status ----
   const partial = st.phase === "review-partial";

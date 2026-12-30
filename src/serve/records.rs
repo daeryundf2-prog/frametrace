@@ -900,11 +900,16 @@ fn records_meta(
         }),
     );
     let ReviewMedia {
-        fls_entries,
+        mut fls_entries,
         thumbs,
         proxies,
         proxy_paths,
     } = load_media();
+    fls_entries.extend(
+        super::moved::carved_warnings(case_dir, &carve_log)
+            .into_iter()
+            .map(|message| serde_json::json!({"kind": "recovery-warning", "message": message})),
+    );
     let body = serde_json::json!({
         "ok": true,
         "caseBinding":binding,

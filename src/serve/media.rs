@@ -1537,21 +1537,28 @@ pub(super) fn moved_source(
     state: &SharedState,
     case_dir: &Path,
     id: &str,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let recorded = if id.starts_with("vid_") {
-        let index = super::records::cached_index(state, case_dir).ok()?;
-        let row = index["videos"]
-            .as_array()?
-            .iter()
-            .find(|row| row["id"] == id)?;
-        row["source_path"].as_str()?.to_owned()
+        super::records::cached_index(state, case_dir)
+            .ok()
+            .and_then(|index| {
+                let row = index["videos"]
+                    .as_array()?
+                    .iter()
+                    .find(|row| row["id"] == id)?;
+                row["source_path"].as_str().map(str::to_owned)
+            })
     } else {
-        body_value(&request.body, "path")?
+        body_value(&request.body, "path")
     };
     let roots = state_lock(state).media_roots.clone();
-    super::http::reject_remote_path(&recorded, &roots).ok()?;
-    let now = super::moved::to_show(case_dir, Path::new(&recorded))?;
-    now.to_str().map(str::to_owned)
+    let Some(recorded) =
+        recorded.filter(|path| super::http::reject_remote_path(path, &roots).is_ok())
+    else {
+        return Ok(None);
+    };
+    let moved = super::moved::to_play(case_dir, Path::new(&recorded))?;
+    Ok(moved.map(|path| path.to_string_lossy().into_owned()))
 }
 
 /// `POST /api/proxy`: return (or lazily generate via `make-proxy`) the
@@ -1574,8 +1581,11 @@ pub(crate) fn api_proxy(request: &Request, state: &SharedState) -> String {
     if id.trim().is_empty() {
         return "{\"ok\":false,\"error\":\"증거 id가 비어 있습니다.\"}".to_string();
     }
-    let selector = match moved_source(request, state, &case_dir, &id)
-        .map_or_else(|| playable_selector(request, state, &case_dir, &id), Ok)
+    let moved = match moved_source(request, state, &case_dir, &id) {
+        Ok(moved) => moved,
+        Err(err) => return api_err(&err),
+    };
+    let selector = match moved.map_or_else(|| playable_selector(request, state, &case_dir, &id), Ok)
     {
         Ok(selector) => selector,
         Err(MediaRefusal::Outside) => {

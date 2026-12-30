@@ -11,11 +11,18 @@
 //!   read-out or a carve, which are only ever written into the case;
 //! - the same place in the case, from `artifacts` on, holds a file, without
 //!   a link leading out of the case;
-//! - that file has the SHA-256 of the entry, read when it is asked for.
+//! - that file has the SHA-256 of the entry, read when it is asked for, and
+//!   no index row of that path has another one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+const CHANGED: &str =
+    "지금 케이스 폴더의 파일이 기록된 해시와 다름 — 바뀐 파일일 수 있음. 보여 주지 않음";
+const MOVED: &str = "케이스 폴더를 옮긴 것으로 보임. 지금 폴더에 이름과 크기가 같은 파일이 있어, 재생할 때 기록된 해시와 같은지 확인하고 같을 때만 보여 줌";
+const INDEX: &str = "db/videos.jsonl";
 
 /// What the case wrote at a path: SHA-256 and size.
 struct Written {
@@ -23,10 +30,19 @@ struct Written {
     size: Option<u64>,
 }
 
+/// What is at the place in the case where a file seems to be now.
+enum Now<'a> {
+    Same(PathBuf, &'a Written),
+    /// Not the size, or not the hash the index has for the path.
+    Other,
+}
+
 /// By the path as recorded; the last entry of a path counts.
 pub(crate) struct Outputs {
     case: PathBuf,
     written: HashMap<String, Written>,
+    /// Paths for which the index has another hash.
+    differs: HashSet<String>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -70,26 +86,50 @@ impl Outputs {
                 }
             }
         }
-        Some(Self { case, written })
+        // Rows of one path should agree; a row that does not speaks of
+        // another file.
+        let (rows, _) = crate::scan::index_values(&case).ok()?;
+        let differs = rows
+            .iter()
+            .filter_map(|row| {
+                let path = row["source_path"].as_str()?;
+                let hash = row["sha256"].as_str().filter(|hash| !hash.is_empty())?;
+                let other = !hash.eq_ignore_ascii_case(&written.get(path)?.sha256);
+                other.then(|| path.to_owned())
+            })
+            .collect();
+        Some(Self {
+            case,
+            written,
+            differs,
+        })
     }
 
-    /// Where the file recorded at `path` seems to be now. Its content was
-    /// not looked at.
-    pub(crate) fn place(&self, path: &str) -> Option<PathBuf> {
-        Some(self.find(path)?.0)
+    /// What the page says of a file that is not where it was recorded. The
+    /// content of the one in the case was not looked at.
+    fn said_of(&self, path: &str) -> Option<&'static str> {
+        Some(match self.find(path)? {
+            Now::Same(..) => MOVED,
+            Now::Other => CHANGED,
+        })
     }
 
-    fn find(&self, path: &str) -> Option<(PathBuf, &Written)> {
+    fn find(&self, path: &str) -> Option<Now<'_>> {
         let written = self.written.get(path)?;
         if !is_gone(path) {
             return None;
         }
         let here = self.case.join(below_case(path)?).canonicalize().ok()?;
         let meta = here.metadata().ok()?;
-        (here.starts_with(&self.case)
-            && meta.is_file()
-            && written.size.is_none_or(|size| size == meta.len()))
-        .then_some((here, written))
+        if !here.starts_with(&self.case) || !meta.is_file() {
+            return None;
+        }
+        let size = written.size.is_none_or(|size| size == meta.len());
+        Some(if size && !self.differs.contains(path) {
+            Now::Same(here, written)
+        } else {
+            Now::Other
+        })
     }
 }
 
@@ -150,40 +190,103 @@ impl Drop for Checking {
     }
 }
 
+/// What the page is to say of a file that was asked for, as `(times, words,
+/// whether it was refused, when)`: the page looks whether the number grew. A
+/// player asks several times for one file.
+static NOTICE: Mutex<(u64, String, bool, Option<Instant>)> =
+    Mutex::new((0, String::new(), false, None));
+
+pub(crate) fn notice() -> serde_json::Value {
+    let notice = locked(&NOTICE);
+    match notice.0 {
+        0 => serde_json::Value::Null,
+        count => serde_json::json!({ "count": count, "text": notice.1, "refused": notice.2 }),
+    }
+}
+
+/// [`to_show`] for a player, and the page says what came of it: that a file
+/// was refused, or that a carved one is shown from another place, which its
+/// record has no line for.
+pub(crate) fn to_play(case: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
+    let shown = to_show(case, path);
+    let recorded = path.to_string_lossy();
+    let said = match &shown {
+        Err(why) => why.as_str(),
+        Ok(Some(_)) if is_carved(&recorded) => {
+            "기록된 자리에 파일이 없음 — 케이스 폴더를 옮긴 것으로 보임. 지금 폴더의 파일이 기록된 해시와 같은 것을 확인하고 보여 줌"
+        }
+        Ok(_) => return shown,
+    };
+    let name = recorded.rsplit(['/', '\\']).next().unwrap_or_default();
+    let text = format!("{name}: {said}");
+    let mut notice = locked(&NOTICE);
+    let again =
+        notice.1 == text && (notice.3).is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+    *notice = (
+        notice.0 + u64::from(!again),
+        text,
+        shown.is_err(),
+        Some(Instant::now()),
+    );
+    drop(notice);
+    shown
+}
+
+fn is_carved(path: &str) -> bool {
+    below_case(path).is_some_and(|below| below.starts_with("artifacts/carved"))
+}
+
 /// The file recorded at `path`, to be played or pictured from where it is
-/// now. The first time it is read in full; a player asks for many parts.
-pub(crate) fn to_show(case: &Path, path: &Path) -> Option<PathBuf> {
-    /// The file and its stamp when it was found to be the recorded one.
-    type Checked = Arc<Mutex<Option<(PathBuf, String)>>>;
+/// now; an error when the one there is not the recorded one. It is read in
+/// full the first time, as a player asks for many parts, but each time on a
+/// disk that may not show that a file was changed (exFAT has no time of
+/// change).
+pub(crate) fn to_show(case: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
+    /// The file, and the stamps of it and the index when it was found to be
+    /// the recorded one.
+    type Checked = Arc<Mutex<Option<(PathBuf, [Option<String>; 2])>>>;
     static CHECKED: LazyLock<Mutex<HashMap<(PathBuf, String), Checked>>> =
         LazyLock::new(Default::default);
-    let recorded = path.to_str()?;
+    let Some(recorded) = path.to_str() else {
+        return Ok(None);
+    };
     if path.starts_with(case) || !is_gone(recorded) || below_case(recorded).is_none() {
-        return None;
+        return Ok(None);
     }
-    let stamp = |file: &Path| Some(crate::card_volume::file_stamp(file)?.0);
+    let index = crate::audit::join_rel(case, INDEX);
+    let stamps = |file: &Path| {
+        let of = |path| crate::card_volume::file_stamp(path).map(|(stamp, _)| stamp);
+        [of(file), of(&index)]
+    };
     let key = (case.to_owned(), recorded.to_owned());
     let slot = locked(&CHECKED).entry(key).or_default().clone();
     // Who asks for the same file waits for the answer.
     let mut slot = locked(&slot);
     if let Some((file, seen)) = &*slot
-        && stamp(file).as_ref() == Some(seen)
+        && stamps(file) == *seen
     {
-        return Some(file.clone());
+        return Ok(Some(file.clone()));
     }
     *slot = None;
-    let outputs = Outputs::of(case)?;
-    let (file, written) = outputs.find(recorded)?;
-    let before = stamp(&file)?;
+    let outputs = Outputs::of(case);
+    let (file, written) = match outputs.as_ref().and_then(|all| all.find(recorded)) {
+        None => return Ok(None),
+        Some(Now::Other) => return Err(CHANGED.into()),
+        Some(Now::Same(file, written)) => (file, written),
+    };
+    let before = stamps(&file);
     let checking = Checking::start();
-    let digest = crate::audit::digest_file(&file).ok()?;
+    let digest = crate::audit::digest_file(&file)?;
     drop(checking);
-    if digest != written.sha256 || stamp(&file)? != before {
-        return None;
+    if digest != written.sha256 || stamps(&file) != before {
+        return Err(CHANGED.into());
     }
+    let shows_changes = crate::card_volume::file_stamp(&file).is_some_and(|(_, all)| all);
     let file = crate::util::strip_windows_extended_prefix(&file);
-    *slot = Some((file.clone(), before));
-    Some(file)
+    if shows_changes {
+        *slot = Some((file.clone(), before));
+    }
+    Ok(Some(file))
 }
 
 /// Says in the `read_outs` of the pages which of the files that are gone
@@ -193,11 +296,7 @@ pub(crate) fn explain(case: &Path, videos: &serde_json::Value, read_outs: &mut s
     let Some(states) = read_outs.as_object_mut() else {
         return;
     };
-    let mut gone = states
-        .iter()
-        .filter(|(_, state)| state["unconfirmed"] == GONE)
-        .peekable();
-    if gone.peek().is_none() {
+    if !states.values().any(|state| state["unconfirmed"] == GONE) {
         return;
     }
     let Some(outputs) = Outputs::of(case) else {
@@ -209,20 +308,46 @@ pub(crate) fn explain(case: &Path, videos: &serde_json::Value, read_outs: &mut s
         .flatten()
         .filter_map(|row| Some((row["id"].as_str()?, row["source_path"].as_str()?)))
         .collect();
-    let found: Vec<String> = gone
-        .filter(|(name, _)| {
-            let path = name.strip_prefix("path:");
-            let path = path.or_else(|| rows.get(name.as_str()).copied());
-            path.is_some_and(|path| outputs.place(path).is_some())
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
-    for name in found {
-        states[&name]["unconfirmed"] = format!(
-            "기록된 자리에 {GONE} — 케이스 폴더를 옮긴 것으로 보임. 지금 폴더에 이름과 크기가 같은 파일이 있어, 재생할 때 기록된 해시와 같은지 확인하고 같을 때만 보여 줌"
-        )
-        .into();
+    for (name, state) in states.iter_mut() {
+        let path = name.strip_prefix("path:");
+        let path = path.or_else(|| rows.get(name.as_str()).copied());
+        if state["unconfirmed"] == GONE
+            && let Some(said) = path.and_then(|path| outputs.said_of(path))
+        {
+            state["unconfirmed"] = format!("기록된 자리에 {GONE} — {said}").into();
+        }
     }
+}
+
+/// The same for carved files, whose records have no such line, as warnings of
+/// the case.
+pub(crate) fn carved_warnings(case: &Path, carved: &[serde_json::Value]) -> Vec<String> {
+    let mut gone = carved
+        .iter()
+        .filter_map(|entry| entry["output_path"].as_str())
+        .filter(|path| is_carved(path) && is_gone(path))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .peekable();
+    if gone.peek().is_none() {
+        return Vec::new();
+    }
+    let Some(outputs) = Outputs::of(case) else {
+        return Vec::new();
+    };
+    let (mut moved, mut changed) = (0, 0);
+    for path in gone {
+        match outputs.find(path) {
+            Some(Now::Same(..)) => moved += 1,
+            Some(Now::Other) => changed += 1,
+            None => {}
+        }
+    }
+    [(moved, MOVED), (changed, CHANGED)]
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, said)| format!("카빙한 파일 {count}개가 기록된 자리에 없음 — {said}"))
+        .collect()
 }
 
 #[cfg(test)]

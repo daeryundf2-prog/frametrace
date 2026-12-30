@@ -289,6 +289,8 @@ fn a_preview_of_a_moved_file_is_made_from_where_it_is() {
             nonce_header: None,
         };
         media::moved_source(&request, &server.state, &server.case, id)
+            .ok()
+            .flatten()
     };
     let here = crate::audit::join_rel(&server.case, CLIP);
     let here = crate::audit::path_string(&here);
@@ -301,4 +303,90 @@ fn a_preview_of_a_moved_file_is_made_from_where_it_is() {
     assert_eq!(source("inode:0:5", "/etc/hosts"), None);
     std::fs::write(here, "exchanged").unwrap();
     assert_eq!(source("vid_000001", ""), None);
+}
+
+fn shown(case: &Path, path: &Path) -> Option<PathBuf> {
+    moved::to_show(case, path).ok().flatten()
+}
+
+/// Reported: on exFAT a file that was exchanged after it had been checked,
+/// with its time set back, was shown.
+#[test]
+fn where_a_change_may_not_show_the_file_is_read_each_time() {
+    crate::card_volume::tests::NO_CHANGE_TIME.set(true);
+    let (server, clip) = Server::new("exfat");
+    let here = crate::audit::join_rel(&server.case, CLIP);
+    assert!(shown(&server.case, &clip).is_some());
+    let time = std::fs::metadata(&here).unwrap().modified().unwrap();
+    std::fs::write(&here, "read OUT").unwrap();
+    let file = std::fs::File::options().write(true).open(&here).unwrap();
+    file.set_modified(time).unwrap();
+    assert_eq!(shown(&server.case, &clip), None);
+}
+
+/// Reported: a record of another hash showed the file the lane has for its
+/// path.
+#[test]
+fn the_hash_of_the_index_row_counts_as_well() {
+    let (server, clip) = Server::new("row");
+    assert!(server.shows(&clip).is_some());
+    let index = |sha256: &str| {
+        let row = serde_json::json!({"id": "vid_000001", "source_path": clip, "sha256": sha256});
+        write(&server.case, "db/videos.jsonl", &format!("{row}\n"));
+    };
+    index(&sha("another"));
+    assert_eq!(server.shows(&clip), None);
+    index(&sha("read out").to_uppercase());
+    assert!(server.shows(&clip).is_some());
+}
+
+/// Reported: "media not found" was all that was said of an exchanged file.
+#[test]
+fn a_file_that_may_have_been_changed_is_called_so() {
+    let (server, clip) = Server::new("changed");
+    let here = crate::audit::join_rel(&server.case, CLIP);
+    for other in ["read OUT", "longer than it was"] {
+        std::fs::write(&here, other).unwrap();
+        let (code, body) = server.get(clip.to_str().unwrap(), "");
+        assert_eq!(code, "409", "{body}");
+        assert!(body.contains("바뀐 파일일 수 있음"), "{body}");
+        assert!(!body.contains(other));
+        let status: serde_json::Value =
+            serde_json::from_str(&system::api_status(&server.state)).unwrap();
+        assert!(status["moved_notice"]["count"].as_u64() >= Some(1));
+    }
+    assert!(server.said().contains("바뀐 파일일 수 있음"));
+    // One that is only gone is not called changed.
+    std::fs::remove_file(&here).unwrap();
+    assert_eq!(server.get(clip.to_str().unwrap(), "").0, "404");
+}
+
+/// Reported: a carved file was shown from its new place without a word.
+#[test]
+fn a_carved_file_is_said_to_have_moved_as_well() {
+    let (server, _) = Server::new("carved");
+    let old = server.root.join("case/artifacts/carved/a.avi");
+    write(&server.case, "artifacts/carved/a.avi", "carved");
+    let entry = serde_json::json!({"event": "carve-file", "id": "carve_1", "output_path": old, "size_bytes": 6, "sha256": sha("carved"), "validation_note": "as logged"});
+    log(&server.case, "artifacts/carved/carve-log.jsonl", entry);
+    let warned = || {
+        let meta: serde_json::Value =
+            serde_json::from_str(&records::api_records_meta(&server.state)).unwrap();
+        assert_eq!(meta["carveLog"][0]["validation_note"], "as logged");
+        let entries = meta["flsEntries"].as_array().unwrap().clone();
+        entries
+            .iter()
+            .filter(|entry| entry["kind"] == "recovery-warning")
+            .map(|entry| entry["message"].as_str().unwrap().to_owned())
+            .find(|message| message.contains("카빙한 파일 1개"))
+    };
+    assert!(warned().unwrap().contains("케이스 폴더를 옮긴 것으로 보임"));
+    assert_eq!(server.shows(&old).as_deref(), Some("carved"));
+    assert!(moved::notice()["count"].as_u64() >= Some(1));
+    write(&server.case, "artifacts/carved/a.avi", "carved, longer");
+    assert!(warned().unwrap().contains("바뀐 파일일 수 있음"));
+    // Where it was recorded, nothing is said.
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, "carved").unwrap();
+    assert_eq!(warned(), None);
 }

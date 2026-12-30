@@ -2325,11 +2325,16 @@ pub(crate) fn serve_media(
     // listed files of the bound case qualify ??never an arbitrary path).
     let case_dir = state_lock(state).case_dir.clone();
     // A download hands out evidence: only from where the record says.
-    let candidate = case_dir
-        .as_deref()
-        .filter(|_| query_value(&request.query, "download").is_none())
-        .and_then(|case_dir| super::moved::to_show(case_dir, &candidate))
-        .unwrap_or(candidate);
+    let moved = match case_dir.as_deref() {
+        Some(case_dir) if query_value(&request.query, "download").is_none() => {
+            super::moved::to_play(case_dir, &candidate)
+        }
+        _ => Ok(None),
+    };
+    let candidate = match moved {
+        Ok(moved) => moved.unwrap_or(candidate),
+        Err(err) => return write_simple(stream, 409, err.as_bytes()),
+    };
     if let Some(case_dir) = case_dir.as_deref() {
         let read_out = !candidate.is_file();
         match crate::lazy_extract::ensure_materialized(case_dir, &candidate) {
@@ -2471,9 +2476,10 @@ pub(crate) fn serve_thumb(
         }
         busy.insert(candidate.clone());
     }
-    let source = super::moved::to_show(&case_dir, &candidate);
-    let source = source.as_ref().unwrap_or(&candidate);
-    let made = make_thumb(&case_dir, &roots, source, &thumb);
+    let made = super::moved::to_show(&case_dir, &candidate).and_then(|moved| {
+        let source = moved.as_ref().unwrap_or(&candidate);
+        make_thumb(&case_dir, &roots, source, &thumb)
+    });
     lock.lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .remove(&candidate);
