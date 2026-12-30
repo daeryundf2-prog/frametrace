@@ -1628,33 +1628,55 @@ pub mod generated_pages {
 
     /// The per-user page key; created (0600) on first use when `create`.
     fn key(create: bool) -> Option<Vec<u8>> {
-        let path = key_path()?;
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        key_at(&key_path()?, create)
+    }
+
+    fn key_at(path: &Path, create: bool) -> Option<Vec<u8>> {
+        if let Ok(text) = std::fs::read_to_string(path) {
             return parse_hex32(&text);
         }
         if !create {
             return None;
         }
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).ok()?;
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // create_new: two writers racing on the first use agree on whichever
-        // key landed first instead of overwriting each other.
-        let created = std::fs::OpenOptions::new()
+        let folder = path.parent()?;
+        let _ = std::fs::create_dir_all(folder);
+        // One at a time makes the key, and gives it its name when all of it
+        // is written: whoever finds a key finds the whole one. The system
+        // lets go of the lock when a process ends. Where it takes no lock,
+        // two may still meet; then the key that is there last counts.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
             .write(true)
-            .create_new(true)
-            .open(&path)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, hex.as_bytes()));
-        #[cfg(unix)]
-        if created.is_ok() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            .open(path.with_extension("key.lock"))
+            .ok()?;
+        let _ = fs2::FileExt::lock_exclusive(&lock);
+        if !path.exists() {
+            let part = path.with_extension(format!("key.{}.part", std::process::id()));
+            if write_new_key(&part)
+                .and_then(|()| std::fs::rename(&part, path))
+                .is_err()
+            {
+                let _ = std::fs::remove_file(&part);
+            }
         }
-        let _ = created;
-        parse_hex32(&std::fs::read_to_string(&path).ok()?)
+        parse_hex32(&std::fs::read_to_string(path).ok()?)
+    }
+
+    fn write_new_key(part: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        // Left by a process that was ended while it wrote.
+        let _ = std::fs::remove_file(part);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(part)?;
+        file.write_all(hex.as_bytes())?;
+        file.sync_all()
     }
 
     fn mac(key: &[u8], hashes: &[String]) -> String {
@@ -1783,6 +1805,41 @@ pub mod generated_pages {
         super::write_text_atomic(&case_dir.join(MANIFEST_REL), &format!("{body}\n"))
             .map_err(|err| format!("생성 페이지 목록 저장 실패: {err}"))?;
         Ok(recorded)
+    }
+
+    /// Reported: one that came while another wrote the first key read an
+    /// empty file and had none.
+    #[test]
+    fn everyone_who_makes_the_first_key_at_once_gets_the_same() {
+        let dir = std::env::temp_dir().join(format!("ft-first-key-{}", std::process::id()));
+        for round in 0..40 {
+            let path = dir.join(round.to_string()).join("generated-pages.key");
+            let start = std::sync::Barrier::new(16);
+            let keys: Vec<_> = std::thread::scope(|scope| {
+                let one = || {
+                    start.wait();
+                    key_at(&path, true)
+                };
+                let all: Vec<_> = (0..16).map(|_| scope.spawn(one)).collect();
+                all.into_iter().map(|one| one.join().unwrap()).collect()
+            });
+            assert!(keys[0].is_some(), "round {round}");
+            assert!(keys.iter().all(|key| *key == keys[0]), "round {round}");
+            assert_eq!(key_at(&path, false), keys[0]);
+            let parts = std::fs::read_dir(path.parent().unwrap()).unwrap();
+            let parts = parts.filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().ends_with(".part")
+            });
+            assert_eq!(parts.count(), 0);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// CSP `script-src` sources for a verified page: `'self'` plus the

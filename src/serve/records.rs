@@ -784,7 +784,9 @@ fn records_meta(
             scan.insert("videos".to_string(), serde_json::Value::Array(Vec::new()));
             // The pages of rows are cached by the index alone.
             let read_outs = crate::read_out::ReadOuts::load(case_dir);
-            scan.insert("read_outs".to_string(), read_outs.to_json());
+            let mut read_outs = read_outs.to_json();
+            super::moved::explain(case_dir, &map["videos"], &mut read_outs);
+            scan.insert("read_outs".to_string(), read_outs);
             serde_json::Value::Object(scan)
         }
         Some(other) => other.clone(),
@@ -898,11 +900,16 @@ fn records_meta(
         }),
     );
     let ReviewMedia {
-        fls_entries,
+        mut fls_entries,
         thumbs,
         proxies,
         proxy_paths,
     } = load_media();
+    fls_entries.extend(
+        super::moved::carved_warnings(case_dir, &carve_log)
+            .into_iter()
+            .map(|message| serde_json::json!({"kind": "recovery-warning", "message": message})),
+    );
     let body = serde_json::json!({
         "ok": true,
         "caseBinding":binding,

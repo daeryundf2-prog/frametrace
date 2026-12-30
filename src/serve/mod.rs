@@ -29,6 +29,7 @@ pub(crate) use http::file_identity;
 mod jobs;
 mod marks;
 mod media;
+mod moved;
 mod proc;
 mod recent;
 mod records;
