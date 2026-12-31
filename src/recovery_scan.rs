@@ -238,6 +238,9 @@ pub struct ScanSummary {
     pub deleted_entries: usize,
     pub intact: usize,
     pub partial: usize,
+    /// Of the partial ones, those that only lack what lies behind the end of
+    /// the image.
+    pub cut: usize,
     pub overwritten: usize,
     pub unknown: usize,
     pub unallocated_bytes: u64,
@@ -253,6 +256,17 @@ pub struct ScanSummary {
     pub candidates_path: PathBuf,
     /// [`Backend::label`] of the reader that produced the scan.
     pub backend: String,
+}
+
+impl ScanSummary {
+    /// The files cut off by the end of the image, to follow the other counts;
+    /// empty when there are none.
+    pub fn cut_count(&self) -> String {
+        match self.cut {
+            0 => String::new(),
+            cut => format!(", 이미지가 여기서 끝나 일부를 읽을 수 없음 {cut}"),
+        }
+    }
 }
 
 /// Which reader a scan uses.
@@ -1831,6 +1845,9 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             "partial" => summary.partial += 1,
             "overwritten" => summary.overwritten += 1,
             _ => summary.unknown += 1,
+        }
+        if grade == "partial" && overwritten == 0 && layout.beyond_image_units > 0 {
+            summary.cut += 1;
         }
         // The first surviving run may start in the middle of an exFAT file.
         // Keep sniffed footage, but don't test it as the original header.
