@@ -1020,6 +1020,17 @@ impl AvccProbe {
     }
 }
 
+fn media_timescale(data: &[u8], mdia: (usize, usize)) -> Option<u32> {
+    let (start, end) = child(data, mdia, b"mdhd")?;
+    let mdhd = &data[start..end];
+    let offset = match mdhd.first()? {
+        0 => 12,
+        1 => 20,
+        _ => return None,
+    };
+    be32(mdhd, offset)
+}
+
 /// The first video track's configuration from the moov in `data`.
 fn video_config(data: &[u8]) -> Option<VideoConfig> {
     let moov = boxes(data, 0, data.len())
@@ -1039,13 +1050,7 @@ fn video_config(data: &[u8]) -> Option<VideoConfig> {
         if data.get(hdlr.0 + 8..hdlr.0 + 12) != Some(b"vide") {
             continue;
         }
-        let timescale = child(data, mdia, b"mdhd").and_then(|mdhd| {
-            if data.get(mdhd.0) == Some(&1) {
-                be32(data, mdhd.0 + 20)
-            } else {
-                be32(data, mdhd.0 + 12)
-            }
-        });
+        let timescale = media_timescale(data, mdia);
         let stbl = child(data, mdia, b"minf").and_then(|minf| child(data, minf, b"stbl"))?;
         let rate = sample_rate(data, stbl, timescale);
         let fps = rate.unwrap_or(30.0);
@@ -2139,6 +2144,24 @@ mod tests {
         assert_eq!(mdat_ranges(data), [(8, 12), (28, 32)]);
         let unsized_box = b"\0\0\0\x08mdat\0\0\0\x02\x65\x88";
         assert_eq!(mdat_ranges(unsized_box), [(8, unsized_box.len())]);
+    }
+
+    #[test]
+    fn truncated_media_clock_does_not_read_the_next_box_size() {
+        for (version, offset) in [(0, 12), (1, 20)] {
+            let mut data = vec![0; 8 + offset];
+            data[..4].copy_from_slice(&((8 + offset) as u32).to_be_bytes());
+            data[4..8].copy_from_slice(b"mdhd");
+            data[8] = version;
+            data.extend_from_slice(b"\0\0\0\x0cfreeABCD");
+            assert_eq!(media_timescale(&data, (0, data.len())), None);
+            data.truncate(8 + offset);
+            data.extend_from_slice(&90_000u32.to_be_bytes());
+            data[..4].copy_from_slice(&((12 + offset) as u32).to_be_bytes());
+            assert_eq!(media_timescale(&data, (0, data.len())), Some(90_000));
+            data[8] = 255;
+            assert_eq!(media_timescale(&data, (0, data.len())), None);
+        }
     }
 
     #[test]
