@@ -420,7 +420,7 @@ pub(super) fn emit_mp4_gapfills(
     }
     if emitted > 0 {
         warnings.push(format!(
-            "{}: emitted {} bifragment join hypothes{} (unverified candidates)",
+            "{}: found {} bifragment join hypothes{} (unverified candidates)",
             artifact.id,
             emitted,
             if emitted == 1 { "is" } else { "es" }
