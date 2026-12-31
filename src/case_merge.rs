@@ -193,7 +193,8 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 source_dir.display()
             ));
         }
-        let source_lines = read_index_lines(&source_root, true)?;
+        let source_lines = checked_index_lines(&source_root, true)
+            .map_err(|e| format!("source {}: {e}", source_dir.display()))?;
         // Read annotations up front too: an unreadable source database must
         // fail the merge before anything is written, never drop its marks.
         let annotations = load_source_annotations(&source_root)?;
@@ -515,21 +516,35 @@ fn read_index_lines(case_dir: &Path, required: bool) -> Result<Vec<String>, Stri
 }
 
 pub(crate) fn load_target_lines(case_dir: &Path) -> Result<Vec<String>, String> {
-    let target_lines = read_index_lines(case_dir, false)?;
+    checked_index_lines(case_dir, false)
+}
+
+fn checked_index_lines(case_dir: &Path, source: bool) -> Result<Vec<String>, String> {
+    let role = if source { "source" } else { "target" };
+    let jsonl = read_index_lines(case_dir, source)?;
     let stored_lines = crate::case_db::load_video_record_lines(case_dir)?;
     let mut records_by_path = HashMap::new();
     let mut paths_by_id = HashMap::new();
     let mut lines = Vec::new();
     // Older scanners published history to JSONL, then rewrote the SQLite
     // row without it. Prefer the full row only for that exact difference.
-    let stored_count = stored_lines.len();
-    for (index, line) in stored_lines.into_iter().chain(target_lines).enumerate() {
+    // Preserve source file order for renumbering. A target can be rebuilt
+    // from SQLite; a source must account for every stored id in its JSONL.
+    let (first, second) = if source {
+        (jsonl, stored_lines)
+    } else {
+        (stored_lines, jsonl)
+    };
+    let boundary = first.len();
+    for (index, line) in first.into_iter().chain(second).enumerate() {
         let value: serde_json::Value = serde_json::from_str(&line)
-            .map_err(|err| format!("invalid target index record: {err}"))?;
+            .map_err(|err| format!("invalid {role} index record: {err}"))?;
         let id = string_field(&value, "id");
         let path = string_field(&value, "source_path");
         if id.is_empty() || path.is_empty() {
-            return Err("merge refuses target records without id/source_path".into());
+            return Err(format!(
+                "merge refuses {role} records without id/source_path"
+            ));
         }
         // R5-P3: records are told apart by their lossless file identity.
         let key = crate::model::record_path_key(&value);
@@ -537,37 +552,49 @@ pub(crate) fn load_target_lines(case_dir: &Path) -> Result<Vec<String>, String> 
             && prior != key
         {
             return Err(format!(
-                "merge refuses conflicting target id {id}; repair stores and marks first"
+                "merge refuses conflicting {role} id {id}; repair stores and marks first"
             ));
         }
         if let Some((prior, position)) = records_by_path.get(&key) {
             if string_field(prior, "id") != id {
                 return Err(format!(
-                    "merge refuses conflicting target path {path}; repair stores and marks first"
+                    "merge refuses conflicting {role} path {path} for {id}; repair stores and marks first"
                 ));
             }
             if prior != &value {
-                if index >= stored_count
-                    && *position < stored_count
-                    && prior.get("previous_versions").is_none()
-                    && value["previous_versions"]
+                let (stored, published) = if source {
+                    (&value, prior)
+                } else {
+                    (prior, &value)
+                };
+                if index >= boundary
+                    && *position < boundary
+                    && stored.get("previous_versions").is_none()
+                    && published["previous_versions"]
                         .as_array()
                         .is_some_and(|items| !items.is_empty())
                 {
-                    let mut current = value.clone();
+                    let mut current = published.clone();
                     current.as_object_mut().unwrap().remove("previous_versions");
-                    if &current == prior {
-                        lines[*position] = line;
-                        let pos = *position;
-                        records_by_path.insert(key, (value, pos));
+                    if &current == stored {
+                        if !source {
+                            lines[*position] = line;
+                            let pos = *position;
+                            records_by_path.insert(key, (value, pos));
+                        }
                         continue;
                     }
                 }
                 return Err(format!(
-                    "merge refuses conflicting target record {id} at {path}; repair stores first"
+                    "merge refuses conflicting {role} record {id} at {path}; repair stores first"
                 ));
             }
         } else {
+            if source && index >= boundary {
+                return Err(format!(
+                    "source SQLite record {id} missing from videos.jsonl"
+                ));
+            }
             records_by_path.insert(key, (value, lines.len()));
             lines.push(line);
         }
@@ -1253,6 +1280,39 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_source_never_moves_annotations() {
+        let a = row("vid_000001", "/a.mp4", 3, Some("aa"));
+        let b = row("vid_000001", "/b.mp4", 3, Some("bb"));
+        let mut accepted = Vec::new();
+        for (name, jsonl) in [
+            ("different-path", b.clone()),
+            ("duplicate-id", format!("{a}{b}")),
+            ("empty", String::new()),
+            ("different-hash", row("vid_000001", "/a.mp4", 3, Some("bb"))),
+        ] {
+            let target = temp_case("ambiguous-t", None);
+            let source = temp_case("ambiguous-s", Some(&jsonl));
+            let parsed = serde_json::from_str(&a).unwrap();
+            upsert_indexed_rows(&source, &[row_from_value(&parsed, a.trim())], 1).unwrap();
+            annotate(&source, "vid_000001", "important", Some("a"), None, &[]);
+            let before = snapshot(&target);
+            match merge_cases(&target, std::slice::from_ref(&source)) {
+                Ok(_) => accepted.push(name),
+                Err(err) => {
+                    assert!(
+                        err.contains("source") && err.contains("vid_000001"),
+                        "{err}"
+                    );
+                    assert_eq!(snapshot(&target), before);
+                }
+            }
+            fs::remove_dir_all(source).unwrap();
+            fs::remove_dir_all(target).unwrap();
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
     fn conflicting_target_records_leave_everything_unchanged() {
         for field in ["sha256", "source_profile"] {
             let original = row("vid_000007", "/ev/shared.mp4", 10, Some("aa"));
@@ -1313,6 +1373,7 @@ mod tests {
         upsert_indexed_rows(&target, &[row_from_value(&current, &original)], 1).unwrap();
         let lines = super::load_target_lines(&target).unwrap();
         assert_eq!(lines, vec![full.to_string()]);
+        assert_eq!(checked_index_lines(&target, true).unwrap(), lines);
         fs::remove_dir_all(target).unwrap();
     }
 
