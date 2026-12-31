@@ -1,5 +1,38 @@
 # FrameTrace
 
+블랙박스·CCTV 영상이 든 메모리카드나 폴더를 훑어 목록을 만들고, 영상을 보며 메모와 구간을 남기고, 보고서와 사본 묶음을 만드는 프로그램입니다. 인터넷 없이 이 PC에서만 돌고, 원본은 읽기만 합니다.
+
+## 처음 쓰는 분께
+
+`frametrace-app.exe`를 두 번 누르거나 `frametrace.exe`를 아무 말 없이 실행하면 화면이 열립니다. FFmpeg가 없으면 첫 화면의 설치 단추나 `frametrace tools install ffmpeg`로 먼저 설치하십시오.
+
+1. **카드 넣기** — 첫 화면에 카드나 폴더를 끌어다 놓고 [분석 시작]을 누릅니다. 결과가 담기는 폴더를 '케이스'라고 부릅니다. 원본과 다른 드라이브에 두십시오.
+2. **결과 불러오기** — 목록은 바로 나오고 확인은 뒤에서 이어집니다. 위쪽에 '보강 완료'가 나오면 [화면에 불러오기]를 누릅니다. 썸네일과 확인 결과가 채워집니다.
+3. **메모와 구간** — 영상을 고르고 `m`으로 메모를, `i`와 `o`로 구간의 시작과 끝을 남깁니다. `1` 판독 완료, `2` 중요, `3` 검증 대기를 누르면 표시하고 다음 영상으로 넘어가므로 메모를 먼저 쓰십시오. 저장은 저절로 됩니다.
+4. **구간 꺼내기** — [구간 내보내기]를 누르면 케이스의 `artifacts/clips`에 MP4가 생깁니다.
+5. **의뢰인용 요약** — [결과물]의 [의뢰인용 요약 만들기]에서 사고 시각을 넣으면 그 무렵 녹화가 남았는지를 쉬운 말로 적은 한 장이 `exports`에 생깁니다.
+6. **두 케이스 합치기** — [결과물] ▸ 고급에 다른 케이스 폴더를 적고 [케이스 합치기]를 누릅니다. 다른 케이스와 원본은 바뀌지 않습니다. 저장 위치가 같은데 내용이 다르거나 비교할 해시가 없는 영상은 가져오지 않고 개수를 알려 줍니다.
+7. **보고서와 사본** — 검토자 이름을 적고 [보고서 생성·패키징]을 누르면 `reports/package_…` 폴더가 생깁니다. 이 폴더를 건네면 됩니다. 원본 영상은 들어 있지 않으므로 필요하면 [내보내기·복사] ▸ [선택 영상 추출]로 따로 꺼내십시오.
+8. **받은 사본 확인** — `frametrace verify-package <폴더>`가 빠지거나 바뀐 파일을 찾습니다. 누가 만들었는지까지 증명하지는 않습니다.
+
+카드를 뺀 뒤에도 메모와 보고서는 볼 수 있지만 원본 영상을 재생하려면 카드를 다시 꽂아야 합니다.
+
+같은 일을 명령으로 하려면:
+
+```powershell
+frametrace init-case C:\Cases\case-001 --title "교차로 사고"
+frametrace register-source C:\Cases\case-001 E:\ --kind mounted-volume --write-protect "쓰기 방지 장치"
+frametrace scan-folder C:\Cases\case-001 E:\ --hash
+frametrace make-review C:\Cases\case-001
+frametrace export-video C:\Cases\case-001 vid_000001 --format mp4 --start 10 --duration 30
+frametrace client-summary C:\Cases\case-001 --at "2026-01-15 14:30" --minutes 30
+frametrace merge-cases C:\Cases\case-001 C:\Cases\case-002
+frametrace make-review C:\Cases\case-001
+frametrace make-report C:\Cases\case-001
+frametrace package-case C:\Cases\case-001
+frametrace verify-package C:\Cases\case-001\reports\package_1798715960
+```
+
 Windows local workstation concept for reviewing large blackbox, CCTV, SD card, and hard disk video evidence. This is not a server product.
 
 This first implementation is the local core prototype:
