@@ -1037,6 +1037,52 @@ mod tests {
     }
 
     #[test]
+    fn resumed_scan_respects_ids_taken_by_merge() {
+        let target = temp_case("resume-target", None);
+        let source = temp_case("resume-source", None);
+        let options = crate::model::ScanOptions {
+            hash_files: true,
+            use_ffprobe: false,
+            ..Default::default()
+        };
+        let scan = |dir: &Path| {
+            crate::scan::scan_folder(
+                dir,
+                &dir.join("media"),
+                &options,
+                crate::checkpoint::ResumeMode::Auto,
+                None,
+            )
+        };
+        for (dir, name) in [(&target, "blue.mp4"), (&source, "red.mp4")] {
+            fs::create_dir(dir.join("media")).unwrap();
+            fs::write(dir.join("media").join(name), name).unwrap();
+        }
+        let blocked = target.join("db/scan_runs");
+        fs::write(&blocked, b"blocked").unwrap();
+        assert!(scan(&target).unwrap_err().contains("scan run snapshot"));
+        fs::remove_file(blocked).unwrap();
+        scan(&source).unwrap();
+        annotate(&source, "vid_000001", "important", Some("red"), None, &[]);
+        merge_cases(&target, std::slice::from_ref(&source)).unwrap();
+        assert_eq!(scan(&target).unwrap().resumed_from_checkpoint, 1);
+        let rows = jsonl_ids(&target);
+        assert_ne!(rows[0]["id"], rows[1]["id"]);
+        let stored = crate::case_db::load_video_ids(&target).unwrap();
+        assert_eq!(stored.len(), 2);
+        let red = stored
+            .iter()
+            .find(|r| r.source_path.ends_with("red.mp4"))
+            .unwrap();
+        assert_eq!(
+            mark_of(&target, &red.id).unwrap().note.as_deref(),
+            Some("red")
+        );
+        fs::remove_dir_all(target).unwrap();
+        fs::remove_dir_all(source).unwrap();
+    }
+
+    #[test]
     fn overlapping_paths_twice_preserve_ids_marks_and_store_rows() {
         let original = row("vid_000007", "/ev/shared.mp4", 10, Some("aa"));
         let target = temp_case("overlap-t", Some(&original));

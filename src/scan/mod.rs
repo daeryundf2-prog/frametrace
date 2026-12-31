@@ -62,18 +62,8 @@ pub fn scan_folder(
         &scan_fingerprint(&source_dir, options, &collection.files),
         resume,
     )?;
-    let resumed_records = load_checkpoint_records(&checkpoint)?;
+    let mut resumed_records = load_checkpoint_records(&checkpoint)?;
     let mut id_registry = load_existing_video_ids(case_dir)?;
-    // The interrupted run already consumed these ids — re-registering them
-    // keeps replayed records stable and stops fresh files from colliding.
-    for record in resumed_records.values() {
-        id_registry
-            .ids_by_source
-            .insert(source_key(&record.source_path), record.id.clone());
-        if let Some(number) = record.id.strip_prefix("vid_").and_then(parse_usize) {
-            id_registry.next_number = id_registry.next_number.max(number + 1);
-        }
-    }
     // Incremental mode: the existing index is the skip oracle. A record is
     // reused verbatim (never re-hashed or re-probed) when its stored
     // size+mtime still match the file on disk; merge_existing_with_scan then
@@ -164,14 +154,20 @@ pub fn scan_folder(
                 }
             }
         }
-        // Replay the interrupted run's record verbatim — but only while the
-        // file's size+mtime still match it, so a file changed between the
-        // crash and the resume is reprocessed rather than trusted stale.
-        if let Some(existing) = resumed_records.get(&source_key)
-            && same_file_state(existing, metadata.len(), modified_unix, modified_nanos)
+        // A merge may have claimed the checkpoint's provisional id. Allocate
+        // in scan order from the live registry. If the path itself was
+        // indexed in the meantime, use the normal replacement checks below.
+        if let Some(mut existing) = resumed_records.remove(&source_key)
+            && same_file_state(&existing, metadata.len(), modified_unix, modified_nanos)
+            && existing_index.get(&source_key).is_none_or(|line| {
+                line.id == existing.id
+                    && line.record.size_bytes == existing.size_bytes
+                    && line.record.sha256 == existing.sha256
+            })
         {
+            existing.id = id_registry.id_for(&path);
             resumed_from_checkpoint += 1;
-            records.push(existing.clone());
+            records.push(existing);
             continue;
         }
         let salvaged = salvaged_records.get(&source_key).filter(|record| {
