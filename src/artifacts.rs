@@ -771,6 +771,8 @@ fn thumbnail_ffmpeg_args(
         format!("{:.3}", options.time_seconds),
         "-i".to_string(),
         audit::path_string(source_path),
+        "-map".to_string(),
+        "0:v:0".to_string(),
         "-frames:v".to_string(),
         "1".to_string(),
         "-q:v".to_string(),

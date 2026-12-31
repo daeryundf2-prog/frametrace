@@ -535,6 +535,9 @@ pub fn make_review(case_dir: &Path, redact_paths: bool, build_proxies: bool) -> 
     }
     record_generated_contents(case_dir, &written)?;
     println!("review written: {}", review_path.display());
+    if thumb_stats.created > 0 {
+        println!("new thumbnail video stream: 0:v:0");
+    }
     println!(
         "evidence viewer written: {}",
         evidence_viewer_path.display()
