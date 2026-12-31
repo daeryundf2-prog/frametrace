@@ -270,6 +270,15 @@ pub(super) fn mp4_bifragment_joins(
         let mdat_is_last = boxes.last().is_some_and(|b| b.typ == *b"mdat");
         match moov {
             Some(moov) if mdat_is_last => {
+                // A fragmented MP4 describes later samples in moof/trun, not
+                // in the initial moov. Even a nonempty stsz covers only a prefix.
+                if boxes.iter().any(|b| &b.typ == b"moof") {
+                    warnings.push(format!(
+                        "{}: fragmented MP4 (moof) — moov sample tables cannot bound the full payload; kept the carve without stsz refinement",
+                        artifact.id
+                    ));
+                    continue;
+                }
                 match mp4_sample_payload_bytes(source, artifact.offset, moov) {
                 Some(total) => {
                     let Some(true_end) = mdat.payload.checked_add(total) else {
