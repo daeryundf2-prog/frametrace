@@ -194,15 +194,15 @@ fn resolve_from_log(log_path: &Path, selector: &str) -> Option<PathBuf> {
     resolve_all_from_log(log_path, selector).into_iter().next()
 }
 
-/// The output path of one log line when its id / inode / selector /
-/// output path equals `selector`.
+/// In export-video the selector names the input, not the resulting clip.
+/// DAV/HIK remuxes instead use the selector as their artifact name.
 fn match_line(line: &str, selector: &str) -> Option<PathBuf> {
     let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
     let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
     let output_path = field("output_path");
     let matches = field("id") == Some(selector)
         || field("inode") == Some(selector)
-        || field("selector") == Some(selector)
+        || (field("event") != Some("export-video") && field("selector") == Some(selector))
         || output_path == Some(selector);
     matches.then(|| output_path.map(PathBuf::from)).flatten()
 }
@@ -594,6 +594,41 @@ mod tests {
             "/tmp/out.mp4"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_video_is_not_replaced_by_an_earlier_clip() {
+        let dir = crate::util::unique_dir(&std::env::temp_dir().join("ft-missing-video"));
+        let clips = dir.join("artifacts/clips");
+        fs::create_dir_all(&clips).unwrap();
+        fs::create_dir_all(dir.join("db")).unwrap();
+        let source = dir.join("source.mp4");
+        let clip = clips.join("range.mp4");
+        fs::write(&source, b"full recording").unwrap();
+        fs::write(&clip, b"short range").unwrap();
+        let id = "vid_000001";
+        let row = serde_json::json!({"id":id,"source_path":source,"relative_path":"source.mp4"});
+        fs::write(dir.join("db/videos.jsonl"), row.to_string()).unwrap();
+        let selectors = [id, source.to_str().unwrap(), "source.mp4"];
+        let mut log = String::new();
+        for selector in selectors {
+            let export = serde_json::json!({"event":"export-video","selector":selector,
+                "source_path":source,"output_path":clip});
+            log.push_str(&format!("{export}\n"));
+            let path = resolve_artifact_path(&dir, selector).unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"full recording");
+        }
+        let remux = serde_json::json!({"event":"export-dav","selector":"cam","output_path":clip});
+        log.push_str(&format!("{remux}\n"));
+        crate::audit::test_write_lane(&clips.join("export-log.jsonl"), &log);
+        fs::remove_file(&source).unwrap();
+        for selector in ["cam", clip.to_str().unwrap()] {
+            let path = resolve_artifact_path(&dir, selector).unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"short range");
+        }
+        let substituted = selectors.map(|s| resolve_artifact_path(&dir, s).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(substituted, [false; 3]);
     }
 
     /// E4: two legacy carve runs both logged `carve_000001`. The old
