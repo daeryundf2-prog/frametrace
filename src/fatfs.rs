@@ -122,6 +122,10 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub(crate) fn written_bytes(&self) -> u64 {
+        self.valid_data_length.unwrap_or(self.size).min(self.size)
+    }
+
     /// Folder and name, `/`-separated.
     pub fn card_path(&self) -> String {
         if self.folder.is_empty() {
@@ -1561,9 +1565,7 @@ impl<R: Read + Seek> Volume<R> {
     /// chain ends early or exFAT states that less was written: what lies
     /// behind that is another file's.
     pub fn file_runs(&mut self, entry: &Entry) -> Res<Vec<(u64, u64)>> {
-        let size = entry
-            .valid_data_length
-            .map_or(entry.size, |valid| valid.min(entry.size));
+        let size = entry.written_bytes();
         // Bounded by the image before anything is allocated: exFAT sizes are
         // 64-bit, and a damaged one can claim billions of clusters.
         let total = size.div_ceil(self.cluster_bytes).min(self.cluster_count);
@@ -1706,8 +1708,17 @@ impl<R: Read + Seek> Volume<R> {
             exact: entry.no_fat_chain,
             ..Layout::default()
         };
-        let total = entry.size.div_ceil(self.cluster_bytes);
+        // ValidDataLength is a file position, not a count of free bytes.
+        // Bound the walk before skipping occupied clusters or probing a header.
+        let size = entry.written_bytes();
+        let total = size.div_ceil(self.cluster_bytes);
         layout.total_units = total;
+        if size < entry.size
+            && let Some(start) = self.cluster_offset(entry.first_cluster)
+        {
+            let heap_end = self.base + self.heap_offset + self.cluster_count * self.cluster_bytes;
+            layout.truncated = entry.size > heap_end - start;
+        }
         if total == 0 {
             return Ok(layout);
         }
@@ -1746,7 +1757,7 @@ impl<R: Read + Seek> Volume<R> {
             layout.truncated = true;
             return Ok(layout);
         }
-        let mut remaining = entry.size;
+        let mut remaining = size;
         for index in 0..total {
             let Some(cluster) = u32::try_from(u64::from(first) + index).ok() else {
                 layout.truncated = true;

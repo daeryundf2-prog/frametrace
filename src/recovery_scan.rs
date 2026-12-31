@@ -886,7 +886,13 @@ fn add_region_candidates(
             candidates[*at]
                 .note
                 .push_str(" · 빈 영역 스캔에서도 같은 위치에 영상 시그니처가 확인됐습니다");
-            covered.push((hit.offset, hit.offset + candidates[*at].size_bytes));
+            let row = &candidates[*at];
+            let bytes = if row.source == SOURCE_FAT_ENTRY {
+                row.byte_runs.iter().map(|run| run.1).sum()
+            } else {
+                row.size_bytes
+            };
+            covered.push((hit.offset, hit.offset.saturating_add(bytes)));
             continue;
         }
         // A start code inside a container is that container's payload.
@@ -1563,18 +1569,6 @@ fn native_target(case_dir: &Path) -> Result<(ImageTarget, Vec<String>), String> 
 }
 
 /// Trims `runs` to their first `limit` bytes.
-/// The parts of `runs` that lie before file position `limit`, for runs of
-/// one extent that starts at reader offset `origin`.
-fn runs_before(runs: &[(u64, u64)], origin: u64, limit: u64) -> Vec<(u64, u64)> {
-    let end = origin.saturating_add(limit);
-    runs.iter()
-        .filter_map(|&(offset, bytes)| {
-            let take = bytes.min(end.saturating_sub(offset));
-            (take > 0).then_some((offset, take))
-        })
-        .collect()
-}
-
 fn trim_runs(runs: &[(u64, u64)], limit: u64) -> Vec<(u64, u64)> {
     let mut left = limit;
     runs.iter()
@@ -1625,7 +1619,7 @@ fn native_note(
             "데이터 영역 {overwritten}/{total} 클러스터는 현재 다른 파일이 쓰고 있거나 읽을 수 없어 그 앞까지만 읽습니다"
         ),
         "overwritten" => "데이터 영역 전체를 현재 다른 파일이 쓰고 있습니다 — 원래 내용은 남아 있지 않을 가능성이 큽니다".to_string(),
-        _ => "크기가 0이라 읽을 데이터가 없습니다".to_string(),
+        _ => "유효 길이가 0이라 읽을 데이터가 없습니다".to_string(),
     });
     if layout.truncated {
         notes.push("이미지가 볼륨보다 짧아 그 뒤는 읽을 수 없습니다".to_string());
@@ -1815,18 +1809,8 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             ),
             None => (extension, entry_preview_path(&key, &card_path)),
         };
-        // Valid length counts file positions; exact extents skip the
-        // clusters others hold now, so the runs are cut where the file is.
-        let byte_runs = match (
-            entry.valid_data_length,
-            volume.cluster_offset(layout.first_cluster),
-        ) {
-            (Some(valid), Some(origin)) if valid < entry.size => {
-                runs_before(&layout.runs, origin, valid)
-            }
-            _ => layout.runs.clone(),
-        };
         let note = native_note(entry, &layout, grade, header, sniffed, kind);
+        let byte_runs = layout.runs;
         if let Some((start, _)) = byte_runs.first() {
             entry_by_first.insert((start - base) / SECTOR, candidates.len());
         }
@@ -1846,7 +1830,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             // A damaged 64-bit size claims no more than the volume holds.
             .map(|start| {
                 let heap = volume.cluster_count() * volume.cluster_bytes();
-                (start, entry.size.min(heap), layout.exact)
+                (start, entry.written_bytes().min(heap), layout.exact)
             });
         if let Some((start, bytes, _)) = place {
             history.add(
