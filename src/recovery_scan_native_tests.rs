@@ -565,6 +565,69 @@ fn a_carved_piece_is_credited_only_to_files_where_its_bytes_lie() {
     let _ = fs::remove_dir_all(&case);
 }
 
+#[test]
+fn exfat_grades_and_checks_only_written_video_bytes() {
+    let mut fs = ExfatBuilder::new(64);
+    let cl = fs.cluster_bytes();
+    let data = mp4_bytes(10, 3 * cl);
+    let cases = [
+        ("FULL.MP4", 3 * cl, None),
+        ("MID.MP4", 3 * cl, Some(1)),
+        ("END.MP4", 3 * cl, Some(2)),
+        ("SHORT.MP4", 2 * cl + 17, None),
+        ("SPLIT.MP4", 2 * cl + 17, Some(1)),
+        ("EMPTY.MP4", 0, None),
+        ("LOST.MP4", cl, Some(0)),
+        ("RESERVE.MP4", cl, Some(2)),
+    ];
+    for (name, valid, reused) in cases {
+        let file = fs.add_file(3, name, &data, true);
+        let stream = &mut fs.entries_mut(3)[file.index + 1];
+        stream[8..16].copy_from_slice(&(valid as u64).to_le_bytes());
+        fs.modified_later(&file, 0);
+        fs.delete(&file);
+        if let Some(i) = reused {
+            fs.overwrite(file.first + i, 0xAA);
+        }
+    }
+    let image = fs.build();
+    let case = case_with_image("written-length", &image, 0, true);
+    let summary = scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    assert_eq!(fs::read(case.join("card.img")).unwrap(), image);
+    fs::remove_dir_all(case).unwrap();
+    let mut source = std::io::Cursor::new(image);
+    for (name, valid, reused) in cases {
+        let row = candidate(&rows, name);
+        let mut bytes = Vec::new();
+        crate::fatfs::copy_runs(&mut source, &row.byte_runs, &mut bytes).unwrap();
+        let expected: Vec<u8> = data[..valid]
+            .chunks(cl)
+            .enumerate()
+            .filter(|(i, _)| Some(*i as u32) != reused)
+            .flat_map(|(_, chunk)| chunk.iter().copied())
+            .collect();
+        assert_eq!(bytes, expected);
+        println!("{name} {} {:?} {}", row.grade, row.header_ok, bytes.len());
+    }
+    let empty = candidate(&rows, "EMPTY.MP4");
+    assert_eq!((empty.grade.as_str(), empty.header_ok), ("unknown", None));
+    assert_eq!(empty.size_bytes, data.len() as u64);
+    assert!(empty.note.contains("유효 길이 0 B"));
+    assert_eq!(candidate(&rows, "LOST.MP4").grade, "overwritten");
+    assert_eq!(candidate(&rows, "LOST.MP4").header_ok, None);
+    assert_eq!(candidate(&rows, "RESERVE.MP4").grade, "intact");
+    assert_eq!(
+        (
+            summary.intact,
+            summary.partial,
+            summary.overwritten,
+            summary.unknown
+        ),
+        (3, 3, 1, 1)
+    );
+}
+
 /// exFAT valid length counts file positions: with an overwritten cluster
 /// skipped by the exact extents, nothing past the valid length is read.
 /// A deleted entry whose first cluster is off the volume has no offset
