@@ -253,7 +253,11 @@ pub fn export_video(
     // version for a clip made with the old one.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let part = crate::join::pid_part_path(&output_path, std::process::id());
-    let clock = SourceClock::of(&source_path, options)?;
+    let clock = SourceClock::of(
+        &source_path,
+        options.from_proxy,
+        options.start_seconds.is_some() || options.duration_seconds.is_some(),
+    )?;
     let timing = match options.format {
         ExportFormat::Mp4 => crate::ffmpeg_encoders::source_timing_args(
             &ffmpeg_version,
@@ -388,7 +392,7 @@ struct SourceClock {
 
 impl SourceClock {
     /// Refuses a range whose times cannot be placed in the file.
-    fn of(source: &Path, options: &ExportOptions) -> Result<Self, String> {
+    fn of(source: &Path, from_proxy: bool, has_range: bool) -> Result<Self, String> {
         let probe = crate::ffprobe::probe(source);
         let raw = probe.raw_json.as_deref().unwrap_or_default();
         let file_start = serde_json::from_str::<serde_json::Value>(raw)
@@ -401,8 +405,7 @@ impl SourceClock {
             .format_name
             .as_deref()
             .is_none_or(|name| name.contains("mp4") || name.contains("matroska"));
-        let own_times = played_directly && !options.from_proxy;
-        let has_range = options.start_seconds.is_some() || options.duration_seconds.is_some();
+        let own_times = played_directly && !from_proxy;
         if own_times && has_range && file_start.is_none() {
             return Err(format!(
                 "원본의 시작 시각을 확인할 수 없어 구간을 내보내지 않았습니다 — 구간이 다른 장면을 가리킬 수 있습니다 (ffprobe: {})",
@@ -431,6 +434,16 @@ impl SourceClock {
             .map(|duration| (start.unwrap_or(0.0) + duration).max(0.0));
         (start.map(|start| start.max(0.0)), end)
     }
+}
+
+pub(crate) fn thumbnail_offset(source: &Path, playback: f64) -> Result<f64, String> {
+    let clock = SourceClock::of(source, false, true)?;
+    Ok((playback - clock.range_start).max(0.0))
+}
+
+pub(crate) fn picture_seek(start: f64) -> String {
+    // Millisecond IN points can be up to 0.5 ms after the intended picture.
+    format!("{:.6}", (start - 0.0005).max(0.0))
 }
 
 /// Whether the source has video up to the end of the range: `Some(None)` =
@@ -781,11 +794,8 @@ fn ffmpeg_export_args(
     ];
     let (start, end) = clock.range(options);
     if let Some(start) = start {
-        // Older IN points arrive in whole milliseconds, up to 0.5 ms after the frame it
-        // was set on (0.066733 → 0.067), and ffmpeg keeps only frames at or
-        // after `-ss`.
         args.push("-ss".to_string());
-        args.push(format!("{:.6}", (start - 0.0005).max(0.0)));
+        args.push(picture_seek(start));
     }
     let mut video_filters = Vec::new();
     if let Some(end) = end {
@@ -972,6 +982,16 @@ fn escape_drawtext(text: &str) -> String {
 /// whole pipeline) forever.
 pub const REVIEW_THUMB_TIMEOUT_SECS: u64 = 60;
 
+pub(crate) fn thumbnail_input_hash(source: &Path, indexed: Option<&str>) -> Result<String, String> {
+    let measured = audit::digest_file(source)?;
+    if indexed.is_some_and(|hash| !hash.eq_ignore_ascii_case(&measured)) {
+        return Err(
+            "thumbnail input differs from index, rescan before generating a thumbnail".into(),
+        );
+    }
+    Ok(measured)
+}
+
 /// C6: grabs one review thumbnail (`seek` seconds in, 288 px wide) from
 /// `source` into `output` through a pid-tagged `.part`, bounded by
 /// `timeout_secs`. Only a complete, non-empty JPEG ever gets the final
@@ -981,10 +1001,23 @@ pub fn extract_review_thumbnail(
     ffmpeg: &Path,
     source: &str,
     output: &Path,
+    indexed: Option<&str>,
     seek: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
-    let input_sha = crate::media_receipt::review_digest(Path::new(source))?;
+    let input_sha = thumbnail_input_hash(Path::new(source), indexed)?;
+    extract_frame(ffmpeg, source, output, &input_sha, seek, timeout_secs)
+        .or_else(|_| extract_frame(ffmpeg, source, output, &input_sha, "0", timeout_secs))
+}
+
+fn extract_frame(
+    ffmpeg: &Path,
+    source: &str,
+    output: &Path,
+    input_sha: &str,
+    seek: &str,
+    timeout_secs: u64,
+) -> Result<(), String> {
     let mut part = crate::join::pid_part_path(output, std::process::id()).into_os_string();
     // Keep a `.jpg` suffix so ffmpeg's image2 muxer accepts the name.
     part.push(".jpg");
@@ -999,6 +1032,8 @@ pub fn extract_review_thumbnail(
             seek,
             "-i",
             source,
+            "-map",
+            "0:v:0",
             "-frames:v",
             "1",
             "-vf",
@@ -1015,7 +1050,7 @@ pub fn extract_review_thumbnail(
             } else {
                 // Replacing an older thumbnail is intended here (make-review
                 // regenerates stale ones): rename over it atomically.
-                publish_thumbnail(Path::new(source), &input_sha, &part, output)
+                publish_thumbnail(Path::new(source), input_sha, &part, output)
             }
         }
         Ok(out) => Err(format!(
@@ -1576,7 +1611,7 @@ mod tests {
         };
         let output = dir.join("vid_000001.jpg");
         let started = std::time::Instant::now();
-        let result = extract_review_thumbnail(&fake, "in.mp4", &output, "5", 1);
+        let result = extract_review_thumbnail(&fake, "in.mp4", &output, None, "5", 1);
         assert!(result.is_err());
         assert!(
             started.elapsed() < std::time::Duration::from_secs(30),
@@ -1712,7 +1747,7 @@ fn publish_thumbnail(
     output: &Path,
 ) -> Result<(), String> {
     let input_stamp = crate::media_receipt::stamp(source).unwrap_or_default();
-    if crate::media_receipt::review_digest(source)? != input_sha {
+    if audit::digest_file(source)? != input_sha {
         return Err("thumbnail source changed during extraction".into());
     }
     let output_sha = audit::digest_file(part)?;
@@ -1720,7 +1755,7 @@ fn publish_thumbnail(
     crate::util::write_text_atomic(
         &output.with_extension("jpg.sha256"),
         &format!(
-            "{input_sha} {output_sha} {input_stamp} {}",
+            "{input_sha} {output_sha} {input_stamp} {} 0:v:0",
             crate::media_receipt::stamp(output).unwrap_or_default()
         ),
     )
@@ -1728,7 +1763,7 @@ fn publish_thumbnail(
 }
 
 pub(crate) fn thumbnail_matches(source: &Path, output: &Path, indexed: Option<&str>) -> bool {
-    check_thumbnail(source, output, indexed, &mut Default::default())
+    check_thumbnail(source, output, indexed, &mut Default::default(), true)
 }
 
 fn check_thumbnail(
@@ -1736,10 +1771,14 @@ fn check_thumbnail(
     output: &Path,
     indexed: Option<&str>,
     sources: &mut crate::media_receipt::ReviewSources,
+    require_track: bool,
 ) -> bool {
     let Ok(text) = std::fs::read_to_string(output.with_extension("jpg.sha256")) else {
         return false;
     };
+    if require_track && !text.ends_with(" 0:v:0") {
+        return false;
+    }
     let mut parts = text.split(' ');
     let (Some(input), Some(sha)) = (parts.next(), parts.next()) else {
         return false;
@@ -1756,7 +1795,17 @@ pub(crate) fn indexed_thumbnail(
     let Some(source) = crate::model::record_os_path(row) else {
         return false;
     };
-    if matches!(output.with_extension("jpg.sha256").try_exists(), Ok(false))
+    // Automatic selection in old receipts could be a different camera.
+    // A known single-track file still has an unambiguous legacy picture.
+    let multiple = row["ffprobe"]["streams"].as_array().is_some_and(|streams| {
+        streams
+            .iter()
+            .filter(|s| s["codec_type"] == "video")
+            .nth(1)
+            .is_some()
+    });
+    if !multiple
+        && matches!(output.with_extension("jpg.sha256").try_exists(), Ok(false))
         && output.is_file()
         && sources.legacy_source(
             &source,
@@ -1774,7 +1823,7 @@ pub(crate) fn indexed_thumbnail(
     {
         return true;
     }
-    check_thumbnail(&source, output, row["sha256"].as_str(), sources)
+    check_thumbnail(&source, output, row["sha256"].as_str(), sources, multiple)
 }
 
 #[test]

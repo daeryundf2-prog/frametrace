@@ -535,6 +535,9 @@ pub fn make_review(case_dir: &Path, redact_paths: bool, build_proxies: bool) -> 
     }
     record_generated_contents(case_dir, &written)?;
     println!("review written: {}", review_path.display());
+    if thumb_stats.created > 0 {
+        println!("new thumbnail video stream: 0:v:0");
+    }
     println!(
         "evidence viewer written: {}",
         evidence_viewer_path.display()
@@ -1849,7 +1852,7 @@ fn generate_review_thumbnails(
     let mut sources = crate::media_receipt::ReviewSources::default();
     let read_outs = crate::read_out::ReadOuts::load(case_dir);
     let mut cached_ids = Vec::new();
-    let mut pending: Vec<(&str, &str)> = Vec::new();
+    let mut pending = Vec::new();
     for row in videos {
         let (Some(id), Some(source)) = (row["id"].as_str(), row["source_path"].as_str()) else {
             continue;
@@ -1867,7 +1870,7 @@ fn generate_review_thumbnails(
             // thumbnail is the bulk extraction the review avoids.
             stats.not_read += 1;
         } else {
-            pending.push((id, source));
+            pending.push((id, source, row["sha256"].as_str()));
         }
     }
     if let Some(message) = sources.warning() {
@@ -1891,38 +1894,23 @@ fn generate_review_thumbnails(
             scope.spawn(|| {
                 loop {
                     let index = next_index.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let Some((id, source)) = pending.get(index) else {
+                    let Some(&(id, source, indexed)) = pending.get(index) else {
                         break;
                     };
                     let output = thumbs_dir.join(format!("{id}.jpg"));
-                    let mut created = false;
-                    let mut last_error = String::new();
-                    for seek in ["5", "0"] {
-                        // C6: bounded per-thumbnail ffmpeg run, written
-                        // to a part file and published only when complete.
-                        match crate::video_export::extract_review_thumbnail(
-                            Path::new(&ffmpeg),
-                            source,
-                            &output,
-                            seek,
-                            crate::video_export::REVIEW_THUMB_TIMEOUT_SECS,
-                        ) {
-                            Ok(()) => {
-                                created = true;
-                                break;
-                            }
-                            Err(err) => last_error = err,
+                    match crate::video_export::extract_review_thumbnail(
+                        Path::new(&ffmpeg),
+                        source,
+                        &output,
+                        indexed,
+                        "5",
+                        crate::video_export::REVIEW_THUMB_TIMEOUT_SECS,
+                    ) {
+                        Ok(()) => lock_or_recover(created_ids).push(id.to_owned()),
+                        Err(err) => {
+                            eprintln!("warning: thumbnail for {id} not created: {err}");
+                            skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         }
-                    }
-                    if !created {
-                        // No silent failure: the viewer shows a placeholder,
-                        // and the run says which record and why.
-                        eprintln!("warning: thumbnail for {id} not created: {last_error}");
-                    }
-                    if created {
-                        lock_or_recover(created_ids).push((*id).to_owned());
-                    } else {
-                        skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
             });

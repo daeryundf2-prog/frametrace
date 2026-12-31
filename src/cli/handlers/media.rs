@@ -512,6 +512,7 @@ pub fn make_thumbnail(
     ensure_case(case_dir)?;
     let result = artifacts::generate_thumbnail(case_dir, selector, &options)?;
     println!("thumbnail generated");
+    println!("video stream: 0:v:0");
     println!("source: {}", result.source_path.display());
     println!("output: {}", result.output_path.display());
     Ok(())

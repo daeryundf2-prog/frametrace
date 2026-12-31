@@ -739,6 +739,38 @@ fn reassemble_mp4_stsz_refines_absorbed_tail() {
     let _ = fs::remove_dir_all(case_dir.parent().unwrap());
 }
 
+#[test]
+fn reassemble_mp4_keeps_samples_described_by_movie_fragments() {
+    let (case_dir, source) = reasm_case("mp4-moof");
+    for initial_samples in [0, 1] {
+        let mut data = bx(b"ftyp", b"isom\0\0\0\0isommp42".to_vec());
+        data.extend(moov_with_stsz(300 * initial_samples, initial_samples));
+        if initial_samples != 0 {
+            data.extend(bx(b"mdat", vec![0x11; 300]));
+        }
+        for _ in 0..2 {
+            // sample-size-present, one 512-byte sample
+            let trun = bx(b"trun", vec![0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 2, 0]);
+            data.extend(bx(b"moof", bx(b"traf", trun)));
+            data.extend(bx(b"mdat", vec![0x22; 512]));
+        }
+        for cut in [0, 100] {
+            let bytes = &data[..data.len() - cut];
+            fs::write(&source, bytes).unwrap();
+            let options = super::CarveOptions {
+                reassemble: true,
+                ..Default::default()
+            };
+            let result =
+                carve_file(&case_dir, &source, &options, ResumeMode::Disabled, None).unwrap();
+            assert_eq!(result.artifacts.len(), 1, "{:?}", result.artifacts);
+            assert_eq!(fs::read(&result.artifacts[0].output_path).unwrap(), bytes);
+            assert!(result.warnings.iter().any(|w| w.contains("moof")));
+        }
+    }
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
 /// Head truncated inside mdat + moov-derived exact tail length → a
 /// bifragment join hypothesis is emitted from the anonymous region.
 #[test]
@@ -923,7 +955,47 @@ fn reassemble_is_opt_in_via_options() {
     let joined = carve_file(&case_dir, &source, &options, ResumeMode::Auto, None).unwrap();
     assert_eq!(joined.artifacts.len(), 3);
     assert_eq!(joined.artifacts[2].signature, "reassembled-ts-cc");
+    assert_eq!(joined.carved_bytes, 2 * plain.carved_bytes);
     let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
+#[test]
+fn reassembly_respects_total_bytes_before_writing_each_candidate() {
+    let mut head = bx(b"ftyp", b"isom\0\0\0\0isommp42".to_vec());
+    head.extend(moov_with_stsz(512, 1));
+    let refined = head.len() as u64 + 8 + 512;
+    head.extend(bx(b"mdat", vec![0x55; 1024]));
+    let data = head.repeat(2);
+    for (extra, expected) in [(0, 0), (refined - 1, 0), (refined, 1), (2 * refined, 2)] {
+        let (case_dir, source) = reasm_case(&format!("budget-{extra}"));
+        fs::write(&source, &data).unwrap();
+        let options = super::CarveOptions {
+            max_bytes: head.len() as u64,
+            max_total_bytes: data.len() as u64 + extra,
+            reassemble: true,
+            ..Default::default()
+        };
+        let result = carve_file(&case_dir, &source, &options, ResumeMode::Disabled, None).unwrap();
+        let written: u64 = fs::read_dir(case_dir.join("artifacts/carved"))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "mp4"))
+            .map(|e| e.metadata().unwrap().len())
+            .sum();
+        assert_eq!(written, data.len() as u64 + expected as u64 * refined);
+        assert_eq!(result.carved_bytes, written);
+        assert_eq!(result.artifacts.len(), 2 + expected);
+        assert_eq!(result.uncarved_candidates, 2 - expected);
+        assert_eq!(result.total_bytes_limit_reached, expected < 2);
+        assert_eq!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("total output limit")),
+            expected < 2
+        );
+        let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+    }
 }
 
 #[test]

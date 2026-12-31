@@ -102,6 +102,335 @@ fn read_file(path: &Path) -> String {
     String::from_utf8_lossy(&std::fs::read(path).expect("read file")).to_string()
 }
 
+fn thumbnail_case(name: &str, video: &Path, hashed: bool) -> PathBuf {
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let case = unique_dir(name);
+    run_binary(exe, &["init-case", &case.to_string_lossy()]);
+    let mut args = vec![
+        "scan-folder",
+        case.to_str().unwrap(),
+        video.parent().unwrap().to_str().unwrap(),
+    ];
+    if hashed {
+        args.push("--hash");
+    }
+    run_binary(exe, &args);
+    case
+}
+
+fn pixel(path: &Path) -> Vec<u8> {
+    let frame = Command::new(ffmpeg_binary().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=1:1",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        frame.status.success() && frame.stdout.len() == 3,
+        "{frame:?}"
+    );
+    frame.stdout
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn thumbnail_single_track_controls() {
+    if !integration_enabled() {
+        return;
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let dir = unique_dir("thumb-input");
+    std::fs::create_dir(&dir).unwrap();
+    let video = dir.join("clip.mp4");
+    for (color, hashed) in [
+        ("red", true),
+        ("blue", false),
+        ("green", true),
+        ("white", false),
+        ("yellow", true),
+    ] {
+        make_video(&ffmpeg_binary().unwrap(), &video, color, 1);
+        let case = thumbnail_case("thumb-control", &video, hashed);
+        let c = case.to_str().unwrap();
+        let out = case.join("artifacts/thumbnails/test.jpg");
+        run_binary(
+            exe,
+            &[
+                "make-thumbnail",
+                c,
+                "vid_000001",
+                "--time",
+                "0.25",
+                "--output",
+                out.to_str().unwrap(),
+            ],
+        );
+        run_binary(exe, &["make-review", c]);
+        let a = pixel(&out);
+        let b = pixel(&case.join("review/thumbs/vid_000001.jpg"));
+        let input = pixel(&video);
+        println!("control {color}: {a:?} {b:?}");
+        for frame in [&a, &b] {
+            assert!(frame.iter().zip(&input).all(|(x, y)| x.abs_diff(*y) < 8));
+        }
+        std::fs::remove_dir_all(case).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn thumbnail_replaced_source_preserves_review() {
+    if !integration_enabled() {
+        return;
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let dir = unique_dir("thumb-switch");
+    std::fs::create_dir(&dir).unwrap();
+    let video = dir.join("clip.mp4");
+    make_video(&ffmpeg_binary().unwrap(), &video, "red", 2);
+    let case = thumbnail_case("thumb-case", &video, true);
+    let c = case.to_str().unwrap();
+    run_binary(exe, &["make-review", c]);
+    run_binary(exe, &["make-thumbnail", c, "vid_000001"]);
+    let jpg = case.join("review/thumbs/vid_000001.jpg");
+    let receipt = jpg.with_extension("jpg.sha256");
+    let original = std::fs::read(&jpg).unwrap();
+    let stamp = read_file(&receipt);
+    let log = case.join("artifacts/thumbnails/thumbnail-log.jsonl");
+    let entry: serde_json::Value = serde_json::from_str(&read_file(&log)).unwrap();
+    make_video(&ffmpeg_binary().unwrap(), &video, "blue", 2);
+    let review = Command::new(exe)
+        .args(["make-review", c])
+        .isolated()
+        .output()
+        .unwrap();
+    let single = Command::new(exe)
+        .args(["make-thumbnail", c, "vid_000001"])
+        .isolated()
+        .output()
+        .unwrap();
+    println!(
+        "replacement: pixel={:?}, single={}, measured={}",
+        pixel(&jpg),
+        single.status.success(),
+        entry["source_sha256"]
+    );
+    assert!(review.status.success());
+    assert!(String::from_utf8_lossy(&review.stderr).contains("rescan"));
+    assert!(!single.status.success() && String::from_utf8_lossy(&single.stderr).contains("rescan"));
+    assert!(std::fs::read(&jpg).unwrap() == original);
+    assert_eq!(read_file(&receipt), stamp);
+    assert!(!read_file(&case.join("review/data-bundle.js")).contains("thumbs/vid_000001.jpg"));
+    assert!(entry["source_sha256"].is_string());
+    assert_eq!(entry["source_sha256"], entry["source_index_sha256"]);
+    assert_eq!(read_file(&log).lines().count(), 1);
+    std::fs::remove_dir_all(case).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn thumbnail_tracks_match_export() {
+    if !integration_enabled() {
+        return;
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let dir = unique_dir("thumb-tracks");
+    std::fs::create_dir(&dir).unwrap();
+    for (ext, disposition) in [("mkv", "0"), ("mp4", "default")] {
+        let video = dir.join(format!("clip.{ext}"));
+        assert!(
+            Command::new(ffmpeg_binary().unwrap())
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=red:s=160x120:r=5:d=2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=blue:s=320x240:r=5:d=2",
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:v",
+                    "-c:v",
+                    "libx264",
+                    "-disposition:v:0",
+                    "0",
+                    "-disposition:v:1",
+                    disposition
+                ])
+                .arg(&video)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let case = thumbnail_case("thumb-tracks-case", &video, true);
+        let c = case.to_str().unwrap();
+        let photo = case.join("artifacts/thumbnails/photo.jpg");
+        let clip = case.join("artifacts/clips/out.mp4");
+        let jpg = case.join("review/thumbs/vid_000001.jpg");
+        run_binary(
+            exe,
+            &[
+                "make-thumbnail",
+                c,
+                "vid_000001",
+                "--output",
+                photo.to_str().unwrap(),
+            ],
+        );
+        run_binary(
+            exe,
+            &[
+                "export-video",
+                c,
+                "vid_000001",
+                "--format",
+                "mp4",
+                "--output",
+                clip.to_str().unwrap(),
+            ],
+        );
+        run_binary(exe, &["make-review", c]);
+        let frames = [pixel(&photo), pixel(&jpg), pixel(&clip)];
+        println!("{ext} tracks: {frames:?}");
+        assert!(frames.iter().all(|p| p[0] > 240 && p[2] < 10));
+        // Old automatic selection could choose the larger, second track.
+        assert!(
+            Command::new(ffmpeg_binary().unwrap())
+                .args(["-y", "-v", "error", "-i"])
+                .arg(&video)
+                .args(["-map", "0:v:1", "-frames:v", "1", "-update", "1"])
+                .arg(&jpg)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let receipt = jpg.with_extension("jpg.sha256");
+        std::fs::write(
+            &receipt,
+            format!(
+                "{} {}",
+                frametrace::audit::digest_file(&video).unwrap(),
+                frametrace::audit::digest_file(&jpg).unwrap()
+            ),
+        )
+        .unwrap();
+        run_binary(exe, &["make-review", c]);
+        assert!(pixel(&jpg)[0] > 240);
+        assert!(read_file(&receipt).contains("0:v:0"));
+        std::fs::remove_dir_all(case).unwrap();
+        std::fs::remove_file(video).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn thumbnail_time_matches_clip_with_positive_pts() {
+    if !integration_enabled() {
+        return;
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let dir = unique_dir("thumb-pts");
+    std::fs::create_dir(&dir).unwrap();
+    let video = dir.join("clip.mp4");
+    assert!(
+        Command::new(ffmpeg_binary().unwrap())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=160x120:r=5:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:s=160x120:r=5:d=2",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0,setpts=PTS+1/TB",
+                "-c:v",
+                "libx264",
+                "-fps_mode",
+                "passthrough"
+            ])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let case = thumbnail_case("thumb-clock", &video, true);
+    let c = case.to_str().unwrap();
+    let clip = case.join("artifacts/clips/out.mp4");
+    run_binary(
+        exe,
+        &[
+            "export-video",
+            c,
+            "vid_000001",
+            "--format",
+            "mp4",
+            "--start",
+            "2",
+            "--duration",
+            "0.2",
+            "--output",
+            clip.to_str().unwrap(),
+        ],
+    );
+    let photo = |name: &str, args: &[&str]| {
+        let out = case.join("artifacts/thumbnails").join(name);
+        let mut cmd = vec![
+            "make-thumbnail",
+            c,
+            "vid_000001",
+            "--output",
+            out.to_str().unwrap(),
+        ];
+        cmd.extend_from_slice(args);
+        run_binary(exe, &cmd);
+        pixel(&out)
+    };
+    let frame = photo("player.jpg", &["--time", "2"]);
+    let first = pixel(&clip);
+    println!("positive PTS: JPEG {frame:?} clip {first:?}");
+    assert!(first[0] > 240 && frame[0] > 240);
+    assert!(photo("relative.jpg", &["--relative-time", "2"])[2] > 240);
+    assert!(photo("default.jpg", &[])[0] > 240);
+    let log = case.join("artifacts/thumbnails/thumbnail-log.jsonl");
+    let selection = case.join("selection.json");
+    std::fs::write(&selection, r#"{"items":[{"selector":"vid_000001","kind":"video","action":"thumbnail","time_seconds":2}]}"#).unwrap();
+    run_binary(exe, &["export-batch", c, selection.to_str().unwrap()]);
+    let rows: Vec<serde_json::Value> = read_file(&log)
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows[0]["time_basis"], "playback");
+    assert_eq!(rows[0]["requested_seconds"], 2.0);
+    assert_eq!(rows[0]["relative_seconds"], 1.0);
+    assert_eq!(rows[1]["time_basis"], "relative");
+    assert_eq!(rows[3]["time_basis"], "relative");
+    assert!(pixel(Path::new(rows[3]["output_path"].as_str().unwrap()))[2] > 240);
+    std::fs::remove_dir_all(case).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn export_case(name: &str) -> (PathBuf, PathBuf) {
     let case = unique_dir(name);
     run_binary(

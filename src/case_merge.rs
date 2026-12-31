@@ -36,7 +36,7 @@ use crate::case_db::merge_annotations::{
     apply_merge_annotations, load_source_annotations,
 };
 use crate::case_db::{IndexedVideoRow, upsert_indexed_rows};
-use crate::scan::{set_json_field, tsv_escape};
+use crate::scan::tsv_escape;
 use crate::util::{json_escape, now_unix, read_to_string, write_text_atomic};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -193,7 +193,8 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 source_dir.display()
             ));
         }
-        let source_lines = read_index_lines(&source_root, true)?;
+        let source_lines = checked_index_lines(&source_root, true)
+            .map_err(|e| format!("source {}: {e}", source_dir.display()))?;
         // Read annotations up front too: an unreadable source database must
         // fail the merge before anything is written, never drop its marks.
         let annotations = load_source_annotations(&source_root)?;
@@ -213,7 +214,7 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
     let mut mappings: Vec<Vec<MergedIdMapping>> = Vec::new();
     let generated_unix = now_unix()?;
 
-    for (source_root, source_lines, _) in &sources {
+    for (source_root, source_lines, annotations) in &mut sources {
         let mut merged = 0usize;
         let mut duplicates = 0usize;
         let mut not_merged = Vec::new();
@@ -234,13 +235,15 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 let mut kept: serde_json::Value =
                     serde_json::from_str(&existing_lines[position])
                         .map_err(|err| format!("invalid merged record: {err}"))?;
-                let (kept_sha256, sha256) = (merge_digest(&kept), merge_digest(&value));
+                // Both observations name the same location. Reading it now
+                // cannot recover either card's missing historical digest.
+                let (kept_sha256, sha256) = (recorded_digest(&kept), recorded_digest(&value));
                 let same = kept_sha256
                     .as_ref()
                     .zip(sha256.as_ref())
                     .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
                 let mut provenance =
-                    serde_json::json!({"source_case": source_root, "record": value});
+                    serde_json::json!({"source_case": &*source_root, "record": value});
                 if !same {
                     provenance["identity_conflict"] = true.into();
                     let record = NotMerged {
@@ -291,40 +294,25 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
             }
             let new_id = format!("vid_{next_number:06}");
             next_number += 1;
-            let duplicate_of = value
-                .get("sha256")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|sha| id_by_sha256.get(&sha.to_ascii_lowercase()).cloned());
-            if duplicate_of.is_some() {
-                duplicates += 1;
+            // A source-local link is meaningless after renumbering. Only a
+            // digest already seen in this destination can establish one.
+            let mut record = value;
+            record.as_object_mut().unwrap().shift_remove("duplicate_of");
+            if let Some(sha) = recorded_digest(&record) {
+                match id_by_sha256.entry(sha.to_ascii_lowercase()) {
+                    std::collections::hash_map::Entry::Occupied(first) => {
+                        record["duplicate_of"] = first.get().as_str().into();
+                        duplicates += 1;
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(new_id.clone());
+                    }
+                }
             }
-            if let Some(sha) = value.get("sha256").and_then(serde_json::Value::as_str) {
-                id_by_sha256
-                    .entry(sha.to_ascii_lowercase())
-                    .or_insert_with(|| new_id.clone());
-            }
-
-            // Textual field edits keep the copied record's published field
-            // order/spelling; only provenance is added or replaced.
-            let mut merged_line =
-                set_json_field(line, "id", &format!("\"{}\"", json_escape(&new_id)));
-            merged_line = set_json_field(
-                &merged_line,
-                "merged_from",
-                &format!("\"{}\"", json_escape(&source_root.to_string_lossy())),
-            );
-            merged_line = set_json_field(
-                &merged_line,
-                "merged_from_id",
-                &format!("\"{}\"", json_escape(&original_id)),
-            );
-            if let Some(duplicate_of) = &duplicate_of {
-                merged_line = set_json_field(
-                    &merged_line,
-                    "duplicate_of",
-                    &format!("\"{}\"", json_escape(duplicate_of)),
-                );
-            }
+            record["id"] = new_id.as_str().into();
+            record["merged_from"] = source_root.to_string_lossy().as_ref().into();
+            record["merged_from_id"] = original_id.as_str().into();
+            let merged_line = record.to_string();
             mapping.push(MergedIdMapping {
                 original_id: original_id.clone(),
                 new_id: new_id.clone(),
@@ -333,6 +321,19 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
             positions_by_path.insert(path_key, existing_lines.len());
             existing_lines.push(merged_line);
             merged += 1;
+        }
+        // These records and their withheld annotations are already reported
+        // in not_merged. Only true orphans should reach the unmapped count.
+        if !not_merged.is_empty() && !annotations.is_empty() {
+            let held: std::collections::HashSet<_> =
+                not_merged.iter().map(|r| r.id.as_str()).collect();
+            annotations
+                .marks
+                .retain(|m| !held.contains(m.record_id.as_str()));
+            annotations.tags.retain(|t| !held.contains(t.id.as_str()));
+            annotations
+                .history
+                .retain(|h| !held.contains(h.record_id.as_str()));
         }
         summaries.push(MergeSourceSummary {
             case_dir: source_root.clone(),
@@ -513,21 +514,35 @@ fn read_index_lines(case_dir: &Path, required: bool) -> Result<Vec<String>, Stri
 }
 
 pub(crate) fn load_target_lines(case_dir: &Path) -> Result<Vec<String>, String> {
-    let target_lines = read_index_lines(case_dir, false)?;
+    checked_index_lines(case_dir, false)
+}
+
+fn checked_index_lines(case_dir: &Path, source: bool) -> Result<Vec<String>, String> {
+    let role = if source { "source" } else { "target" };
+    let jsonl = read_index_lines(case_dir, source)?;
     let stored_lines = crate::case_db::load_video_record_lines(case_dir)?;
     let mut records_by_path = HashMap::new();
     let mut paths_by_id = HashMap::new();
     let mut lines = Vec::new();
     // Older scanners published history to JSONL, then rewrote the SQLite
     // row without it. Prefer the full row only for that exact difference.
-    let stored_count = stored_lines.len();
-    for (index, line) in stored_lines.into_iter().chain(target_lines).enumerate() {
+    // Preserve source file order for renumbering. A target can be rebuilt
+    // from SQLite; a source must account for every stored id in its JSONL.
+    let (first, second) = if source {
+        (jsonl, stored_lines)
+    } else {
+        (stored_lines, jsonl)
+    };
+    let boundary = first.len();
+    for (index, line) in first.into_iter().chain(second).enumerate() {
         let value: serde_json::Value = serde_json::from_str(&line)
-            .map_err(|err| format!("invalid target index record: {err}"))?;
+            .map_err(|err| format!("invalid {role} index record: {err}"))?;
         let id = string_field(&value, "id");
         let path = string_field(&value, "source_path");
         if id.is_empty() || path.is_empty() {
-            return Err("merge refuses target records without id/source_path".into());
+            return Err(format!(
+                "merge refuses {role} records without id/source_path"
+            ));
         }
         // R5-P3: records are told apart by their lossless file identity.
         let key = crate::model::record_path_key(&value);
@@ -535,37 +550,49 @@ pub(crate) fn load_target_lines(case_dir: &Path) -> Result<Vec<String>, String> 
             && prior != key
         {
             return Err(format!(
-                "merge refuses conflicting target id {id}; repair stores and marks first"
+                "merge refuses conflicting {role} id {id}; repair stores and marks first"
             ));
         }
         if let Some((prior, position)) = records_by_path.get(&key) {
             if string_field(prior, "id") != id {
                 return Err(format!(
-                    "merge refuses conflicting target path {path}; repair stores and marks first"
+                    "merge refuses conflicting {role} path {path} for {id}; repair stores and marks first"
                 ));
             }
             if prior != &value {
-                if index >= stored_count
-                    && *position < stored_count
-                    && prior.get("previous_versions").is_none()
-                    && value["previous_versions"]
+                let (stored, published) = if source {
+                    (&value, prior)
+                } else {
+                    (prior, &value)
+                };
+                if index >= boundary
+                    && *position < boundary
+                    && stored.get("previous_versions").is_none()
+                    && published["previous_versions"]
                         .as_array()
                         .is_some_and(|items| !items.is_empty())
                 {
-                    let mut current = value.clone();
+                    let mut current = published.clone();
                     current.as_object_mut().unwrap().remove("previous_versions");
-                    if &current == prior {
-                        lines[*position] = line;
-                        let pos = *position;
-                        records_by_path.insert(key, (value, pos));
+                    if &current == stored {
+                        if !source {
+                            lines[*position] = line;
+                            let pos = *position;
+                            records_by_path.insert(key, (value, pos));
+                        }
                         continue;
                     }
                 }
                 return Err(format!(
-                    "merge refuses conflicting target record {id} at {path}; repair stores first"
+                    "merge refuses conflicting {role} record {id} at {path}; repair stores first"
                 ));
             }
         } else {
+            if source && index >= boundary {
+                return Err(format!(
+                    "source SQLite record {id} missing from videos.jsonl"
+                ));
+            }
             records_by_path.insert(key, (value, lines.len()));
             lines.push(line);
         }
@@ -580,24 +607,8 @@ fn line_id(line: &str) -> String {
         .unwrap_or_default()
 }
 
-// A digest obtained now can stand in for a missing scan digest only
-// while the lossless source still agrees with that case's observation.
-fn merge_digest(row: &serde_json::Value) -> Option<String> {
-    if let Some(hash) = row["sha256"].as_str().filter(|h| !h.trim().is_empty()) {
-        return Some(hash.to_owned());
-    }
-    let path = crate::model::record_os_path(row)?;
-    let before = crate::audio_level::stat_stamp(&path)?;
-    if row["size_bytes"].as_u64() != Some(before.size)
-        || row["modified_unix"].as_u64() != before.binding().1
-        || row["modified_nanos"].as_u64().is_some_and(|n| {
-            before.modified_nanos.map(|t| t % 1_000_000_000) != Some(u128::from(n))
-        })
-    {
-        return None;
-    }
-    let digest = crate::audit::digest_file(&path).ok()?;
-    (crate::audio_level::stat_stamp(&path) == Some(before)).then_some(digest)
+fn recorded_digest(row: &serde_json::Value) -> Option<String> {
+    opt_string(row, "sha256").filter(|h| !h.trim().is_empty())
 }
 
 fn string_field(value: &serde_json::Value, key: &str) -> String {
@@ -1037,6 +1048,52 @@ mod tests {
     }
 
     #[test]
+    fn resumed_scan_respects_ids_taken_by_merge() {
+        let target = temp_case("resume-target", None);
+        let source = temp_case("resume-source", None);
+        let options = crate::model::ScanOptions {
+            hash_files: true,
+            use_ffprobe: false,
+            ..Default::default()
+        };
+        let scan = |dir: &Path| {
+            crate::scan::scan_folder(
+                dir,
+                &dir.join("media"),
+                &options,
+                crate::checkpoint::ResumeMode::Auto,
+                None,
+            )
+        };
+        for (dir, name) in [(&target, "blue.mp4"), (&source, "red.mp4")] {
+            fs::create_dir(dir.join("media")).unwrap();
+            fs::write(dir.join("media").join(name), name).unwrap();
+        }
+        let blocked = target.join("db/scan_runs");
+        fs::write(&blocked, b"blocked").unwrap();
+        assert!(scan(&target).unwrap_err().contains("scan run snapshot"));
+        fs::remove_file(blocked).unwrap();
+        scan(&source).unwrap();
+        annotate(&source, "vid_000001", "important", Some("red"), None, &[]);
+        merge_cases(&target, std::slice::from_ref(&source)).unwrap();
+        assert_eq!(scan(&target).unwrap().resumed_from_checkpoint, 1);
+        let rows = jsonl_ids(&target);
+        assert_ne!(rows[0]["id"], rows[1]["id"]);
+        let stored = crate::case_db::load_video_ids(&target).unwrap();
+        assert_eq!(stored.len(), 2);
+        let red = stored
+            .iter()
+            .find(|r| r.source_path.ends_with("red.mp4"))
+            .unwrap();
+        assert_eq!(
+            mark_of(&target, &red.id).unwrap().note.as_deref(),
+            Some("red")
+        );
+        fs::remove_dir_all(target).unwrap();
+        fs::remove_dir_all(source).unwrap();
+    }
+
+    #[test]
     fn overlapping_paths_twice_preserve_ids_marks_and_store_rows() {
         let original = row("vid_000007", "/ev/shared.mp4", 10, Some("aa"));
         let target = temp_case("overlap-t", Some(&original));
@@ -1221,6 +1278,39 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_source_never_moves_annotations() {
+        let a = row("vid_000001", "/a.mp4", 3, Some("aa"));
+        let b = row("vid_000001", "/b.mp4", 3, Some("bb"));
+        let mut accepted = Vec::new();
+        for (name, jsonl) in [
+            ("different-path", b.clone()),
+            ("duplicate-id", format!("{a}{b}")),
+            ("empty", String::new()),
+            ("different-hash", row("vid_000001", "/a.mp4", 3, Some("bb"))),
+        ] {
+            let target = temp_case("ambiguous-t", None);
+            let source = temp_case("ambiguous-s", Some(&jsonl));
+            let parsed = serde_json::from_str(&a).unwrap();
+            upsert_indexed_rows(&source, &[row_from_value(&parsed, a.trim())], 1).unwrap();
+            annotate(&source, "vid_000001", "important", Some("a"), None, &[]);
+            let before = snapshot(&target);
+            match merge_cases(&target, std::slice::from_ref(&source)) {
+                Ok(_) => accepted.push(name),
+                Err(err) => {
+                    assert!(
+                        err.contains("source") && err.contains("vid_000001"),
+                        "{err}"
+                    );
+                    assert_eq!(snapshot(&target), before);
+                }
+            }
+            fs::remove_dir_all(source).unwrap();
+            fs::remove_dir_all(target).unwrap();
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
     fn conflicting_target_records_leave_everything_unchanged() {
         for field in ["sha256", "source_profile"] {
             let original = row("vid_000007", "/ev/shared.mp4", 10, Some("aa"));
@@ -1281,6 +1371,7 @@ mod tests {
         upsert_indexed_rows(&target, &[row_from_value(&current, &original)], 1).unwrap();
         let lines = super::load_target_lines(&target).unwrap();
         assert_eq!(lines, vec![full.to_string()]);
+        assert_eq!(checked_index_lines(&target, true).unwrap(), lines);
         fs::remove_dir_all(target).unwrap();
     }
 
@@ -1303,6 +1394,84 @@ mod tests {
         assert_eq!(result.merged_records, 0);
         let _ = fs::remove_dir_all(target);
         let _ = fs::remove_dir_all(source);
+    }
+
+    #[test]
+    fn legacy_windows_path_conflicts_survive_merge_and_scan() {
+        for (plain, extended) in [
+            (r"C:\영상\a.mp4", r"\\?\C:\영상\a.mp4"),
+            (r"\\host\share\a.mp4", r"\\?\UNC\host\share\a.mp4"),
+        ] {
+            let a = row("vid_000001", &json_escape(plain), 3, Some("aa"));
+            let b = row("vid_000002", &json_escape(extended), 3, Some("bb"));
+            let target = temp_case("legacy-t", Some(&a));
+            let source = temp_case("legacy-s", Some(&b));
+            annotate(&source, "vid_000002", "important", Some("b"), None, &[]);
+            let result = merge_cases(&target, std::slice::from_ref(&source)).unwrap();
+            assert_eq!(result.merged_records, 0);
+            assert!(result.sources[0].not_merged[0].differs());
+            assert_eq!(jsonl_ids(&target)[0]["source_path"], plain);
+            assert!(
+                crate::case_db::load_review_marks(&target)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let empty = target.join("empty");
+            fs::create_dir(&empty).unwrap();
+            let scan = || {
+                crate::scan::scan_folder(
+                    &target,
+                    &empty,
+                    &Default::default(),
+                    crate::checkpoint::ResumeMode::Auto,
+                    None,
+                )
+            };
+            scan().unwrap();
+            assert_eq!(jsonl_ids(&target).len(), 1);
+            let index = target.join("db/videos.jsonl");
+            fs::write(&index, format!("{a}{b}")).unwrap();
+            assert!(scan().unwrap_err().contains("vid_000002"));
+            assert_eq!(fs::read_to_string(index).unwrap(), format!("{a}{b}"));
+            fs::remove_dir_all(source).unwrap();
+            fs::remove_dir_all(target).unwrap();
+        }
+    }
+
+    #[test]
+    fn chained_merge_rebuilds_duplicate_links_in_destination() {
+        let first = temp_case("chain-a", Some(&row("vid_000001", "/a.mp4", 3, Some("aa"))));
+        let copy = temp_case("chain-b", Some(&row("vid_000001", "/b.mp4", 3, Some("aa"))));
+        merge_cases(&first, std::slice::from_ref(&copy)).unwrap();
+        assert_eq!(jsonl_ids(&first)[1]["duplicate_of"], "vid_000001");
+        for matching in [false, true] {
+            let mut input = row("vid_000001", "/a.mp4", 3, Some("bb"));
+            if matching {
+                input.push_str(&row("vid_000009", "/c.mp4", 3, Some("AA")));
+            }
+            let target = temp_case("chain-t", Some(&input));
+            let result = merge_cases(&target, std::slice::from_ref(&first)).unwrap();
+            assert_eq!(result.duplicate_records, usize::from(matching));
+            let rows = jsonl_ids(&target);
+            let last = rows.last().unwrap();
+            assert_eq!(
+                last.get("duplicate_of"),
+                matching.then(|| serde_json::json!("vid_000009")).as_ref()
+            );
+            let index: serde_json::Value =
+                serde_json::from_str(&read_to_string(&target.join("db/video_index.json")).unwrap())
+                    .unwrap();
+            assert_eq!(index["videos"], serde_json::json!(rows));
+            let db = crate::case_db::load_video_record_lines(&target).unwrap();
+            assert_eq!(
+                &serde_json::from_str::<serde_json::Value>(db.last().unwrap()).unwrap(),
+                last
+            );
+            fs::remove_dir_all(target).unwrap();
+        }
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(copy).unwrap();
     }
 
     #[test]
@@ -1806,7 +1975,101 @@ mod tests {
     }
 
     #[test]
+    fn withheld_annotations_are_not_missing_index_records() {
+        let (target, source) = conflict_cases("withheld");
+        fs::write(
+            source.join("db/videos.jsonl"),
+            row("vid_000001", "/ev/shared.mp4", 10, Some("bb")),
+        )
+        .unwrap();
+        for orphans in 0..=1 {
+            if orphans == 1 {
+                annotate(&source, "vid_000099", "important", None, None, &["lost"]);
+            }
+            let result = merge_cases(&target, std::slice::from_ref(&source)).unwrap();
+            assert_eq!(result.sources[0].not_merged.len(), 1);
+            assert_eq!(result.annotation_totals().annotations_unmapped, orphans);
+            assert_eq!(
+                audit_entries(&target).last().unwrap()["annotations_unmapped"],
+                orphans
+            );
+            assert_eq!(
+                mark_of(&target, "vid_000007").unwrap().note.as_deref(),
+                Some("keep")
+            );
+            assert_eq!(tags_of(&target, "vid_000007"), ["a"]);
+        }
+        fs::remove_dir_all(target).unwrap();
+        fs::remove_dir_all(source).unwrap();
+    }
+
+    #[test]
+    fn reused_path_cannot_supply_missing_historical_hashes() {
+        for (a, b) in [(false, false), (true, false), (false, true)] {
+            let source = temp_case("card-a", None);
+            let target = temp_case("card-b", None);
+            let media = source.join("card");
+            fs::create_dir(&media).unwrap();
+            let path = media.join("rec.mp4");
+            for (dir, bytes, hash_files) in [(&source, b"aaa", a), (&target, b"bbb", b)] {
+                fs::write(&path, bytes).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1700000000),
+                    )
+                    .unwrap();
+                crate::scan::scan_folder(
+                    dir,
+                    &media,
+                    &crate::model::ScanOptions {
+                        hash_files,
+                        use_ffprobe: false,
+                        ..Default::default()
+                    },
+                    crate::checkpoint::ResumeMode::Auto,
+                    None,
+                )
+                .unwrap();
+            }
+            annotate(
+                &source,
+                "vid_000001",
+                "important",
+                Some("aaa"),
+                None,
+                &["a"],
+            );
+            let result = merge_cases(&target, std::slice::from_ref(&source)).unwrap();
+            assert_eq!(result.duplicate_records, 0);
+            assert!(!result.sources[0].not_merged[0].differs());
+            assert!(mark_of(&target, "vid_000001").is_none());
+            assert!(tags_of(&target, "vid_000001").is_empty());
+            fs::remove_dir_all(source).unwrap();
+            fs::remove_dir_all(target).unwrap();
+        }
+    }
+
+    #[test]
     fn merge_measures_unhashed_observations_only_while_current() {
+        // Reproduce the old measurement: even a matching live observation
+        // is not a digest recorded by the scan.
+        fn merge_digest(row: &serde_json::Value) -> Option<String> {
+            let path = crate::model::record_os_path(row)?;
+            let before = crate::audio_level::stat_stamp(&path)?;
+            if row["size_bytes"].as_u64() != Some(before.size)
+                || row["modified_unix"].as_u64() != before.binding().1
+                || row["modified_nanos"].as_u64().is_some_and(|n| {
+                    before.modified_nanos.map(|t| t % 1_000_000_000) != Some(u128::from(n))
+                })
+            {
+                return None;
+            }
+            let digest = crate::audit::digest_file(&path).ok()?;
+            (crate::audio_level::stat_stamp(&path) == Some(before)).then_some(digest)
+        }
         let dir = temp_case("measured", None);
         for i in 0..30 {
             let file = dir.join(format!("{i}.mp4"));
@@ -1818,8 +2081,10 @@ mod tests {
                 merge_digest(&row).unwrap(),
                 crate::audit::digest_file(&file).unwrap()
             );
+            assert!(recorded_digest(&row).is_none());
             row["modified_unix"] = 1.into();
             assert!(merge_digest(&row).is_none());
+            assert!(recorded_digest(&row).is_none());
         }
         fs::remove_dir_all(dir).unwrap();
     }

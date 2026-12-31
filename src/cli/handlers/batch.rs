@@ -146,6 +146,7 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
                     } else {
                         let options = crate::artifacts::ThumbnailOptions {
                             time_seconds: item.time_seconds.unwrap_or(0.0),
+                            playback_time: false,
                             output_path: Some(batch_output_path(
                                 case_dir,
                                 "artifacts/thumbnails",
