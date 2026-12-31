@@ -233,7 +233,7 @@ pub fn render_case_report_with_chains(
 
   <h2>발견 및 분석 기법 (증거별 명세)</h2>
   <div id="techniques"></div>
-  <div class="note">각 증거가 어떤 기법으로 발견되었고 어떤 검증을 통과했는지 정리합니다. 이상 징후 후보는 아래 전용 섹션과 <code>qa anomalies</code> 로그를 참고하십시오. 재생성 검증을 통과한 증거도 최종 보고 전 판독자 재생 확인이 필요합니다. 판독 마크는 뷰어에서 내려받아 <code>import-marks</code>로 반영한 뒤 보고서를 재생성하면 함께 정리됩니다.</div>
+  <div class="note">각 증거가 어떤 기법으로 발견되었고 어떤 검증을 통과했는지 정리합니다. 이상 징후 후보는 아래 전용 섹션과 <code>qa anomalies</code> 로그를 참고하십시오. 영상 열림 확인을 통과한 증거도 최종 보고 전 판독자 재생 확인이 필요합니다. 판독 마크는 뷰어에서 내려받아 <code>import-marks</code>로 반영한 뒤 보고서를 재생성하면 함께 정리됩니다.</div>
   <div class="note" id="mark-legend">판독 마크 범례: 판독완료 = 회색 체크 · 중요 = 호박색 깃발 · 검증대기 = 보라 물음표</div>
 
   <h2>영상 색인</h2>
@@ -476,6 +476,10 @@ const sourcePaths = [...new Set([
   ...(Array.isArray(scanRuns) ? scanRuns : []).map(run => run?.source_path), scan.source_path, ...videos.map(listedIn)
 ].filter(path => path && !/[\\/]artifacts[\\/]extracted$/.test(path)))];
 
+const mergedCases = new Map();
+videos.forEach(video => {{
+  if (video.merged_from) mergedCases.set(video.merged_from, (mergedCases.get(video.merged_from) || 0) + 1);
+}});
 document.getElementById("processing").innerHTML = `<table>
   <tbody>
     <tr><th>케이스 ID</th><td>${{escapeHtml(manifest.case_id || "-")}}</td></tr>
@@ -485,6 +489,7 @@ document.getElementById("processing").innerHTML = `<table>
     <tr><th>취득</th><td>${{escapeHtml(manifest.acquisition_tool || "-")}} · evidence hash: <code>${{escapeHtml(manifest.evidence_hash || "-")}}</code></td></tr>
     <tr><th>비고</th><td>${{escapeHtml(manifest.notes || "-")}}</td></tr>
     <tr><th>소스 경로</th><td>${{sourcePaths.map(path => `<code>${{escapeHtml(path)}}</code>`).join("<br>") || "-"}}</td></tr>
+    ${{mergedCases.size ? `<tr><th>합친 케이스</th><td>${{[...mergedCases].map(([path, count]) => `<code>${{escapeHtml(path)}}</code> — 영상 ${{count}}개를 가져옴`).join("<br>")}}</td></tr>` : ""}}
     <tr><th>스캔 시각</th><td>${{fmtUnix(scan.scanned_unix)}} <span class="muted">(${{escapeHtml(scan.scanned_unix || "-")}})</span></td></tr>
     <tr><th>해시 모드</th><td>${{escapeHtml(hashMode)}}</td></tr>
     <tr><th>메타데이터 모드</th><td>${{escapeHtml(countText(probedCount, videos.length, "ffprobe 사용", "ffprobe 생략"))}}</td></tr>
@@ -542,7 +547,7 @@ document.getElementById("videos").innerHTML = videos.length ? `<table>
   <tbody>
     ${{videos.map(video => `<tr>
       <td>${{escapeHtml(video.id)}}</td>
-      <td><code>${{escapeHtml(video.relative_path || video.source_path)}}</code>${{listedIn(video) ? `<br><span class="muted">이미지: ${{escapeHtml(listedIn(video))}}</span>` : ""}}</td>
+      <td><code>${{escapeHtml(video.relative_path || video.source_path)}}</code>${{listedIn(video) ? `<br><span class="muted">이미지: ${{escapeHtml(listedIn(video))}}</span>` : ""}}${{video.merged_from ? `<br><span class="muted">합친 케이스에서 가져옴: ${{escapeHtml(video.merged_from)}}${{video.merged_from_id ? ` (그 케이스의 ${{escapeHtml(video.merged_from_id)}})` : ""}}</span>` : ""}}${{video.duplicate_of ? `<br><span class="muted">내용이 같은 영상: ${{escapeHtml(video.duplicate_of)}} (SHA-256 일치)</span>` : ""}}</td>
       <td>${{escapeHtml(video.source_profile?.vendor || "-")}}<br><code>${{escapeHtml(video.source_profile?.parser || "-")}}</code></td>
       <td>${{escapeHtml(video.video_codec || video.extension || "-")}} ${{video.width && video.height ? `(${{escapeHtml(video.width)}}x${{escapeHtml(video.height)}})` : ""}}</td>
       <td>${{fmtDuration(video.duration_seconds)}}</td>
@@ -1014,8 +1019,8 @@ document.getElementById("techniques").innerHTML = techniqueRows().length ? `<tab
   <tbody>
     ${{techniqueRows().map(row => {{
       const validation = row.historical ? null : validationForRow(row);
-      const status = validation?.validation_status || (row.indexed ? "색인됨 (재생성 검증 전)" : "candidate-unvalidated");
-      const reason = validation ? (validation.validation_note || validation.ffprobe_error || "-") : "재생성 검증 대기 — 판독자 재생 확인 필요";
+      const status = validation?.validation_status || (row.indexed ? "색인됨 (영상 열림 확인 전)" : "candidate-unvalidated");
+      const reason = validation ? (validation.validation_note || validation.ffprobe_error || "-") : "영상 열림 확인 대기 — 판독자 재생 확인 필요";
       return `<tr>
         <td>${{escapeHtml(row.id)}}</td>
         <td>${{escapeHtml(row.kind)}}</td>

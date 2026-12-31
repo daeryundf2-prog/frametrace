@@ -141,12 +141,12 @@ function chipModel(S, now) {
       detail: `${clips.running.length}건 진행 중` + (bytes > 0 ? JOIN + fmtBytes(bytes) : ""), elapsed: base + since, live: true };
   }
   if (cj && cj.outcome) return caseChip(cj, now);
-  if (joinReloadWaits) return { mode: "join", cls: "deferred", title: "이어붙이기 완료", detail: "새 데이터 반영 대기", elapsed: null };
+  if (joinReloadWaits) return { mode: "join", cls: "deferred", title: "이어붙이기 완료", detail: "새 결과가 준비되었습니다", elapsed: null };
   if (pv.notice) {
     if (pv.state === "failed") return { mode: "pipeline", cls: "failed", title: pv.enrichment ? "보강 실패" : "분석 실패", detail: pv.errorLine, elapsed: null };
     if (pv.state === "cancelled") return { mode: "pipeline", cls: "cancelled", title: "분석 중단됨", detail: "같은 소스로 다시 분석하면 이어서 진행합니다", elapsed: null };
     if (pv.state === "stopped") return { mode: "pipeline", cls: "cancelled", title: "보강 중단됨", detail: "해시·검증 미완료 — 검토는 계속할 수 있습니다", elapsed: null };
-    if (pv.state === "ready") return { mode: "pipeline", cls: "deferred", title: "보강 완료", detail: "새 데이터 반영 대기", elapsed: null };
+    if (pv.state === "ready") return { mode: "pipeline", cls: "deferred", title: "보강 완료", detail: "새 결과가 준비되었습니다", elapsed: null };
   }
   if (hasProject(S)) return { mode: "idle", cls: "idle", title: "작업", detail: "", elapsed: null };
   return null;
@@ -168,7 +168,8 @@ function chipHtml() {
   return `<button type="button" id="hBtnJobs" class="quiet h-chip-btn" aria-controls="hJobsSheet" aria-expanded="false" title="작업 시트 열기 (Alt+J)">` +
     `<span id="jobDot" class="h-dot" aria-hidden="true"></span>` +
     `<span class="h-chip-text"><b id="jobTitle"></b> <span id="jobDetail"></span></span>` +
-    `<span id="jobElapsed" class="h-chip-elapsed mono num"></span></button>`;
+    `<span id="jobElapsed" class="h-chip-elapsed mono num"></span></button>` +
+    `<button type="button" id="hBtnChipReload" title="썸네일과 확인 결과를 목록에 불러옵니다 — 판독 내용은 그대로 남습니다" hidden>화면에 불러오기</button>`;
 }
 function mountChip() {
   const host = $("jobPanel");
@@ -178,6 +179,7 @@ function mountChip() {
   return true;
 }
 const chipMounted = mountChip();
+if (chipMounted) $("hBtnChipReload").addEventListener("click", () => $("btnJobReload").click());
 let chipAnnounced = "";
 let chipLast = null;
 function renderChip() {
@@ -192,6 +194,8 @@ function renderChip() {
   $("jobTitle").textContent = m.title;
   $("jobDetail").textContent = m.detail;
   $("jobElapsed").textContent = m.elapsed == null ? "" : "경과 " + fmtClock(m.elapsed);
+  // The list keeps its "생성 중…" cards until this is pressed.
+  $("hBtnChipReload").hidden = !(m.cls === "deferred" && S.viewer && S.viewer.mounted);
   // The chip truncates; the full line is in its tooltip. Only state
   // changes are announced (elapsed ticks every second and must not be).
   const full = m.title + (m.detail ? " — " + m.detail : "");

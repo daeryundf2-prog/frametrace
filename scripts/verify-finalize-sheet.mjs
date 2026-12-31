@@ -654,6 +654,15 @@ await check('5 advanced: collapsed by default, holds data-adv x8, marks import, 
   await page.click('[data-adv="dfxml"]');
   await page.waitForFunction(() => document.getElementById('advOut').textContent === 'done');
   assert.deepEqual(S.posts.filter((p) => p.path === '/api/advanced').map((p) => p.body), [{ tool: 'dfxml', extra: '' }]);
+  // What a merge held back is said in the words of the screen.
+  const merged = await page.evaluate(() => finResultText([
+    'cases merged', 'merged records: 2', 'duplicates marked: 0', 'could not compare, not merged: 1', 'marks merged: 3',
+    'warning: /card/a.mp4: could not compare, not merged, annotations withheld: vid_000001 of /b (no hash) / vid_000010 of this case (no hash)',
+    'something new',
+  ].join('\n')));
+  assert.deepEqual(merged.split('\n').map((l) => l.trim()), ['가져온 영상: 2개',
+    '가져오지 않음 — 해시가 없어 같은 영상인지 비교하지 못한 영상: 1개. 두 케이스 모두 해시를 계산해 다시 분석한 뒤 합치십시오.',
+    '가져온 판독 표시: 3건', '· /card/a.mp4 — /b의 vid_000001, 이 케이스의 vid_000010', 'something new']);
   await page.context().close();
 });
 

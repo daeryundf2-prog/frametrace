@@ -1,4 +1,4 @@
-const STEP_NAMES = ["케이스 준비", "소스 등록", "스캔 · 색인", "재생성 검증", "리뷰 생성"];
+const STEP_NAMES = ["케이스 준비", "소스 등록", "스캔 · 색인", "영상 열림 확인", "리뷰 생성"];
 
 // U8: a 401 means the server is up but refused this page's proof (the
 // HttpOnly ft_token / ft_nonce cookie is missing or belongs to another

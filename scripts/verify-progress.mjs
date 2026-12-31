@@ -22,7 +22,7 @@
 // virtual timers, FTViewer/FTStore mocks (T2/T5 are not required).
 import { makeEnv, test, passedCount, assert } from './lib/shell-vm.mjs';
 
-const NAMES = ['케이스 준비', '소스 등록', '스캔 · 색인', '재생성 검증', '리뷰 생성'];
+const NAMES = ['케이스 준비', '소스 등록', '스캔 · 색인', '영상 열림 확인', '리뷰 생성'];
 const running = (over = {}) => ({
   ok: true, has_job: true, phase: 'running', busy: true, case_dir: '/cases/c2', step_names: NAMES,
   steps: ['done', 'running', 'pending', 'pending', 'pending'], index_generation: 2,
@@ -204,8 +204,9 @@ await test('5. enrichment finishing waits for the examiner (no reload behind the
   assert.equal(env.$('jobTitle').textContent, '보강 완료');
   assert.equal(env.$('btnJobReload').hidden, false);
   assert.equal(env.$('btnJobReload').textContent, '새 데이터 반영');
+  assert.equal(env.$('hBtnChipReload').hidden, false, 'the way on is on screen without opening the sheet');
   env.viewer.reloadResult = 'refused';
-  env.$('btnJobReload').click();
+  env.$('hBtnChipReload').click();
   await env.advance(50);
   assert.equal(env.viewer.reloadCalls.length, 1);
   assert.equal(env.$('btnJobReload').hidden, false, 'refused: still offered');
@@ -216,6 +217,7 @@ await test('5. enrichment finishing waits for the examiner (no reload behind the
   assert.equal(env.viewer.reloadCalls.length, 2);
   assert.equal(env.$('btnJobReload').hidden, true);
   assert.match(env.$('jobPanel').className, /\bidle\b/);
+  assert.equal(env.$('hBtnChipReload').hidden, true);
 });
 
 await test('5c. live index moved under the mounted viewer (FTViewer live-state): one source of truth, reload offered in the sheet', async () => {

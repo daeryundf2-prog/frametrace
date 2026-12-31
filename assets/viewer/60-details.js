@@ -109,12 +109,15 @@ function renderDetails() {
       // Unplayable container + workstation present: build the proxy once per
       // record automatically instead of leaving a dead <video> element.
       const auto = proxyAutoState.get(record.id) || "";
-      if (!auto) autoRequestProxy(record);
+      if (!auto && record.size !== 0) autoRequestProxy(record);
       const href = record.fileUrl || "";
       els.mediaStage.innerHTML = `<div class="fallback">` +
-        (auto.startsWith("failed:")
-          ? escapeHtml(tf("media.proxyAutoFail", { err: auto.slice(7), why }))
-          : escapeHtml(tf("media.proxyAuto", { why }))) +
+        (record.size === 0
+          ? escapeHtml(t("media.emptyFile"))
+          : auto.startsWith("failed:")
+            // ffmpeg could not read the file: its words stay in the tooltip.
+            ? `<span title="${escapeHtml(`${why}\n${auto.slice(7)}`)}">${escapeHtml(/Invalid data found|moov atom not found/.test(auto) ? t("media.cannotOpen") : tf("media.proxyAutoFail", { err: auto.slice(7) }))}</span>`
+            : escapeHtml(tf("media.proxyAuto", { why }))) +
         (href ? ` <a href="${escapeHtml(href)}" target="_blank">${escapeHtml(t("media.openOriginal"))}</a>` : "") +
         `</div>`;
     } else if (why) {
@@ -139,6 +142,14 @@ function renderDetails() {
         note.textContent = t("media.playError");
         note.title = v.error?.message || "";
         v.parentElement?.append(note);
+        // The player does not say why: a card that was taken out is not a
+        // video that needs a review copy.
+        if (/^https?:/.test(v.currentSrc)) {
+          fetch(v.currentSrc, { headers: { Range: "bytes=0-0" } }).then(r => {
+            const why = { 403: "media.notSameFile", 404: "media.notThere" }[r.status];
+            if (why) note.textContent = t(why);
+          }).catch(() => {});
+        }
       }, { once: true });
     });
     mediaRenderedFor = mediaKey;
@@ -240,7 +251,9 @@ function renderDetails() {
     if ((noteField.value.trim() ? noteField.value : "") !== noteText) noteField.value = noteText;
   } else {
     noteRow.dataset.key = noteKey;
-    noteRow.innerHTML = `<textarea id="evidenceNote" class="note-input" rows="1" placeholder="${t("note.placeholder")}" aria-label="${escapeHtml(t("note.placeholder"))}"${locked ? ` readonly aria-readonly="true" title="${escapeHtml(t(lockKey("save.readonlyEdit")))}"` : ""}>${escapeHtml(noteText)}</textarea>`;
+    // A key-press mark moves on to the next video: the field says whose it is.
+    const noteHint = escapeHtml(tf("note.placeholder", { name: shortNameOf(record) }));
+    noteRow.innerHTML = `<textarea id="evidenceNote" class="note-input" rows="1" placeholder="${noteHint}" aria-label="${noteHint}"${locked ? ` readonly aria-readonly="true" title="${escapeHtml(t(lockKey("save.readonlyEdit")))}"` : ""}>${escapeHtml(noteText)}</textarea>`;
     document.getElementById("evidenceNote").addEventListener("input", e => {
       if (refuseLockedEdit()) { e.target.value = state.notes[record.id] || ""; return; } // R5 U1
       const value = e.target.value;

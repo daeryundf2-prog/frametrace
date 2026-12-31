@@ -509,7 +509,7 @@ function markActive(status) {
     if (status === null) delete state.marks[id];
     else state.marks[id] = { status, marked_unix: Math.floor(Date.now() / 1000) };
     touchAnnotation(id);
-  }, tf("toast.markApplied", { n: 1, status: label }));
+  }, tf("toast.markOne", { name: shortNameOf(before[index]), status: label }));
   const after = filteredRecords();
   // R6 U8: the next record of the old list that the new one still holds —
   // by index map (the same memoised list in the common case: the very next).
