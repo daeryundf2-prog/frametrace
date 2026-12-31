@@ -655,18 +655,27 @@ fn image_cut_is_not_evidence_of_overwriting() {
     }
     assert_eq!(
         (summary.unknown, summary.overwritten, summary.partial),
-        (2, 0, 0)
+        (1, 0, 1)
     );
     assert_eq!(event["overwritten_units"], 0);
+    assert_eq!(event["beyond_image_units"], 1);
+    assert_eq!(event["grade"], "partial");
     assert_eq!(event["size_bytes"], 2 * cl);
-    for row in [cut, beyond] {
-        assert_eq!(row.grade, "unknown");
-        assert_eq!(row.overwritten_units, 0);
-        assert!(
-            row.note.contains("덮어쓰기 여부를 확인할 수 없습니다"),
-            "{}",
-            row.note
+    for (row, grade, missing, reason) in [
+        (
+            cut,
+            "partial",
+            1,
+            "이미지가 여기서 끝나 3 클러스터 중 1개는 읽을 수 없고",
+        ),
+        (beyond, "unknown", 3, "덮어쓰기 여부를 확인할 수 없습니다"),
+    ] {
+        assert_eq!(row.grade, grade);
+        assert_eq!(
+            (row.overwritten_units, row.beyond_image_units),
+            (0, missing)
         );
+        assert!(row.note.contains(reason), "{}", row.note);
         assert!(!row.note.contains("다른 파일이 쓰고 있어"));
     }
     assert!(beyond.byte_runs.is_empty());
@@ -683,7 +692,32 @@ fn image_cut_is_not_evidence_of_overwriting() {
     fs::remove_dir_all(case).unwrap();
     assert_eq!((cut.grade.as_str(), cut.overwritten_units), ("partial", 1));
     assert_eq!(cut.byte_runs[0].1, cl as u64);
-    assert!(cut.note.contains("1 클러스터는 읽을 수 있는 볼륨 범위 밖"));
+    assert_eq!(cut.beyond_image_units, 1);
+    assert!(cut.note.contains("이미지가 여기서 끝나"), "{}", cut.note);
+}
+
+#[test]
+fn client_summary_says_the_image_ends_inside_a_deleted_video() {
+    let mut fat = Fat32Builder::new(1, 200);
+    let file = fat.add_file(2, "20260304_100500.MP4", &mp4_bytes(1, 8 * 512));
+    fat.delete(&file, false);
+    let mut image = fat.build();
+    let end = crate::fatfs::Volume::open(std::io::Cursor::new(&image), 0)
+        .unwrap()
+        .cluster_offset(file.first + 3)
+        .unwrap();
+    image.truncate(end as usize);
+    let case = case_with_image("summary-cut", &image, 0, true);
+    fs::write(case.join("db/videos.jsonl"), "").unwrap();
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let moment = crate::client_summary::Moment::parse("2026-03-04 10:05", 0, 1).unwrap();
+    let html = crate::client_summary::render(&case, &moment).unwrap();
+    fs::remove_dir_all(case).unwrap();
+    let row = candidate(&rows, "20260304_100500.MP4");
+    assert_eq!((row.grade.as_str(), row.beyond_image_units), ("partial", 5));
+    let line = html.lines().find(|l| l.contains("10:05</td>")).unwrap();
+    assert!(line.contains("앞부분만 읽을 수 있습니다"), "{line}");
 }
 
 #[test]

@@ -958,7 +958,7 @@ function thumbHtml(record, displayName) {
 // Deleted-video triage grade (src/recovery_scan.rs): whether a live file
 // reuses the candidate's units now, and whether its first bytes match its
 // container. Text + colour, the scan's note as the tooltip.
-const RECOVERY_GRADE_CLASS = { intact: "ok", partial: "warn", overwritten: "failed", unknown: "candidate", unallocated: "candidate", frames: "candidate", tail: "candidate" };
+const RECOVERY_GRADE_CLASS = { intact: "ok", partial: "warn", cut: "warn", overwritten: "failed", unknown: "candidate", unallocated: "candidate", frames: "candidate", tail: "candidate" };
 function recoveryBadgeHtml(record) {
   const grade = record.recoveryGrade;
   if (!grade || !RECOVERY_GRADE_CLASS[grade]) return "";

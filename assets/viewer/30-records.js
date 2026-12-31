@@ -1279,7 +1279,8 @@ function recoveryRecord(row) {
     fragment: !entry,
     indexStatus: read ? "active" : "recovery-pending",
     modifiedUnix: null,
-    recoveryGrade: row.grade,
+    // Missing behind the end of the image is not overwritten.
+    recoveryGrade: row.grade === "partial" && !row.overwritten_units ? "cut" : row.grade,
     recoveryHeaderOk: row.header_ok,
     recoverySizeExact: !!row.size_exact || !!read,
     warnings: read && Array.isArray(read.warnings) ? [...read.warnings] : [],

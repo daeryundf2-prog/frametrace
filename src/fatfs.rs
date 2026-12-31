@@ -177,6 +177,8 @@ pub struct Layout {
     /// Of the unread clusters, those outside the addressable volume.
     /// Their allocation is unknown, not evidence of another file.
     pub outside_units: u64,
+    /// Of those, clusters the volume has but the image ends before.
+    pub beyond_image_units: u64,
     /// The extents are known (exFAT NoFatChain), not assumed contiguous.
     pub exact: bool,
     pub first_cluster: u32,
@@ -210,6 +212,8 @@ pub struct Volume<R> {
     cluster_count: u64,
     /// Data clusters the boot sector states, in the image or not.
     declared_clusters: u64,
+    /// Data clusters the image holds, whatever the volume states.
+    image_clusters: u64,
     root_cluster: u32,
     /// FAT32, from the last walk: a deleted entry still has a high cluster
     /// word that names a cluster of the volume.
@@ -989,6 +993,7 @@ impl<R: Read + Seek> Volume<R> {
             heap_offset: 0,
             cluster_count: 0,
             declared_clusters: 0,
+            image_clusters: 0,
             root_cluster: 0,
             high_word_kept: false,
             start_claims: HashMap::new(),
@@ -1109,6 +1114,7 @@ impl<R: Read + Seek> Volume<R> {
         }
         self.cluster_count = count;
         self.declared_clusters = declared;
+        self.image_clusters = in_image;
         self.alloc = vec![0u64; count.div_ceil(64) as usize];
         if u64::from(self.root_cluster) < 2 || u64::from(self.root_cluster) - 2 >= count {
             return Err(format!(
@@ -1820,6 +1826,7 @@ impl<R: Read + Seek> Volume<R> {
         if self.cluster_offset(first).is_none() {
             layout.overwritten_units = total;
             layout.outside_units = total;
+            layout.beyond_image_units = self.beyond_image(first, total);
             layout.truncated = true;
             return Ok(layout);
         }
@@ -1855,6 +1862,9 @@ impl<R: Read + Seek> Volume<R> {
             .iter()
             .map(|(_, bytes)| bytes.div_ceil(self.cluster_bytes))
             .sum();
+        if layout.outside_units > 0 {
+            layout.beyond_image_units = self.beyond_image(first, total);
+        }
         // Exact extents counted their skipped clusters above; an assumed or
         // cut-short run owes the rest of the file.
         if !layout.exact || layout.truncated {
@@ -1867,6 +1877,17 @@ impl<R: Read + Seek> Volume<R> {
             layout.head = head;
         }
         Ok(layout)
+    }
+
+    /// Of the `total` clusters from `first`, those of the volume that lie
+    /// behind the end of the image.
+    fn beyond_image(&self, first: u32, total: u64) -> u64 {
+        let first = u64::from(first);
+        if first < 2 {
+            return 0;
+        }
+        let end = (first + total).min(self.declared_clusters + 2);
+        end.saturating_sub(first.max(self.image_clusters + 2))
     }
 
     fn read_head(&mut self, cluster: u32) -> Res<Vec<u8>> {

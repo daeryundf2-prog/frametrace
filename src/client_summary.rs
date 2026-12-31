@@ -59,6 +59,8 @@ enum State {
     Kept,
     Whole,
     Partly,
+    /// The image ends partway through it.
+    Cut,
     Overwritten,
     /// Its place is in use, but not provably by a later recording.
     Taken,
@@ -74,6 +76,9 @@ impl State {
                 "지워졌지만 저장된 자리는 현재 다른 파일이 쓰지 않습니다. 재생해서 확인해야 합니다."
             }
             State::Partly => "지워졌고, 저장된 자리의 일부만 남아 있습니다.",
+            State::Cut => {
+                "지워졌고, 저장장치 복사본이 영상 중간에서 끝나 앞부분만 읽을 수 있습니다. 나머지가 남아 있는지는 알 수 없습니다."
+            }
             State::Overwritten => "지워졌고, 저장된 자리를 나중에 녹화된 영상이 쓰고 있습니다.",
             State::Taken => "지워졌고, 저장된 자리를 다른 파일이 쓰고 있습니다.",
             State::Unclear => "지워졌고, 남아 있는지 알 수 없습니다.",
@@ -195,6 +200,9 @@ fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
             // Free now does not mean unused since deletion: a later file may
             // itself have been deleted, leaving the original content uncertain.
             (_, "intact") if row.replaced_by.is_empty() => State::Whole,
+            (_, "partial") if row.beyond_image_units > 0 && row.overwritten_units == 0 => {
+                State::Cut
+            }
             (_, "partial") => State::Partly,
             (_, "overwritten")
                 if row.replaced_by.iter().any(|file| {
@@ -340,7 +348,13 @@ fn page_with_stale(
     let count = |states: &[State]| found.iter().filter(|r| states.contains(&r.state)).count();
     let kept = count(&[State::Kept]);
     let overwritten = count(&[State::Overwritten]);
-    let open = count(&[State::Whole, State::Partly, State::Taken, State::Unclear]);
+    let open = count(&[
+        State::Whole,
+        State::Partly,
+        State::Cut,
+        State::Taken,
+        State::Unclear,
+    ]);
     let pieces = count(&[State::Piece]);
     let real = |device: i64| moment.real(device);
     let precise = moment.at.rem_euclid(60) != 0;

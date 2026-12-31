@@ -91,6 +91,10 @@ pub struct RecoveryCandidate {
     pub stream_offset: Option<u64>,
     pub total_units: u64,
     pub overwritten_units: u64,
+    /// [`SOURCE_FAT_ENTRY`] rows: clusters of the file behind the end of the
+    /// image. They are missing, but nothing says they were overwritten.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub beyond_image_units: u64,
     /// `intact` | `partial` | `overwritten` | `unknown` | `unallocated`.
     pub grade: String,
     #[serde(default)]
@@ -142,6 +146,10 @@ pub const STREAM_UNALLOCATED: &str = "unallocated";
 /// Allocated files past their current content: preallocated (format-free)
 /// recordings' older footage, reserved recording files.
 pub const STREAM_TAILS: &str = "allocated-tails";
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
 
 fn default_stream() -> String {
     STREAM_UNALLOCATED.to_string()
@@ -948,6 +956,7 @@ fn add_region_candidates(
             stream_offset: Some(hit.offset),
             total_units: size.div_ceil(unit),
             overwritten_units: 0,
+            beyond_image_units: 0,
             grade: grade.to_string(),
             header_ok: Some(true),
             preview_path: format!("{}/{name}", region.preview_dir),
@@ -1030,6 +1039,7 @@ fn add_region_candidates(
             stream_offset: Some(run.start),
             total_units: size.div_ceil(unit),
             overwritten_units: 0,
+            beyond_image_units: 0,
             grade: "frames".to_string(),
             header_ok: None,
             preview_path: format!("{}/{name}", region.preview_dir),
@@ -1617,6 +1627,9 @@ fn native_note(
     notes.push(match grade {
         "intact" if layout.exact => "데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다".to_string(),
         "intact" => "가정한 데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다 — 나뉘어 저장된 파일이었다면 뒷부분이 다른 내용일 수 있습니다".to_string(),
+        "partial" if overwritten == 0 && layout.outside_units > 0 => {
+            "읽을 수 있는 앞부분을 현재 다른 파일이 쓰고 있지 않습니다".to_string()
+        }
         "partial" if layout.exact => format!(
             "데이터 영역 {overwritten}/{total} 클러스터를 현재 다른 파일이 쓰고 있어 건너뛰었습니다 — 그 부분은 빠져 있습니다"
         ),
@@ -1630,12 +1643,23 @@ fn native_note(
         ),
         _ => "유효 길이가 0이라 읽을 데이터가 없습니다".to_string(),
     });
-    if layout.outside_units > 0 {
+    // The image ends partway through the file.
+    let cut = if layout.runs.is_empty() {
+        0
+    } else {
+        layout.beyond_image_units
+    };
+    if cut > 0 {
+        notes.push(format!(
+            "이미지가 여기서 끝나 {total} 클러스터 중 {cut}개는 읽을 수 없고, 덮어쓰기 여부도 알 수 없습니다"
+        ));
+    }
+    if layout.outside_units > cut {
         notes.push(format!(
             "{} 클러스터는 읽을 수 있는 볼륨 범위 밖이라 덮어쓰기 여부를 확인할 수 없습니다",
-            layout.outside_units
+            layout.outside_units - cut
         ));
-    } else if layout.truncated {
+    } else if layout.truncated && cut == 0 {
         notes.push("기록된 파일 크기가 읽을 수 있는 볼륨 범위를 넘습니다".to_string());
     }
     if layout.alias_refused == Some(crate::fatfs::AliasRefusal::HighWordKept) {
@@ -1782,10 +1806,11 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         summary.deleted_entries += 1;
         let overwritten = layout.overwritten_units - layout.outside_units;
         let contested = layout.alias_refused == Some(crate::fatfs::AliasRefusal::Contested);
-        let grade = if contested
-            || layout.outside_units > 0 && (overwritten == 0 || layout.runs.is_empty())
-        {
+        let grade = if contested || layout.outside_units > 0 && layout.runs.is_empty() {
             "unknown"
+        } else if layout.outside_units > 0 {
+            // Some of it can be read, the rest cannot.
+            "partial"
         } else {
             grade(layout.total_units, overwritten)
         };
@@ -1887,6 +1912,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             stream_offset: None,
             total_units: layout.total_units,
             overwritten_units: overwritten,
+            beyond_image_units: layout.beyond_image_units,
             grade: grade.to_string(),
             header_ok: header,
             preview_path,
@@ -2510,6 +2536,7 @@ fn scan_deleted_tsk(
             stream_offset: None,
             total_units: total,
             overwritten_units: overwritten,
+            beyond_image_units: 0,
             grade: grade.to_string(),
             header_ok: header,
             preview_path,
@@ -3194,7 +3221,7 @@ pub(crate) fn publish_fat_entry(
     crate::tsk::append_tsk_audit(
         case_dir,
         &format!(
-            "{{\"schema_version\":1,\"event\":\"recover-fat-entry\",\"backend\":\"fat-native\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",{},\"partition_offset\":{},\"card_path\":\"{}\",\"byte_runs\":[{}],\"declared_size\":{},\"size_bytes\":{written},\"unreadable_bytes\":{unreadable},\"total_units\":{},\"overwritten_units\":{},\"grade\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\"}}",
+            "{{\"schema_version\":1,\"event\":\"recover-fat-entry\",\"backend\":\"fat-native\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",{},\"partition_offset\":{},\"card_path\":\"{}\",\"byte_runs\":[{}],\"declared_size\":{},\"size_bytes\":{written},\"unreadable_bytes\":{unreadable},\"total_units\":{},\"overwritten_units\":{},\"beyond_image_units\":{},\"grade\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\"}}",
             now_unix()?,
             json_escape(&candidate.id),
             json_escape(&candidate.image_path),
@@ -3205,6 +3232,7 @@ pub(crate) fn publish_fat_entry(
             candidate.size_bytes,
             candidate.total_units,
             candidate.overwritten_units,
+            candidate.beyond_image_units,
             json_escape(&candidate.grade),
             json_escape(&target.to_string_lossy()),
         ),
