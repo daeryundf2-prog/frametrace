@@ -30,9 +30,19 @@ pub(super) fn reassemble_fragments(
     artifacts: &mut Vec<CarvedArtifact>,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    reassemble_fragments_tagged(source, case_dir, source_size, artifacts, warnings, "test")
+    reassemble_fragments_tagged(
+        source,
+        case_dir,
+        source_size,
+        artifacts,
+        warnings,
+        "test",
+        u64::MAX,
+    )
+    .map(|_| ())
 }
 
+/// Returns (bytes written, hypotheses not written due to the output limit).
 pub(super) fn reassemble_fragments_tagged(
     source: &Path,
     case_dir: &Path,
@@ -40,14 +50,15 @@ pub(super) fn reassemble_fragments_tagged(
     artifacts: &mut Vec<CarvedArtifact>,
     warnings: &mut Vec<String>,
     run_tag: &str,
-) -> Result<(), String> {
+    budget: u64,
+) -> Result<(u64, usize), String> {
     let regions = anonymous_regions(artifacts, source_size);
     let mut joins: Vec<JoinSpec> = Vec::new();
     ts_cc_joins(source, artifacts, &mut joins, warnings);
     mp4_bifragment_joins(source, artifacts, &regions, &mut joins, warnings);
     if joins.len() > MAX_REASSEMBLED {
         warnings.push(format!(
-            "reassembly emitted the first {} join hypotheses; {} more were discarded",
+            "reassembly selected the first {} join hypotheses; {} more were discarded",
             MAX_REASSEMBLED,
             joins.len() - MAX_REASSEMBLED
         ));
@@ -59,12 +70,17 @@ pub(super) fn reassemble_fragments_tagged(
         .map(|artifact| (artifact.sha256.clone(), artifact.id.clone()))
         .collect();
     let carve_dir = case_dir.join("artifacts/carved");
+    let mut written = 0;
+    let join_count = joins.len();
     for (index, join) in joins.into_iter().enumerate() {
+        let total: u64 = join.ranges.iter().map(|(_, len)| len).sum();
+        if total > budget - written {
+            return Ok((written, join_count - index));
+        }
         // Run-unique like carve ids (E4).
         let id = format!("reasm_{run_tag}_{:06}", index + 1);
         let output_path =
             unique_path(&carve_dir.join(format!("{}_{:012x}.{}", id, join.offset, join.extension)));
-        let total: u64 = join.ranges.iter().map(|(_, len)| len).sum();
         crate::diskspace::ensure_available(&output_path, total, "carve-file --reassemble")?;
         copy_ranges(source, &join.ranges, &output_path).map_err(|err| {
             format!(
@@ -99,8 +115,9 @@ pub(super) fn reassemble_fragments_tagged(
             run_id: Some(run_tag.to_string()),
             carved_unix: Some(now_unix()?),
         });
+        written += total;
     }
-    Ok(())
+    Ok((written, 0))
 }
 
 /// Disk regions not claimed by any artifact's carved extent: before the
@@ -286,7 +303,7 @@ pub(super) fn flush_ts_group(
         ),
     });
     warnings.push(format!(
-        "reassembled {} TS fragments into one weak join hypothesis (continuity counters line up; about 1-in-16 chance agreement per boundary PID)",
+        "found one weak join hypothesis for {} TS fragments (continuity counters line up; about 1-in-16 chance agreement per boundary PID)",
         group.len()
     ));
 }

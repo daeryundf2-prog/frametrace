@@ -835,14 +835,24 @@ pub fn carve_file(
     }
 
     if options.reassemble {
-        reassemble_fragments_tagged(
+        let (joined_bytes, skipped) = reassemble_fragments_tagged(
             &source_path,
             case_dir,
             source_size,
             &mut artifacts,
             &mut warnings,
             &run_tag,
+            options.max_total_bytes.saturating_sub(carved_bytes),
         )?;
+        carved_bytes += joined_bytes;
+        if skipped > 0 {
+            total_bytes_limit_reached = true;
+            uncarved_candidates += skipped;
+            warnings.push(format!(
+                "total output limit of {} bytes reached during reassembly ({} bytes written): {} reassembly candidate(s) not written; rerun with a higher --max-total-bytes",
+                options.max_total_bytes, carved_bytes, skipped
+            ));
+        }
     }
 
     // E3: suppressed spans are reported, and any part of one that no
