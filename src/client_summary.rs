@@ -216,11 +216,16 @@ fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
 }
 
 /// `1월 15일 14:17` or, on the day already named, `14:17`.
-fn spoken(seconds: i64, day: Option<&str>) -> String {
+fn spoken(seconds: i64, day: Option<&str>, precise: bool) -> String {
     let stamp = display_stamp(seconds);
-    let (date, time) = (&stamp[..10], &stamp[11..16]);
+    let date = &stamp[..10];
+    let time = if precise {
+        &stamp[11..]
+    } else {
+        &stamp[11..16]
+    };
     if day.is_some_and(|other| other[..4] != date[..4]) {
-        return format!("{}년 {}", &date[..4], spoken(seconds, None));
+        return format!("{}년 {}", &date[..4], spoken(seconds, None, precise));
     }
     if day == Some(date) {
         time.to_string()
@@ -234,12 +239,13 @@ fn spoken(seconds: i64, day: Option<&str>) -> String {
     }
 }
 
-fn span(from: i64, to: i64) -> String {
-    let start = spoken(from, None);
-    if to.div_euclid(60) == from.div_euclid(60) {
+fn span(from: i64, to: i64, precise: bool) -> String {
+    let start = spoken(from, None, precise);
+    if from == to || (!precise && to.div_euclid(60) == from.div_euclid(60)) {
         start
     } else {
-        format!("{start}~{}", spoken(to, Some(&display_stamp(from)[..10])))
+        let end = spoken(to, Some(&display_stamp(from)[..10]), precise);
+        format!("{start}~{end}")
     }
 }
 
@@ -337,6 +343,7 @@ fn page_with_stale(
     let open = count(&[State::Whole, State::Partly, State::Taken, State::Unclear]);
     let pieces = count(&[State::Piece]);
     let real = |device: i64| moment.real(device);
+    let precise = moment.at.rem_euclid(60) != 0;
     let (first, last) = (
         moment.at - moment.minutes * 60,
         moment.at + moment.minutes * 60,
@@ -434,12 +441,12 @@ fn page_with_stale(
             // A long list helps nobody.
             [(first, _), _, _, .., (_, last)] => format!(
                 "{}부터 {} 사이에 여러 번",
-                with_year(first, spoken(first, None)),
-                with_year(last, spoken(last, None))
+                with_year(first, spoken(first, None, precise)),
+                with_year(last, spoken(last, None, precise))
             ),
             _ => later
                 .iter()
-                .map(|(from, to)| with_year(*from, span(*from, *to)))
+                .map(|(from, to)| with_year(*from, span(*from, *to, precise)))
                 .collect::<Vec<_>>()
                 .join(" → "),
         };
@@ -454,8 +461,8 @@ fn page_with_stale(
         };
         rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{} {}개</td><td>{state}</td></tr>\n",
-            span(real(line.from), real(line.to)),
-            span(line.from, line.to),
+            span(real(line.from), real(line.to), precise),
+            span(line.from, line.to, precise),
             line.kind,
             line.count
         ));
@@ -514,7 +521,7 @@ tr {{ break-inside: avoid; }}
 </ul>
 </body></html>
 "#,
-        span(first, last),
+        span(first, last, precise),
         points
             .iter()
             .map(|point| format!("<li>{point}</li>\n"))
@@ -578,6 +585,32 @@ mod tests {
         assert!(html.contains("<td>1월 15일 14:40~14:41</td>"));
         assert!(html.contains("상시 녹화 2개") && html.contains("충격 감지 녹화 1개"));
         assert!(html.contains("1월 15일 17:20~17:21 → 1월 16일 09:50~09:51"));
+    }
+
+    #[test]
+    fn second_resolution_windows_show_the_boundaries_used_for_counting() {
+        let root = crate::util::unique_dir(&std::env::temp_dir().join("ft-summary-seconds"));
+        std::fs::create_dir(root.join("db")).unwrap();
+        // The real clock is one hour ahead. Include both endpoints, but
+        // not the recordings one second beyond them.
+        let rows = ["225929", "225930", "230115", "230130", "230131"]
+            .map(|time| format!(r#"{{"id":"{time}","source_path":"20261231_{time}.mp4"}}"#));
+        std::fs::write(root.join("db/videos.jsonl"), rows.join("\n")).unwrap();
+        let page = |at| render(&root, &Moment::parse(at, 60, 1).unwrap()).unwrap();
+        let on_minute = page("2027-01-01 00:00");
+        let later = page("2027-01-01 00:00:30");
+        std::fs::remove_dir_all(root).unwrap();
+        let window = |html: &str| {
+            html.lines()
+                .find(|line| line.contains("확인한 시간대"))
+                .unwrap()
+                .to_owned()
+        };
+        assert!(on_minute.contains("2개가 남아 있습니다"));
+        assert!(later.contains("3개가 남아 있습니다"));
+        assert_ne!(window(&on_minute), window(&later));
+        assert!(window(&later).contains("12월 31일 23:59:30~2027년 1월 1일 00:01:30"));
+        assert!(later.contains("<td>12월 31일 22:59:30~23:01:30</td>"));
     }
 
     #[test]
