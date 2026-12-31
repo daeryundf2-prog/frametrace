@@ -1101,35 +1101,49 @@ pub fn resolve_video_source(case_dir: &Path, selector: &str) -> Result<PathBuf, 
         )
     })?;
 
+    let mut selected: Option<PathBuf> = None;
     for line in text.lines().skip(1) {
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 3 {
+        let mut fields = line.split('\t');
+        let (Some(id), Some(source), Some(relative)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if id_shaped && selector != id {
             continue;
         }
-        let id = fields[0];
-        let source_path = tsv_unescape(fields[1]);
-        let relative_path = tsv_unescape(fields[2]);
-        let matched = if id_shaped {
-            selector == id
-        } else {
-            selector == id || selector == source_path || selector == relative_path
-        };
-        if matched {
-            let path = PathBuf::from(&source_path);
-            crate::lazy_extract::ensure_materialized(case_dir, &path)?;
-            if path.is_file() {
-                return canonicalize_display(&path)
-                    .map_err(|err| format!("failed to canonicalize source path: {err}"));
-            }
-            return Err(format!(
-                "indexed source file no longer exists: {source_path}"
-            ));
+        let source = tsv_unescape(source);
+        if selector != id && selector != source && selector != tsv_unescape(relative) {
+            continue;
         }
+        let path = PathBuf::from(source);
+        if let Some(prior) = &selected {
+            if crate::scan::source_key(prior) != crate::scan::source_key(&path) {
+                return Err(conflicting_selector(selector));
+            }
+        } else {
+            selected = Some(path);
+        }
+    }
+    if let Some(path) = selected {
+        crate::lazy_extract::ensure_materialized(case_dir, &path)?;
+        if path.is_file() {
+            return canonicalize_display(&path)
+                .map_err(|err| format!("failed to canonicalize source path: {err}"));
+        }
+        return Err(format!(
+            "indexed source file no longer exists: {}",
+            path.display()
+        ));
     }
 
     Err(format!(
         "video selector not found: {selector} (use an indexed id like vid_000001 or a source path)"
     ))
+}
+
+fn conflicting_selector(selector: &str) -> String {
+    format!("ambiguous video selector {selector}: different indexed files; specify the full path")
 }
 
 /// R6-I10: [`resolve_video_source`] through `db/videos.jsonl`, which keeps
@@ -1154,11 +1168,18 @@ fn resolve_through_records(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     };
-    let found = match rows
+    let mut by_id = rows
         .iter()
-        .find(|row| field(row, "id").as_deref() == Some(selector))
-    {
-        Some(row) => row,
+        .filter(|row| row["id"].as_str() == Some(selector));
+    let found = match by_id.next() {
+        Some(row) => {
+            if by_id.any(|other| {
+                crate::model::record_path_key(row) != crate::model::record_path_key(other)
+            }) {
+                return Some(Err(conflicting_selector(selector)));
+            }
+            row
+        }
         None if id_shaped => return None,
         None => {
             let matches: Vec<&serde_json::Value> = rows
@@ -1348,6 +1369,46 @@ mod tests {
         let err = super::resolve_video_source(&dir, &display).unwrap_err();
         assert!(err.contains("2 indexed files"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflicting_index_selectors_do_not_choose_the_first_recording() {
+        let dir = crate::util::unique_dir(&std::env::temp_dir().join("ft-conflicting-videos"));
+        let db = dir.join("db");
+        std::fs::create_dir(&db).unwrap();
+        let mut jsonl = String::new();
+        let mut tsv = String::from("id\tsource_path\trelative_path\n");
+        for (id, name, relative) in [
+            ("vid_000001", "first.mp4", "same.mp4"),
+            ("vid_000002", "known.mp4", "known.mp4"),
+            ("vid_000001", "last.mp4", "same.mp4"),
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, name).unwrap();
+            let row = serde_json::json!({"id":id,"source_path":file,"relative_path":relative});
+            jsonl.push_str(&format!("{row}\n"));
+            tsv.push_str(&format!("{id}\t{}\t{relative}\n", file.display()));
+        }
+        std::fs::write(db.join("video_paths.tsv"), tsv).unwrap();
+        std::fs::write(db.join("videos.jsonl"), jsonl).unwrap();
+        let resolve = |s| super::resolve_video_source(&dir, s);
+        let mut chosen = Vec::new();
+        for format in ["jsonl", "tsv"] {
+            if format == "tsv" {
+                std::fs::remove_file(db.join("videos.jsonl")).unwrap();
+            }
+            assert_eq!(
+                std::fs::read(resolve("vid_000002").unwrap()).unwrap(),
+                b"known.mp4"
+            );
+            for selector in ["vid_000001", "same.mp4"] {
+                if let Ok(file) = resolve(selector) {
+                    chosen.push((format, selector, std::fs::read_to_string(file).unwrap()));
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(chosen.is_empty(), "{chosen:?}");
     }
 
     #[test]
