@@ -230,6 +230,42 @@ fn import_marks_without_a_time_preserves_the_original_decision_time() {
 }
 
 #[test]
+fn import_marks_without_a_time_dates_another_examiners_decision_anew() {
+    use frametrace::case_db::load_review_marks;
+
+    let root = unique_temp_dir("marks-examiner-time");
+    let case_dir = root.join("case");
+    assert_success(&run(&["init-case", path(&case_dir)]));
+    let input = root.join("marks.json");
+    let import = |marks: serde_json::Value| {
+        fs::write(&input, serde_json::json!({"marks":marks}).to_string()).unwrap();
+        assert_success(&run(&["import-marks", path(&case_dir), path(&input)]));
+        let mark = load_review_marks(&case_dir).unwrap().remove(0);
+        (mark.examiner, mark.marked_unix)
+    };
+    let kim = (Some("Kim".to_string()), 123);
+    assert_eq!(
+        import(
+            serde_json::json!([{"id":"a","status":"important","marked_unix":123,"examiner":"Kim"}])
+        ),
+        kim
+    );
+    assert_eq!(
+        import(serde_json::json!([{"id":"a","status":"important","examiner":"Kim"}])),
+        kim
+    );
+    assert_eq!(
+        import(serde_json::json!([{"id":"a","status":"important","note":"확인"}])),
+        kim
+    );
+    let (examiner, marked) =
+        import(serde_json::json!([{"id":"a","status":"important","examiner":"Lee"}]));
+    assert_eq!(examiner.as_deref(), Some("Lee"));
+    assert!(marked > 123, "Lee did not decide at Kim's time");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn export_marks_restores_full_and_one_sided_ranges() {
     let root = unique_temp_dir("marks-ranges");
     let case_dir = root.join("case");

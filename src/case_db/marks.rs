@@ -330,10 +330,12 @@ fn upsert_mark(
 ) -> Result<bool, String> {
     let old = read_stored_mark(tx, &mark.record_id)?;
     let mut new = merged_mark(old.as_ref(), mark);
-    // Import time dates a new decision, not a replay or a note edit.
+    // Import time dates a new decision, not a replay or a note edit. The same
+    // status from another examiner is a decision of its own.
     if inferred_time
         && let Some(previous) = &old
         && previous.status == new.status
+        && previous.examiner == new.examiner
     {
         new.marked_unix = previous.marked_unix;
     }
