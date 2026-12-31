@@ -57,6 +57,10 @@ impl Moment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum State {
     Kept,
+    /// Its file is there, but ffprobe could not open it.
+    Unopened,
+    /// A file name without a byte of content.
+    Empty,
     Whole,
     Partly,
     /// The image ends partway through it.
@@ -72,6 +76,10 @@ impl State {
     fn text(self) -> &'static str {
         match self {
             State::Kept => "영상이 남아 있습니다.",
+            State::Unopened => {
+                "파일은 있지만 영상이 열리지 않았습니다. 손상되었거나 전용 재생 프로그램이 필요할 수 있습니다."
+            }
+            State::Empty => "파일 이름만 있고 내용이 비어 있습니다(0바이트).",
             State::Whole => {
                 "지워졌지만 저장된 자리는 현재 다른 파일이 쓰지 않습니다. 재생해서 확인해야 합니다."
             }
@@ -94,6 +102,8 @@ struct Recording {
     /// What the camera recorded it as, by the folder it is in.
     kind: &'static str,
     state: State,
+    /// Further files with exactly its content.
+    copies: usize,
     /// Start times of the recordings now or later in its place.
     replaced: Vec<i64>,
 }
@@ -152,7 +162,8 @@ fn live_recordings(
         }
     };
     let mut stale = 0;
-    let mut found = Vec::new();
+    let mut found: Vec<Recording> = Vec::new();
+    let (mut untimed, mut hashes) = (Vec::new(), std::collections::HashMap::new());
     let lines = text.lines().filter(|line| !line.trim().is_empty());
     for line in lines.chain(stored.iter().map(String::as_str)) {
         let row: serde_json::Value = serde_json::from_str(line)
@@ -172,15 +183,52 @@ fn live_recordings(
         else {
             continue;
         };
-        if let Some(start) = name_time(source) {
-            found.push(Recording {
-                start,
-                kind: kind_of(source),
-                state: State::Kept,
-                replaced: Vec::new(),
-            });
+        let state = if row["size_bytes"] == 0 {
+            State::Empty
+        } else if row["ffprobe_error"]
+            .as_str()
+            .is_some_and(|why| why != "ffprobe skipped")
+        {
+            State::Unopened
         } else {
-            unplaced.live += 1;
+            State::Kept
+        };
+        let hash = row["sha256"].as_str().filter(|_| state != State::Empty);
+        let Some(start) = name_time(source) else {
+            if state != State::Empty {
+                untimed.push(hash.map(str::to_owned));
+            }
+            continue;
+        };
+        // A merged case or a copy on the card is not a second recording.
+        if let Some(hash) = hash {
+            let first = *hashes
+                .entry((hash.to_owned(), start))
+                .or_insert(found.len());
+            if let Some(first) = found.get_mut(first) {
+                first.copies += 1;
+                continue;
+            }
+        }
+        found.push(Recording {
+            start,
+            kind: kind_of(source),
+            state,
+            copies: 0,
+            replaced: Vec::new(),
+        });
+    }
+    let mut timed = std::collections::HashMap::new();
+    for ((hash, _), at) in hashes {
+        let first = timed.entry(hash).or_insert(at);
+        *first = at.min(*first);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for hash in untimed {
+        match hash {
+            Some(hash) if timed.contains_key(&hash) => found[timed[&hash]].copies += 1,
+            Some(hash) if !seen.insert(hash.clone()) => {}
+            _ => unplaced.live += 1,
         }
     }
     Ok((found, stale))
@@ -214,6 +262,7 @@ fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
             (_, "overwritten") => State::Taken,
             _ => State::Unclear,
         },
+        copies: 0,
         replaced: row
             .replaced_by
             .iter()
@@ -346,7 +395,10 @@ fn page_with_stale(
     stale: usize,
 ) -> String {
     let count = |states: &[State]| found.iter().filter(|r| states.contains(&r.state)).count();
-    let kept = count(&[State::Kept]);
+    let kept = count(&[State::Kept, State::Unopened]);
+    let unopened = count(&[State::Unopened]);
+    let empty = count(&[State::Empty]);
+    let copies: usize = found.iter().map(|r| r.copies).sum();
     let overwritten = count(&[State::Overwritten]);
     let open = count(&[
         State::Whole,
@@ -375,6 +427,21 @@ fn page_with_stale(
         "이 시간대에 시작된 것으로 확인되는 녹화 중 <b>온전히 남아 있는 것은 없습니다.</b>"
             .to_string()
     });
+    if unopened > 0 {
+        points.push(format!(
+            "<b>그중 {unopened}개는 파일은 있지만 영상이 열리지 않았습니다.</b> 손상되었거나 전용 재생 프로그램이 필요할 수 있습니다."
+        ));
+    }
+    if empty > 0 {
+        points.push(format!(
+            "이름만 있고 내용이 없는 빈 파일 {empty}개는 남은 영상 수에 넣지 않았습니다."
+        ));
+    }
+    if copies > 0 {
+        points.push(format!(
+            "내용이 똑같은 사본 {copies}개는 따로 세지 않았습니다."
+        ));
+    }
     if stale > 0 {
         points.push(format!(
             "직전 스캔에서 확인 불가: 이전 색인 {stale}개는 잔존 집계에서 제외했습니다."
@@ -518,7 +585,7 @@ tr {{ break-inside: avoid; }}
 @media print {{ body {{ padding: 0; max-width: none; }} }}
 </style></head><body>
 <h1>영상 확인 요약</h1>
-<p class="when">확인한 시간대: {}</p>
+<p class="when">확인한 시간대: {}년 {}</p>
 <h2>결론</h2>
 <ul>
 {}</ul>
@@ -535,6 +602,7 @@ tr {{ break-inside: avoid; }}
 </ul>
 </body></html>
 "#,
+        &display_stamp(first)[..4],
         span(first, last, precise),
         points
             .iter()
@@ -572,6 +640,7 @@ mod tests {
             start: secs(start),
             kind: kind_of("normal/a.avi"),
             state: State::Overwritten,
+            copies: 0,
             replaced: by.iter().map(|t| secs(t)).collect(),
         };
         let found = [
@@ -579,6 +648,7 @@ mod tests {
                 start: secs("2026-01-15 02:11:20"),
                 kind: kind_of("D:\\EVENT\\a.avi"),
                 state: State::Kept,
+                copies: 0,
                 replaced: Vec::new(),
             },
             gone(
@@ -625,6 +695,39 @@ mod tests {
         assert_ne!(window(&on_minute), window(&later));
         assert!(window(&later).contains("12월 31일 23:59:30~2027년 1월 1일 00:01:30"));
         assert!(later.contains("<td>12월 31일 22:59:30~23:01:30</td>"));
+    }
+
+    #[test]
+    fn empty_files_and_copies_are_not_counted_as_recordings_left() {
+        let root = crate::util::unique_dir(&std::env::temp_dir().join("ft-summary-copies"));
+        std::fs::create_dir(root.join("db")).unwrap();
+        let row = |path: &str, size: u64, hash: &str, error: Option<&str>| {
+            serde_json::json!({"source_path": path, "size_bytes": size, "sha256": hash,
+                "ffprobe_ok": error.is_none(), "ffprobe_error": error})
+            .to_string()
+        };
+        let broken = Some("moov atom not found");
+        let rows = [
+            row("/a/EVENT/20261230_081540_F.mp4", 9, "aa", None),
+            row("/b/EVENT/20261230_081540_F.mp4", 9, "aa", None),
+            row("/a/복사본.mp4", 9, "aa", None),
+            // The same content under another time is still shown at that time.
+            row("/a/EVENT/20261230_091540_F.mp4", 9, "aa", None),
+            row("/a/EVENT/20261230_081600_F.mp4", 7, "bb", broken),
+            row("/a/EVENT/20261230_081700_F.mp4", 0, "e3", broken),
+            row("/a/other.mp4", 5, "cc", None),
+        ];
+        std::fs::write(root.join("db/videos.jsonl"), rows.join("\n")).unwrap();
+        let page = |at| render(&root, &Moment::parse(at, 0, 5).unwrap()).unwrap();
+        let (html, later) = (page("2026-12-30 08:15"), page("2026-12-30 09:15"));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(html.contains("<b>2개가 남아 있습니다.</b>"), "{html}");
+        assert!(html.contains("그중 1개는 파일은 있지만 영상이 열리지 않았습니다"));
+        assert!(html.contains("빈 파일 1개는"));
+        assert!(html.contains("사본 2개는"));
+        assert!(html.contains("녹화 시각이 없는 영상이 1개 남아"));
+        assert!(html.contains("2026년 12월 30일 08:10~08:20"));
+        assert!(later.contains("<b>1개가 남아 있습니다.</b>"), "{later}");
     }
 
     #[test]
