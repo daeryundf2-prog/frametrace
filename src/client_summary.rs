@@ -71,7 +71,7 @@ impl State {
         match self {
             State::Kept => "영상이 남아 있습니다.",
             State::Whole => {
-                "지워졌지만 저장된 자리는 아직 다른 영상이 쓰지 않았습니다. 재생해서 확인해야 합니다."
+                "지워졌지만 저장된 자리는 현재 다른 파일이 쓰지 않습니다. 재생해서 확인해야 합니다."
             }
             State::Partly => "지워졌고, 저장된 자리의 일부만 남아 있습니다.",
             State::Overwritten => "지워졌고, 저장된 자리를 나중에 녹화된 영상이 쓰고 있습니다.",
@@ -172,7 +172,9 @@ fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
         kind: kind_of(path),
         state: match (own, row.grade.as_str()) {
             (None, _) => State::Piece,
-            (_, "intact") => State::Whole,
+            // Free now does not mean unused since deletion: a later file may
+            // itself have been deleted, leaving the original content uncertain.
+            (_, "intact") if row.replaced_by.is_empty() => State::Whole,
             (_, "partial") => State::Partly,
             (_, "overwritten")
                 if row.replaced_by.iter().any(|file| {
