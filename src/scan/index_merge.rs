@@ -190,6 +190,7 @@ pub(super) fn merge_existing_with_scan(
     let mut merged = Vec::new();
     let mut updated_keys = std::collections::HashSet::new();
     let mut stale_keys = std::collections::HashSet::new();
+    let mut image_stamps = HashMap::new();
     for existing in load_existing_record_lines(case_dir)? {
         let key = existing.key();
         if let Some(updated) = current_by_source.get(&key) {
@@ -214,9 +215,7 @@ pub(super) fn merge_existing_with_scan(
             merged.push(existing);
             stale_keys.insert(key.clone());
         } else if stale_keys.insert(key.clone()) {
-            // Genuinely missing from disk: mark stale once per file, even
-            // if indexed under both \\?\ and clean spellings.
-            merged.push(existing.mark_stale(result.scanned_unix));
+            merged.push(existing.mark_stale(result.scanned_unix, &mut image_stamps));
         }
     }
 
@@ -365,12 +364,36 @@ impl IndexedRecordLine {
         Ok(next)
     }
 
-    pub(super) fn mark_stale(mut self, stale_since_unix: u64) -> Self {
+    fn mark_stale(
+        mut self,
+        stale_since_unix: u64,
+        image_stamps: &mut HashMap<String, Option<String>>,
+    ) -> Self {
         let mut row: serde_json::Value =
             serde_json::from_str(&self.json_line).expect("validated index record");
         // A live rescan clears both fields; until then this is one absence.
         if row["index_status"] == "stale" && row["stale_since_unix"].is_u64() {
             return self;
+        }
+        // An unopened listing reserves a future extraction path. Its absence
+        // says nothing about the recording while the listed image is unchanged.
+        let origin = &row["listed_source"];
+        if self.record.modified_unix.is_none()
+            && self.record.sha256.is_none()
+            && let (Some(image), Some(expected)) = (
+                origin["image_path"].as_str(),
+                origin["image_stamp"].as_str(),
+            )
+        {
+            let current = match image_stamps.get(image) {
+                Some(stamp) => stamp,
+                None => image_stamps
+                    .entry(image.to_owned())
+                    .or_insert_with(|| crate::card_volume::image_stamp(Path::new(image))),
+            };
+            if current.as_deref() == Some(expected) {
+                return self;
+            }
         }
         row["index_status"] = "stale".into();
         row["stale_since_unix"] = stale_since_unix.into();

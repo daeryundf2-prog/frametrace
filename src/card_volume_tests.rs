@@ -87,6 +87,55 @@ fn card(video: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn client_summary_keeps_unopened_image_recordings_after_a_folder_scan() {
+    let desk = Desk::new("summary-unopened");
+    let mut card = Fat32Builder::new(1, 400);
+    let bytes = mp4_bytes(3, 9000);
+    card.add_file(2, "20260304_100500.MP4", &bytes);
+    let image = desk.image("card.img", &card.build());
+    let row = desk.index(&image);
+    let reserved = Path::new(row["source_path"].as_str().unwrap());
+    assert!(!reserved.exists());
+    let moment = crate::client_summary::Moment::parse("2026-03-04 10:05", 0, 1).unwrap();
+    let report = || crate::client_summary::render(&desk.case, &moment).unwrap();
+    let before = report();
+    assert!(before.contains("1개가 남아 있습니다"));
+    let other = desk.case.parent().unwrap().join("other");
+    fs::create_dir(&other).unwrap();
+    let rescan = || {
+        crate::scan::scan_folder(
+            &desk.case,
+            &other,
+            &crate::model::ScanOptions::default(),
+            crate::checkpoint::ResumeMode::Auto,
+            None,
+        )
+        .unwrap();
+    };
+    rescan();
+    assert!(!reserved.exists());
+    let after = report();
+    let unchanged = desk.rows().remove(0);
+    assert_eq!(desk.read(&row).unwrap(), bytes);
+    assert_eq!(unchanged, row);
+    assert_eq!(before, after);
+
+    // A replacement at the same path cannot stand in for the listed image.
+    fs::remove_file(reserved).unwrap();
+    fs::write(&image, b"different image").unwrap();
+    rescan();
+    assert_eq!(desk.rows()[0]["index_status"], "stale");
+    assert!(report().contains("직전 스캔에서 확인 불가"));
+
+    fs::write(&image, card.build()).unwrap();
+    desk.index(&image);
+    assert!(report().contains("1개가 남아 있습니다"));
+    fs::remove_file(image).unwrap();
+    rescan();
+    assert_eq!(desk.rows()[0]["index_status"], "stale");
+}
+
+#[test]
 fn the_second_image_of_a_card_gives_its_own_recording() {
     let desk = Desk::new("second");
     let (old, new) = (mp4_bytes(3, 90_000), mp4_bytes(4, 90_000));
