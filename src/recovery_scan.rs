@@ -1602,14 +1602,17 @@ fn native_note(
     } else {
         "삭제된 폴더 안의 엔트리 (자체 삭제 표시는 없음)".to_string()
     });
-    notes.push(if layout.exact {
+    notes.push(if layout.exact && layout.outside_units > 0 {
+        "exFAT NoFatChain — 엔트리에는 연속 저장으로 기록되어 있습니다".to_string()
+    } else if layout.exact {
         "exFAT NoFatChain — 데이터 위치가 정확합니다".to_string()
     } else if kind == crate::fatfs::FsKind::Exfat {
         "FAT 체인을 쓰는 exFAT 파일이라 첫 클러스터부터 연속 저장을 가정했습니다 (지금의 FAT 체인은 다른 파일의 것일 수 있습니다)".to_string()
     } else {
         "FAT 체인이 남아 있지 않아 첫 클러스터부터 연속 저장을 가정했습니다".to_string()
     });
-    let (overwritten, total) = (layout.overwritten_units, layout.total_units);
+    let overwritten = layout.overwritten_units - layout.outside_units;
+    let total = layout.total_units;
     notes.push(match grade {
         "intact" if layout.exact => "데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다".to_string(),
         "intact" => "가정한 데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다 — 나뉘어 저장된 파일이었다면 뒷부분이 다른 내용일 수 있습니다".to_string(),
@@ -1620,10 +1623,18 @@ fn native_note(
             "데이터 영역 {overwritten}/{total} 클러스터는 현재 다른 파일이 쓰고 있거나 읽을 수 없어 그 앞까지만 읽습니다"
         ),
         "overwritten" => "데이터 영역 전체를 현재 다른 파일이 쓰고 있습니다 — 원래 내용은 남아 있지 않을 가능성이 큽니다".to_string(),
+        _ if layout.outside_units > 0 => format!(
+            "데이터 영역 {total} 클러스터 중 현재 다른 파일이 쓰는 것으로 확인된 수: {overwritten}"
+        ),
         _ => "유효 길이가 0이라 읽을 데이터가 없습니다".to_string(),
     });
-    if layout.truncated {
-        notes.push("이미지가 볼륨보다 짧아 그 뒤는 읽을 수 없습니다".to_string());
+    if layout.outside_units > 0 {
+        notes.push(format!(
+            "{} 클러스터는 읽을 수 있는 볼륨 범위 밖이라 덮어쓰기 여부를 확인할 수 없습니다",
+            layout.outside_units
+        ));
+    } else if layout.truncated {
+        notes.push("기록된 파일 크기가 읽을 수 있는 볼륨 범위를 넘습니다".to_string());
     }
     match layout.alias {
         Some((tried, 1)) => notes.push(format!(
@@ -1768,7 +1779,12 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             continue;
         }
         summary.deleted_entries += 1;
-        let grade = grade(layout.total_units, layout.overwritten_units);
+        let overwritten = layout.overwritten_units - layout.outside_units;
+        let grade = if layout.outside_units > 0 && (overwritten == 0 || layout.runs.is_empty()) {
+            "unknown"
+        } else {
+            grade(layout.total_units, overwritten)
+        };
         match grade {
             "intact" => summary.intact += 1,
             "partial" => summary.partial += 1,
@@ -1867,7 +1883,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             image_offset,
             stream_offset: None,
             total_units: layout.total_units,
-            overwritten_units: layout.overwritten_units,
+            overwritten_units: overwritten,
             grade: grade.to_string(),
             header_ok: header,
             preview_path,

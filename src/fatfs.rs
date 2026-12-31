@@ -163,6 +163,9 @@ pub struct Layout {
     /// Clusters not read: allocated to something else now, or past the
     /// image end.
     pub overwritten_units: u64,
+    /// Of the unread clusters, those outside the addressable volume.
+    /// Their allocation is unknown, not evidence of another file.
+    pub outside_units: u64,
     /// The extents are known (exFAT NoFatChain), not assumed contiguous.
     pub exact: bool,
     pub first_cluster: u32,
@@ -1766,6 +1769,7 @@ impl<R: Read + Seek> Volume<R> {
         layout.first_cluster = first;
         if self.cluster_offset(first).is_none() {
             layout.overwritten_units = total;
+            layout.outside_units = total;
             layout.truncated = true;
             return Ok(layout);
         }
@@ -1773,10 +1777,12 @@ impl<R: Read + Seek> Volume<R> {
         for index in 0..total {
             let Some(cluster) = u32::try_from(u64::from(first) + index).ok() else {
                 layout.truncated = true;
+                layout.outside_units = total - index;
                 break;
             };
             let Some(offset) = self.cluster_offset(cluster) else {
                 layout.truncated = true;
+                layout.outside_units = total - index;
                 break;
             };
             let take = remaining.min(self.cluster_bytes);

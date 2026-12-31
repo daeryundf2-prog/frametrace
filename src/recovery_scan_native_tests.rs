@@ -566,6 +566,71 @@ fn a_carved_piece_is_credited_only_to_files_where_its_bytes_lie() {
 }
 
 #[test]
+fn image_cut_is_not_evidence_of_overwriting() {
+    let mut fs = ExfatBuilder::new(64);
+    let cl = fs.cluster_bytes();
+    let data = mp4_bytes(12, 3 * cl);
+    for name in ["CUT.MP4", "BEYOND.MP4"] {
+        let file = fs.add_file(3, name, &data, true);
+        fs.delete(&file);
+    }
+    let mut image = fs.build();
+    image.truncate(image.len() - (64 - 4) * cl);
+    let case = case_with_image("image-cut", &image, 0, true);
+    let summary = scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let cut = candidate(&rows, "CUT.MP4");
+    let beyond = candidate(&rows, "BEYOND.MP4");
+    let target = case.join(&cut.preview_path);
+    read_fat_entry(&case, cut, &target).unwrap();
+    assert_eq!(fs::read(target).unwrap(), &data[..2 * cl]);
+    assert_eq!(fs::read(case.join("card.img")).unwrap(), image);
+    let events = audit_events(&case);
+    fs::remove_dir_all(case).unwrap();
+    let event = events
+        .iter()
+        .find(|e| e["event"] == "recover-fat-entry")
+        .unwrap();
+    for row in [cut, beyond] {
+        println!(
+            "{} {} {}/{}",
+            row.name, row.grade, row.overwritten_units, row.total_units
+        );
+    }
+    assert_eq!(
+        (summary.unknown, summary.overwritten, summary.partial),
+        (2, 0, 0)
+    );
+    assert_eq!(event["overwritten_units"], 0);
+    assert_eq!(event["size_bytes"], 2 * cl);
+    for row in [cut, beyond] {
+        assert_eq!(row.grade, "unknown");
+        assert_eq!(row.overwritten_units, 0);
+        assert!(
+            row.note.contains("덮어쓰기 여부를 확인할 수 없습니다"),
+            "{}",
+            row.note
+        );
+        assert!(!row.note.contains("다른 파일이 쓰고 있어"));
+    }
+    assert!(beyond.byte_runs.is_empty());
+    assert_eq!(beyond.image_offset, None);
+
+    // One readable, one reused, one outside: only the reused one counts.
+    fs.overwrite(5, 0xAA);
+    let mut mixed = fs.build();
+    mixed.truncate(image.len());
+    let case = case_with_image("image-cut-mixed", &mixed, 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let cut = candidate(&rows, "CUT.MP4");
+    fs::remove_dir_all(case).unwrap();
+    assert_eq!((cut.grade.as_str(), cut.overwritten_units), ("partial", 1));
+    assert_eq!(cut.byte_runs[0].1, cl as u64);
+    assert!(cut.note.contains("1 클러스터는 읽을 수 있는 볼륨 범위 밖"));
+}
+
+#[test]
 fn exfat_recovered_tail_is_not_the_missing_file_header() {
     let mut fs = ExfatBuilder::new(400);
     let cl = fs.cluster_bytes();
@@ -708,6 +773,7 @@ fn valid_length_cuts_at_the_file_position_and_an_unknown_place_has_no_offset() {
     let rows = latest_candidates(&case);
     let row = candidate(&rows, "GONE.MP4");
     assert_eq!(row.image_offset, None);
+    assert_eq!((row.grade.as_str(), row.overwritten_units), ("unknown", 0));
     assert!(row.byte_runs.is_empty(), "{:?}", row.byte_runs);
     let _ = fs::remove_dir_all(&case);
 }
