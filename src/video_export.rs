@@ -1022,6 +1022,8 @@ fn extract_frame(
             seek,
             "-i",
             source,
+            "-map",
+            "0:v:0",
             "-frames:v",
             "1",
             "-vf",
@@ -1743,7 +1745,7 @@ fn publish_thumbnail(
     crate::util::write_text_atomic(
         &output.with_extension("jpg.sha256"),
         &format!(
-            "{input_sha} {output_sha} {input_stamp} {}",
+            "{input_sha} {output_sha} {input_stamp} {} 0:v:0",
             crate::media_receipt::stamp(output).unwrap_or_default()
         ),
     )
@@ -1751,7 +1753,7 @@ fn publish_thumbnail(
 }
 
 pub(crate) fn thumbnail_matches(source: &Path, output: &Path, indexed: Option<&str>) -> bool {
-    check_thumbnail(source, output, indexed, &mut Default::default())
+    check_thumbnail(source, output, indexed, &mut Default::default(), true)
 }
 
 fn check_thumbnail(
@@ -1759,10 +1761,14 @@ fn check_thumbnail(
     output: &Path,
     indexed: Option<&str>,
     sources: &mut crate::media_receipt::ReviewSources,
+    require_track: bool,
 ) -> bool {
     let Ok(text) = std::fs::read_to_string(output.with_extension("jpg.sha256")) else {
         return false;
     };
+    if require_track && !text.ends_with(" 0:v:0") {
+        return false;
+    }
     let mut parts = text.split(' ');
     let (Some(input), Some(sha)) = (parts.next(), parts.next()) else {
         return false;
@@ -1779,7 +1785,17 @@ pub(crate) fn indexed_thumbnail(
     let Some(source) = crate::model::record_os_path(row) else {
         return false;
     };
-    if matches!(output.with_extension("jpg.sha256").try_exists(), Ok(false))
+    // Automatic selection in old receipts could be a different camera.
+    // A known single-track file still has an unambiguous legacy picture.
+    let multiple = row["ffprobe"]["streams"].as_array().is_some_and(|streams| {
+        streams
+            .iter()
+            .filter(|s| s["codec_type"] == "video")
+            .nth(1)
+            .is_some()
+    });
+    if !multiple
+        && matches!(output.with_extension("jpg.sha256").try_exists(), Ok(false))
         && output.is_file()
         && sources.legacy_source(
             &source,
@@ -1797,7 +1813,7 @@ pub(crate) fn indexed_thumbnail(
     {
         return true;
     }
-    check_thumbnail(&source, output, row["sha256"].as_str(), sources)
+    check_thumbnail(&source, output, row["sha256"].as_str(), sources, multiple)
 }
 
 #[test]
