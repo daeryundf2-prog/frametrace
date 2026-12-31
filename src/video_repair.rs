@@ -1707,7 +1707,11 @@ fn repair_mp4(
         );
     }
 
-    let part = crate::join::pid_part_path(target, std::process::id());
+    // Two repairs can choose the same final name before either publishes.
+    // Keep their candidates separate, including jobs within the same process.
+    let scratch = crate::util::unique_temp_sibling(&target.with_file_name("repair"));
+    let part = crate::join::pid_part_path(&scratch, std::process::id());
+    let kept = part.with_extension("part.best");
     let mut best: Option<Attempt> = None;
     let mut last_error = String::new();
     for (config, reference) in configs {
@@ -1738,7 +1742,11 @@ fn repair_mp4(
             stream.extend_from_slice(set);
         }
         stream.extend_from_slice(&walk.annexb);
-        let raw = part.with_extension(if config.hevc { "hevc" } else { "h264" });
+        let raw = part.with_extension(if config.hevc {
+            "part.hevc"
+        } else {
+            "part.h264"
+        });
         fs::write(&raw, &stream)
             .map_err(|err| format!("failed to write {}: {err}", raw.display()))?;
         let _ = fs::remove_file(&part);
@@ -1752,9 +1760,7 @@ fn repair_mp4(
         let errors = decode_errors(&ffmpeg, &part);
         let better = best.as_ref().is_none_or(|(known, ..)| errors < *known);
         if better {
-            let keep = target.with_extension("best.part");
-            let _ = fs::remove_file(&keep);
-            fs::rename(&part, &keep).map_err(|err| format!("failed to keep candidate: {err}"))?;
+            fs::rename(&part, &kept).map_err(|err| format!("failed to keep candidate: {err}"))?;
             best = Some((errors, config, reference, walk));
             if errors == 0 {
                 break;
@@ -1766,7 +1772,6 @@ fn repair_mp4(
     let Some((errors, config, reference, walk)) = best else {
         return Err(last_error);
     };
-    let kept = target.with_extension("best.part");
     publish_part(&kept, target)?;
     let mut notes = vec![format!(
         "mdat의 NAL 단위 {}개(프레임 조각 {}개)를 따라가 재구성했습니다 — 오디오는 표(moov) 없이 경계를 알 수 없어 제외했습니다",
