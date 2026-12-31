@@ -113,6 +113,28 @@ pub fn fts_search_video_ids(case_dir: &Path, query: &str) -> Result<Option<FtsSe
     Ok(Some((matched, indexed)))
 }
 
+// SQLite's UNIQUE source_path is lossless. record_json retains the
+// original display text for presentation.
+pub(crate) fn indexed_source_path(record: &serde_json::Value, display: &str) -> String {
+    if record["source_path_raw_hex"].is_string() {
+        crate::model::record_path_key(record)
+    } else {
+        display.to_owned()
+    }
+}
+
+pub(crate) fn video_record_at(
+    db: &rusqlite::Connection,
+    id: &str,
+    source_path: &str,
+) -> Result<Option<String>, String> {
+    use rusqlite::OptionalExtension;
+    db.prepare_cached("SELECT record_json FROM videos WHERE id = ?1 AND source_path = ?2")
+        .and_then(|mut stmt| stmt.query_row([id, source_path], |row| row.get(0)))
+        .optional()
+        .map_err(|err| format!("failed to read SQLite video {id}: {err}"))
+}
+
 pub fn load_video_ids(case_dir: &Path) -> Result<Vec<VideoIdRow>, String> {
     let path = case_db_path(case_dir);
     if !path.is_file() {
@@ -255,11 +277,9 @@ pub(crate) fn upsert_indexed_record(
         "#,
         params![
             record.id.as_str(),
-            // SQLite's UNIQUE source_path is the lossless key. record_json
-            // retains the original display text for presentation.
-            serde_json::from_str::<serde_json::Value>(&record.record_json).ok()
-              .filter(|v|v["source_path_raw_hex"].is_string())
-              .map(|v|crate::model::record_path_key(&v)).unwrap_or_else(||record.source_path.clone()),
+            serde_json::from_str::<serde_json::Value>(&record.record_json)
+                .map(|v| indexed_source_path(&v, &record.source_path))
+                .unwrap_or_else(|_| record.source_path.clone()),
             record.file_url.as_str(),
             record.relative_path.as_str(),
             record.extension.as_str(),

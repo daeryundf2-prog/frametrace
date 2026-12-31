@@ -146,6 +146,7 @@ pub(super) fn load_existing_video_ids(case_dir: &Path) -> Result<IdRegistry, Str
         }
     }
 
+    let mut stored = None;
     for record in existing {
         if let Some(number) = record.id.strip_prefix("vid_").and_then(parse_usize) {
             max_number = max_number.max(number);
@@ -154,10 +155,25 @@ pub(super) fn load_existing_video_ids(case_dir: &Path) -> Result<IdRegistry, Str
         if let Some(prior) = ids_by_source.get(&key)
             && prior != &record.id
         {
-            return Err(format!(
-                "conflicting scan ids {prior} and {} for {}; index not replaced",
-                record.id, record.source_path
-            ));
+            // Two live JSONL ids always conflict. Only SQLite can lag
+            // behind publication, and only a preserved version can retire.
+            let retired = if jsonl_ids.contains(prior) {
+                false
+            } else {
+                let db = match &stored {
+                    Some(db) => db,
+                    None => stored.insert(case_db::open_readonly_case_db(&case_db::case_db_path(
+                        case_dir,
+                    ))?),
+                };
+                record.preserves_version(db, prior)?
+            };
+            if !retired {
+                return Err(format!(
+                    "conflicting scan ids {prior} and {} for {}; index not replaced",
+                    record.id, record.source_path
+                ));
+            }
         }
         ids_by_source.insert(key, record.id);
     }
@@ -302,11 +318,32 @@ pub(super) fn load_existing_record_lines(
 }
 
 impl IndexedRecordLine {
+    // publish_scan replaces JSONL before SQLite. Reconstruct the same
+    // flattened history as with_history, including any earlier versions.
+    // Require the exact SQLite key that the next upsert will replace.
+    fn preserves_version(&self, db: &rusqlite::Connection, id: &str) -> Result<bool, String> {
+        let current: serde_json::Value =
+            serde_json::from_str(&self.json_line).map_err(|e| e.to_string())?;
+        let Some(history) = current["previous_versions"].as_array() else {
+            return Ok(false);
+        };
+        let path = case_db::indexed_source_path(&current, &self.source_path);
+        let Some(line) = case_db::video_record_at(db, id, &path)? else {
+            return Ok(false);
+        };
+        let old: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if old["id"] != id || crate::model::record_path_key(&old) != self.key() {
+            return Ok(false);
+        }
+        let expected = Self::retired_versions(old)?;
+        Ok(history.starts_with(&expected))
+    }
+
     // SQLite and file selectors have one live row per source. Preserve old
     // versions inside it, never making a previous id resolve to new bytes.
     fn with_history(&self, old: &Self) -> Result<Self, String> {
         let mut next = self.clone();
-        let mut previous: serde_json::Value =
+        let previous: serde_json::Value =
             serde_json::from_str(&old.json_line).map_err(|e| e.to_string())?;
         if old.id == self.id {
             for field in [
@@ -324,17 +361,23 @@ impl IndexedRecordLine {
             }
             return Ok(next);
         }
-        let mut history = previous
-            .as_object_mut()
-            .and_then(|v| v.remove("previous_versions"))
-            .unwrap_or_else(|| serde_json::json!([]));
-        history
-            .as_array_mut()
-            .ok_or("invalid previous_versions")?
-            .push(previous);
+        let history = serde_json::Value::Array(Self::retired_versions(previous)?);
         next.json_line =
             try_set_json_field(&next.json_line, "previous_versions", &history.to_string())?;
         Ok(next)
+    }
+
+    fn retired_versions(mut previous: serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
+        let mut history = match previous
+            .as_object_mut()
+            .and_then(|v| v.remove("previous_versions"))
+        {
+            Some(serde_json::Value::Array(items)) => items,
+            None => Vec::new(),
+            _ => return Err("invalid previous_versions".into()),
+        };
+        history.push(previous);
+        Ok(history)
     }
 
     pub(super) fn mark_stale(mut self, stale_since_unix: u64) -> Self {

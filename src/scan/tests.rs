@@ -1548,3 +1548,69 @@ fn old_probe_survives_light_rescan_and_replacement_keeps_history() {
     assert!(current["video_codec"].is_null());
     fs::remove_dir_all(case.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn interrupted_replacement_keeps_history_and_marks_on_resume_or_rescan() {
+    use crate::case_db::{self, RangeSpan, ReviewMarkRow};
+
+    for mode in [ResumeMode::Auto, ResumeMode::Disabled] {
+        let (case, source) = incremental_fixture("interrupted-replacement");
+        let path = source.join("cam.mp4");
+        let opts = ScanOptions {
+            hash_files: true,
+            use_ffprobe: false,
+            ..Default::default()
+        };
+        let scan = |mode| super::scan_folder(&case, &source, &opts, mode, None);
+        let index = case.join("db/videos.jsonl");
+        let read = || {
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&index).unwrap()).unwrap()
+        };
+        fs::write(&path, b"red!").unwrap();
+        scan(ResumeMode::Auto).unwrap();
+        let old = read();
+        let marks = [ReviewMarkRow {
+            record_id: old["id"].as_str().unwrap().into(),
+            status: "important".into(),
+            marked_unix: 1_700_000_000,
+            note: Some("red car".into()),
+            range: Some(RangeSpan {
+                start: Some(0.2),
+                end: Some(1.2),
+                clock: None,
+            }),
+            ..Default::default()
+        }];
+        case_db::upsert_review_marks(&case, &marks).unwrap();
+        fs::write(&path, b"blue").unwrap();
+        crate::util::FAIL_ATOMIC_WRITE.with(|fail| {
+            fail.replace(Some(case.join("db/video_paths.tsv")));
+            let err = scan(ResumeMode::Auto).unwrap_err();
+            fail.replace(None);
+            assert!(err.contains("failed to write video path index"), "{err}");
+        });
+
+        let pending = read();
+        assert_ne!(pending["id"], old["id"]);
+        assert_eq!(
+            case_db::load_video_ids(&case).unwrap()[0].id,
+            marks[0].record_id
+        );
+        let result = scan(mode).unwrap();
+        assert_eq!(
+            result.resumed_from_checkpoint,
+            usize::from(matches!(mode, ResumeMode::Auto))
+        );
+        let current = read();
+        assert_eq!(current["id"], pending["id"]);
+        assert_eq!(current["sha256"], crate::sha256::digest_bytes(b"blue"));
+        assert_eq!(current["previous_versions"], serde_json::json!([old]));
+        assert_eq!(
+            case_db::load_video_record_lines(&case).unwrap(),
+            [current.to_string()]
+        );
+        assert_eq!(case_db::load_review_marks(&case).unwrap(), marks);
+        assert!(!case.join("db/scan-progress.jsonl").exists());
+        fs::remove_dir_all(case.parent().unwrap()).unwrap();
+    }
+}
