@@ -233,7 +233,7 @@ pub fn render_case_report_with_chains(
 
   <h2>발견 및 분석 기법 (증거별 명세)</h2>
   <div id="techniques"></div>
-  <div class="note">각 증거가 어떤 기법으로 발견되었고 어떤 검증을 통과했는지 정리합니다. 이상 징후 후보는 아래 전용 섹션과 <code>qa anomalies</code> 로그를 참고하십시오. 재생성 검증을 통과한 증거도 최종 보고 전 판독자 재생 확인이 필요합니다. 판독 마크는 뷰어에서 내려받아 <code>import-marks</code>로 반영한 뒤 보고서를 재생성하면 함께 정리됩니다.</div>
+  <div class="note">각 증거가 어떤 기법으로 발견되었고 어떤 검증을 통과했는지 정리합니다. 이상 징후 후보는 아래 전용 섹션과 <code>qa anomalies</code> 로그를 참고하십시오. 영상 열림 확인을 통과한 증거도 최종 보고 전 판독자 재생 확인이 필요합니다. 판독 마크는 뷰어에서 내려받아 <code>import-marks</code>로 반영한 뒤 보고서를 재생성하면 함께 정리됩니다.</div>
   <div class="note" id="mark-legend">판독 마크 범례: 판독완료 = 회색 체크 · 중요 = 호박색 깃발 · 검증대기 = 보라 물음표</div>
 
   <h2>영상 색인</h2>
@@ -1019,8 +1019,8 @@ document.getElementById("techniques").innerHTML = techniqueRows().length ? `<tab
   <tbody>
     ${{techniqueRows().map(row => {{
       const validation = row.historical ? null : validationForRow(row);
-      const status = validation?.validation_status || (row.indexed ? "색인됨 (재생성 검증 전)" : "candidate-unvalidated");
-      const reason = validation ? (validation.validation_note || validation.ffprobe_error || "-") : "재생성 검증 대기 — 판독자 재생 확인 필요";
+      const status = validation?.validation_status || (row.indexed ? "색인됨 (영상 열림 확인 전)" : "candidate-unvalidated");
+      const reason = validation ? (validation.validation_note || validation.ffprobe_error || "-") : "영상 열림 확인 대기 — 판독자 재생 확인 필요";
       return `<tr>
         <td>${{escapeHtml(row.id)}}</td>
         <td>${{escapeHtml(row.kind)}}</td>

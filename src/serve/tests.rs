@@ -1362,7 +1362,7 @@ fn step_warnings_are_reported_in_status() {
     let warnings = status["warnings"].as_array().unwrap();
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0]["step"], 3);
-    assert_eq!(warnings[0]["step_name"], "재생성 검증");
+    assert_eq!(warnings[0]["step_name"], "영상 열림 확인");
     assert!(warnings[0]["message"].as_str().unwrap().contains("boom"));
     assert!(status["logs"].to_string().contains("경고"));
 }

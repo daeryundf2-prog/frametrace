@@ -907,7 +907,7 @@ pub(crate) fn enrichment_plan(job: &PipelineJob) -> Vec<(&'static str, &'static 
         plan.push(("hash", "해시 · 메타데이터 보강"));
     }
     if job.with_ffprobe {
-        plan.push(("validate", "재생성 검증"));
+        plan.push(("validate", "영상 열림 확인"));
     }
     if job.with_audio && job.with_ffprobe {
         plan.push(("audio", "소리 측정"));

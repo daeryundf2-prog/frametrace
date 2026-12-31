@@ -22,7 +22,7 @@
 // virtual timers, FTViewer/FTStore mocks (T2/T5 are not required).
 import { makeEnv, test, passedCount, assert } from './lib/shell-vm.mjs';
 
-const NAMES = ['케이스 준비', '소스 등록', '스캔 · 색인', '재생성 검증', '리뷰 생성'];
+const NAMES = ['케이스 준비', '소스 등록', '스캔 · 색인', '영상 열림 확인', '리뷰 생성'];
 const running = (over = {}) => ({
   ok: true, has_job: true, phase: 'running', busy: true, case_dir: '/cases/c2', step_names: NAMES,
   steps: ['done', 'running', 'pending', 'pending', 'pending'], index_generation: 2,
