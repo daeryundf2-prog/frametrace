@@ -222,6 +222,12 @@ pub(super) fn merge_existing_with_scan(
     }
 
     merged.sort_by(|left, right| left.id.cmp(&right.id));
+    if let Some(pair) = merged.windows(2).find(|p| p[0].id == p[1].id) {
+        return Err(format!(
+            "conflicting scan id {}; index not replaced",
+            pair[0].id
+        ));
+    }
     Ok(merged)
 }
 
