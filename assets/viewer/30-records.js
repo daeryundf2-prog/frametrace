@@ -366,6 +366,10 @@ function extOfPath(path) {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
+// The file name alone, for a sentence.
+function shortNameOf(record) {
+  return String(record.originalName || record.name || record.id).split(/[\\/]/).pop();
+}
 function isJpeg(record) {
   return /^(jpg|jpeg)$/i.test(record.ext || extOfPath(record.path)) || record.parser === "jpeg";
 }
