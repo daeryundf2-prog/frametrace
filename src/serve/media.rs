@@ -1739,15 +1739,12 @@ pub(crate) fn api_advanced(request: &Request, state: &SharedState) -> String {
             {
                 return "{\"ok\":false,\"error\":\"비교/병합할 다른 케이스 폴더를 지정하십시오 (db/case.db 포함).\"}".to_string();
             }
-            let sub = if tool == "compare" {
-                "compare-cases"
+            let (sub, report) = if tool == "compare" {
+                ("compare-cases", "reports/case-compare.json")
             } else {
-                "merge-cases"
+                ("merge-cases", "")
             };
-            (
-                vec![sub.into(), case_text, extra],
-                "reports/case-compare.json",
-            )
+            (vec![sub.into(), case_text, extra], report)
         }
         _ => {
             return "{\"ok\":false,\"error\":\"지원하지 않는 도구입니다.\"}".to_string();
@@ -1769,7 +1766,14 @@ pub(crate) fn api_advanced(request: &Request, state: &SharedState) -> String {
             } else {
                 String::new()
             };
-            let tail: Vec<&str> = out.lines().rev().take(6).collect();
+            // A merge says first how many videos it held back, then which.
+            let skipped = if tool == "merge" {
+                out.lines().count().saturating_sub(200)
+            } else {
+                0
+            };
+            let shown = if tool == "merge" { 200 } else { 6 };
+            let tail: Vec<&str> = out.lines().rev().skip(skipped).take(shown).collect();
             let mut tail = tail;
             tail.reverse();
             format!(

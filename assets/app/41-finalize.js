@@ -28,7 +28,38 @@ const FIN_ADV = [
   ["qa-defense", "보고 방어 체크", ""],
   ["deepfake", "딥페이크 스크리닝", "케이스의 모든 파일(색인·카빙·복구)을 deepfake-lens로 스크리닝 — 결과는 뷰어의 '합성의심' 배지로 표시. 판정이 아니라 검토 우선순위입니다"],
 ];
-const FIN_ADV_CASE = [["compare", "케이스 비교"], ["merge", "케이스 병합"], ["known-hash", "기지원 해시 필터"]];
+const FIN_ADV_CASE = [["compare", "케이스 비교"], ["merge", "케이스 합치기"], ["known-hash", "이미 아는 파일 걸러내기"]];
+// The command's result lines in the words of this screen. A count of 0 that
+// means "no problem" is left out; a line not listed is shown as it is.
+const FIN_RESULT_KO = [
+  [/^(cases merged|job: .*|  .* annotations: .*|label: .*|case comparison written: .*)$/, () => ""],
+  [/^merged records: (\d+)$/, n => `가져온 영상: ${n}개`],
+  [/^duplicates marked: (\d+)$/, n => +n ? `그중 이 케이스에 이미 있던 영상과 내용이 같은 것: ${n}개 (지우지 않고 '중복'으로 표시)` : ""],
+  [/^different content, not merged: (\d+)$/, n => `가져오지 않음 — 저장 위치는 같은데 내용이 다른 영상: ${n}개. 두 케이스를 따로 확인하십시오.`],
+  [/^could not compare, not merged: (\d+)$/, n => `가져오지 않음 — 해시가 없어 같은 영상인지 비교하지 못한 영상: ${n}개. 두 케이스 모두 해시를 계산해 다시 분석한 뒤 합치십시오.`],
+  [/^total index records: (\d+)$/, n => `이제 이 케이스의 영상: ${n}개`],
+  [/^marks merged: (\d+)$/, n => `가져온 판독 표시: ${n}건`],
+  [/^tags merged: (\d+)$/, n => +n ? `가져온 태그 묶음: ${n}건` : ""],
+  [/^notes appended: (\d+)$/, n => +n ? `기존 메모 뒤에 덧붙인 메모: ${n}건` : ""],
+  [/^marks conflicted \(.*\): (\d+)$/, n => +n ? `판독 표시가 서로 달라 이 케이스의 것을 남김: ${n}건 (가져온 쪽 표시는 변경 이력에 있음)` : ""],
+  [/^history rows copied: (\d+)$/, () => ""],
+  [/^warning: (\d+) source record id\(s\) have annotations but no record.*$/, n => `주의: 판독 표시만 있고 영상 기록이 없어 가져오지 않음: ${n}건 (원래 케이스에는 그대로 있음)`],
+  [/^warning: (.+): (?:different content|could not compare), not merged, annotations withheld: (\S+) of (.+) \(.*\) \/ (\S+) of this case.*$/,
+    (path, theirs, dir, ours) => `  · ${path} — ${dir}의 ${theirs}, 이 케이스의 ${ours}`],
+  [/^present in both: (\d+)$/, n => `두 케이스에 모두 있는 영상: ${n}개`],
+  [/^only in this case: (\d+)$/, n => `이 케이스에만 있는 영상: ${n}개`],
+  [/^only in other case: (\d+)$/, n => `다른 케이스에만 있는 영상: ${n}개`],
+  [/^hash mismatches on same path: (\d+)$/, n => `저장 위치는 같은데 내용이 다른 영상: ${n}개`],
+];
+function finResultText(output) {
+  return String(output || "").split(/\r?\n/).map(line => {
+    for (const [pattern, say] of FIN_RESULT_KO) {
+      const hit = pattern.exec(line);
+      if (hit) return say(...hit.slice(1));
+    }
+    return line;
+  }).filter(line => line.trim()).join("\n");
+}
 
 function finEl(id) { return document.getElementById(id); }
 function finMount() { return finEl("hFinalizeSheet"); }
@@ -1270,14 +1301,15 @@ async function finAdvanced(btn) {
   const out = finEl("advOut");
   if (needsPath && !extra) {
     out.hidden = false;
-    out.textContent = "경로를 입력하십시오 — " + (tool === "known-hash" ? "sha256 목록 파일" : "비교/병합할 케이스 폴더");
+    out.textContent = "경로를 입력하십시오 — " + (tool === "known-hash" ? "sha256 목록 파일" : "비교하거나 합칠 케이스 폴더");
     return;
   }
   if (tool === "merge") {
     const go = await askDialog({
-      title: "케이스 병합",
-      html: "<p>다른 케이스의 색인을 이 케이스에 병합합니다 (중복은 duplicate로 표시). 계속하시겠습니까?</p>",
-      okLabel: "병합",
+      title: "케이스 합치기",
+      html: "<p>다른 케이스의 영상 목록과 판독 표시·메모를 이 케이스로 가져옵니다. 다른 케이스와 원본 영상은 바뀌지 않습니다.</p>" +
+        "<p>내용이 같은 영상은 지우지 않고 '중복'으로 표시합니다. 계속하시겠습니까?</p>",
+      okLabel: "합치기",
     });
     if (!go) return;
   }
@@ -1299,8 +1331,12 @@ async function finAdvanced(btn) {
       htShowToolPrompt(prompt, String(res.tool_missing), () => finAdvanced(btn));
       return;
     }
-    out.textContent = res.ok ? (res.output || "완료") : "실패: " + (res.error || "알 수 없는 오류");
+    out.textContent = res.ok ? (finResultText(res.output) || "완료") : "실패: " + (res.error || "알 수 없는 오류");
     if (res.ok && res.url) finEl("advLink").innerHTML = `<a href="/case/${esc(res.url)}" target="_blank" rel="noopener">산출물 열기: ${esc(res.url)}${finIcon("i-external")}</a>`;
+    // The list on screen was read before the merge.
+    if (res.ok && tool === "merge" && await refreshHostedViewer("merge") === "deferred") {
+      out.textContent += "\n목록에는 아직 보이지 않습니다 — 저장되지 않은 판독 내용이 있습니다. 저장한 뒤 화면을 새로 고치십시오.";
+    }
   } finally {
     FIN.advBusy = false;
     btn.disabled = btn.dataset.envOff === "1"; // a missing tool stays disabled
