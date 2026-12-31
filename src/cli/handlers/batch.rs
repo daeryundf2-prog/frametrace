@@ -281,7 +281,10 @@ pub fn validate_batch(
     // entries are already durable); `computed` lines replay the stored
     // per-file result and only need the log append retried.
     let selection_digest = audit::digest_file(selection_path)?;
-    let fingerprint = checkpoint::fingerprint(&["validate-batch", &selection_digest, "ffprobe"]);
+    // Results of a version that did not look at the end of the file are not
+    // taken over.
+    let fingerprint =
+        checkpoint::fingerprint(&["validate-batch", &selection_digest, "ffprobe", "cut-off"]);
     let checkpoint = RunCheckpoint::begin(
         &case_dir.join("db/validate-batch-progress.jsonl"),
         "validate-batch",

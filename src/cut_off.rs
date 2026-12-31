@@ -100,7 +100,8 @@ fn mp4(mut file: File, len: u64) -> Option<CutOff> {
     let mut any_mdat = false;
     let mut open_mdat = false;
     let mut open_fragment = false;
-    let mut moof = None;
+    // The last fragment header, and its media bytes so far.
+    let (mut moof, mut of_moof) = (None, 0u64);
     let mut at = 0u64;
     for _ in 0..MAX_BOXES {
         let mut head = [0u8; 16];
@@ -138,6 +139,7 @@ fn mp4(mut file: File, len: u64) -> Option<CutOff> {
                 fragments = true;
                 open_fragment |= !whole;
                 moof = (whole && size <= MAX_MOOF_BYTES).then_some((at + header, size - header));
+                of_moof = 0;
             }
             b"mdat" => {
                 any_mdat = true;
@@ -146,11 +148,14 @@ fn mp4(mut file: File, len: u64) -> Option<CutOff> {
                 open_mdat |= open;
                 let here = (len - at).min(size) - header.min(len - at);
                 media += here;
+                of_moof += here;
                 // The size of the box may be reserved space. What its
                 // fragment lists has to be there.
-                if open && let (Some((at, size)), Some(tables)) = (moof.take(), &tables) {
+                if open && let (Some((at, size)), Some(tables)) = (moof, &tables) {
                     let moof = read_body(&mut file, at, size)?;
-                    open_fragment |= tables.fragment_bytes(&moof).is_some_and(|all| all > here);
+                    open_fragment |= tables
+                        .fragment_bytes(&moof)
+                        .is_some_and(|all| all > of_moof);
                 }
             }
             _ => {}
@@ -283,7 +288,8 @@ impl Tables {
                 let fields = |mask: u32| (flags & mask).count_ones() as usize * 4;
                 let first = 8 + fields(0x5) + fields(0x100);
                 for sample in 0..count as usize {
-                    sum += u64::from(be32(trun, first + sample * fields(0xf00))?);
+                    let size = be32(trun, first + sample * fields(0xf00))?;
+                    sum = sum.checked_add(size.into())?;
                 }
             }
         }
@@ -542,7 +548,9 @@ impl AviHeader {
             }
             let mut next = at + 8 + size;
             if next > len {
-                return Some((pictures, true));
+                // Filler and an index may have been trimmed with the space.
+                let media = head[0].is_ascii_digit();
+                return Some((pictures, media));
             }
             if head[..2] == self.stream && matches!(&head[2..4], b"dc" | b"db") {
                 pictures += 1;
@@ -756,6 +764,10 @@ mod tests {
         reserved[at..at + 4].copy_from_slice(&0x0400_0000u32.to_be_bytes());
         assert_eq!(dir.find(&reserved), None);
         assert!(dir.find(&reserved[..at + 200]).is_some());
+        for size in [0u32, 0x0400_0000] {
+            let more = [&size.to_be_bytes()[..], b"mdat", &[0; 400]].concat();
+            assert_eq!(dir.find(&[&start[..], &more].concat()), None);
+        }
         assert_eq!(dir.find(&file), None);
         assert_eq!(dir.find(&start), None);
         let cut = dir
@@ -834,6 +846,10 @@ mod tests {
         // Cut inside a chunk of it: the share is not known.
         let cut = dir.find(&file[..file.len() - 5]).unwrap();
         assert_eq!((cut.media_bytes, cut.pictures), (None, Some(10)));
+        // What is open is the filler behind the last picture.
+        let mut filler = file.clone();
+        filler.extend(b"JUNK\0\x10\0\0 ");
+        assert_eq!(dir.find(&filler), None);
         // A header that was never completed counts nothing.
         let (file, start) = avi_file(0, true);
         assert_eq!(dir.find(&file[..start + 200]), None);

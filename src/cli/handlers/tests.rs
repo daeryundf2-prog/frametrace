@@ -127,6 +127,7 @@ fn validate_batch_fingerprint(selection: &Path) -> String {
         "validate-batch",
         &audit::digest_file(selection).unwrap(),
         "ffprobe",
+        "cut-off",
     ])
 }
 
