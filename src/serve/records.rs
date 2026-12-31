@@ -703,6 +703,8 @@ struct ReviewMedia {
 }
 
 fn review_media(case_dir: &Path, index: Option<&serde_json::Value>) -> ReviewMedia {
+    use crate::video_export::ReviewThumbnail;
+
     // R5-S15: per-record proxy paths (the viewer uses only these).
     let mut sources = crate::media_receipt::ReviewSources::default();
     let names = crate::artifacts::viewer_proxy_names(case_dir, index, &mut sources);
@@ -726,18 +728,26 @@ fn review_media(case_dir: &Path, index: Option<&serde_json::Value>) -> ReviewMed
         .filter_map(|row| Some((row["id"].as_str()?, row)))
         .collect();
     let read_outs = crate::read_out::ReadOuts::load(case_dir);
+    let mut withheld = 0;
     for stem in cached_thumb_stems(case_dir).iter() {
         if read_outs.foreign(stem) {
             continue;
         }
-        if let Some(row) = by_id.get(stem.as_str())
-            && !crate::video_export::indexed_thumbnail(
-                row,
-                &case_dir.join("review/thumbs").join(format!("{stem}.jpg")),
-                &mut sources,
-            )
-        {
-            continue;
+        if let Some(row) = by_id.get(stem.as_str()) {
+            let picture = case_dir.join("review/thumbs").join(format!("{stem}.jpg"));
+            match crate::video_export::review_thumbnail(row, &picture, &mut sources) {
+                ReviewThumbnail::Current => {}
+                ReviewThumbnail::Stale => continue,
+                // Asking ffprobe for each would hold the page up. The page
+                // requests a new picture (`/api/thumb`) while the source is
+                // connected.
+                ReviewThumbnail::TrackUnknown => {
+                    if !crate::model::record_os_path(row).is_some_and(|path| path.is_file()) {
+                        withheld += 1;
+                    }
+                    continue;
+                }
+            }
         }
         thumbs.insert(
             stem.clone(),
@@ -745,6 +755,10 @@ fn review_media(case_dir: &Path, index: Option<&serde_json::Value>) -> ReviewMed
         );
     }
     if let Some(message) = sources.warning() {
+        fls_entries.push(serde_json::json!({"kind":"recovery-warning","message":message}));
+    }
+    if withheld > 0 {
+        let message = crate::video_export::withheld_thumbnails_note(withheld);
         fls_entries.push(serde_json::json!({"kind":"recovery-warning","message":message}));
     }
     // Proxies already on disk so the viewer can prefer them for

@@ -1824,67 +1824,134 @@ fn publish_thumbnail(
 }
 
 pub(crate) fn thumbnail_matches(source: &Path, output: &Path, indexed: Option<&str>) -> bool {
-    check_thumbnail(source, output, indexed, &mut Default::default(), true)
+    check_thumbnail(source, output, indexed, &mut Default::default()) == Some(true)
 }
 
+/// Whether the receipt names the video track, for a picture that matches
+/// its receipt and the source.
 fn check_thumbnail(
     source: &Path,
     output: &Path,
     indexed: Option<&str>,
     sources: &mut crate::media_receipt::ReviewSources,
-    require_track: bool,
-) -> bool {
-    let Ok(text) = std::fs::read_to_string(output.with_extension("jpg.sha256")) else {
-        return false;
-    };
-    if require_track && !text.ends_with(" 0:v:0") {
-        return false;
-    }
+) -> Option<bool> {
+    let text = std::fs::read_to_string(output.with_extension("jpg.sha256")).ok()?;
     let mut parts = text.split(' ');
-    let (Some(input), Some(sha)) = (parts.next(), parts.next()) else {
-        return false;
-    };
-    sources.source_matches(source, indexed, input, parts.next())
-        && crate::media_receipt::matches(output, sha, parts.next())
+    let (input, sha) = (parts.next()?, parts.next()?);
+    (sources.source_matches(source, indexed, input, parts.next())
+        && crate::media_receipt::matches(output, sha, parts.next()))
+    .then(|| text.ends_with(" 0:v:0"))
 }
 
-pub(crate) fn indexed_thumbnail(
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReviewThumbnail {
+    Current,
+    Stale,
+    /// Made of this source by a version that let ffmpeg choose the video
+    /// track, and the index does not tell how many the source has: it may
+    /// show another camera.
+    TrackUnknown,
+}
+
+pub(crate) fn review_thumbnail(
     row: &serde_json::Value,
     output: &Path,
     sources: &mut crate::media_receipt::ReviewSources,
-) -> bool {
+) -> ReviewThumbnail {
     let Some(source) = crate::model::record_os_path(row) else {
-        return false;
+        return ReviewThumbnail::Stale;
     };
-    // Automatic selection in old receipts could be a different camera.
-    // A known single-track file still has an unambiguous legacy picture.
-    let multiple = row["ffprobe"]["streams"].as_array().is_some_and(|streams| {
+    let tracks = video_tracks(&row["ffprobe"]);
+    match check_thumbnail(&source, output, row["sha256"].as_str(), sources) {
+        Some(true) => return ReviewThumbnail::Current,
+        Some(false) => {}
+        None if tracks.is_none_or(|count| count < 2)
+            && matches!(output.with_extension("jpg.sha256").try_exists(), Ok(false))
+            && output.is_file()
+            && sources.legacy_source(
+                &source,
+                row["size_bytes"].as_u64(),
+                row["modified_unix"].as_u64(),
+                row["modified_nanos"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok()),
+                output
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| crate::audit::modified_nanos(&meta))
+                    .map(|ns| (ns / 1_000_000_000) as u64),
+            ) => {}
+        None => return ReviewThumbnail::Stale,
+    }
+    match tracks {
+        Some(1) => ReviewThumbnail::Current,
+        Some(2..) => ReviewThumbnail::Stale,
+        _ => ReviewThumbnail::TrackUnknown,
+    }
+}
+
+/// The number of video tracks in ffprobe's JSON.
+fn video_tracks(probe: &serde_json::Value) -> Option<usize> {
+    let streams = probe["streams"].as_array()?;
+    Some(
         streams
             .iter()
-            .filter(|s| s["codec_type"] == "video")
-            .nth(1)
-            .is_some()
-    });
-    if !multiple
-        && matches!(output.with_extension("jpg.sha256").try_exists(), Ok(false))
-        && output.is_file()
-        && sources.legacy_source(
-            &source,
-            row["size_bytes"].as_u64(),
-            row["modified_unix"].as_u64(),
-            row["modified_nanos"]
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok()),
-            output
-                .metadata()
-                .ok()
-                .and_then(|meta| crate::audit::modified_nanos(&meta))
-                .map(|ns| (ns / 1_000_000_000) as u64),
-        )
-    {
-        return true;
-    }
-    check_thumbnail(&source, output, row["sha256"].as_str(), sources, multiple)
+            .filter(|stream| stream["codec_type"] == "video")
+            .count(),
+    )
+}
+
+/// Settles [`ReviewThumbnail::TrackUnknown`]: with one video track there
+/// was nothing to choose.
+pub(crate) fn has_one_video_track(source: &Path) -> bool {
+    crate::ffprobe::probe(source)
+        .raw_json
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .and_then(|probe| video_tracks(&probe))
+        == Some(1)
+}
+
+/// For pictures left out because their source is not there to ask.
+pub(crate) fn withheld_thumbnails_note(count: usize) -> String {
+    format!(
+        "이전 판에서 만든 검토 사진 {count}장은 어느 카메라의 화면인지 원본 없이는 확인할 수 없어 표시하지 않습니다. 원본을 연결하고 리뷰를 다시 만드십시오."
+    )
+}
+
+#[test]
+fn old_pictures_need_a_known_single_track() {
+    let root = crate::util::unique_dir(&std::env::temp_dir().join("ft-thumb-track"));
+    let (source, picture) = (root.join("source"), root.join("image.jpg"));
+    let part = root.join("part");
+    std::fs::write(&source, "a").unwrap();
+    std::fs::write(&part, "frame").unwrap();
+    let hash = audit::digest_file(&source).unwrap();
+    publish_thumbnail(&source, &hash, &part, &picture).unwrap();
+    let state = |probe: serde_json::Value| {
+        let row = serde_json::json!({"source_path": source, "sha256": hash, "ffprobe": probe});
+        review_thumbnail(&row, &picture, &mut Default::default())
+    };
+    let streams = |count: usize| {
+        let video = serde_json::json!({"codec_type": "video"});
+        serde_json::json!({"streams": vec![video; count]})
+    };
+    assert_eq!(state(streams(2)), ReviewThumbnail::Current);
+    assert_eq!(state(serde_json::Value::Null), ReviewThumbnail::Current);
+    let receipt = picture.with_extension("jpg.sha256");
+    let text = std::fs::read_to_string(&receipt).unwrap();
+    std::fs::write(&receipt, text.strip_suffix(" 0:v:0").unwrap()).unwrap();
+    assert_eq!(state(streams(1)), ReviewThumbnail::Current);
+    assert_eq!(state(streams(2)), ReviewThumbnail::Stale);
+    assert_eq!(
+        state(serde_json::Value::Null),
+        ReviewThumbnail::TrackUnknown
+    );
+    std::fs::remove_file(&source).unwrap();
+    assert_eq!(
+        state(serde_json::Value::Null),
+        ReviewThumbnail::TrackUnknown
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -1829,6 +1829,8 @@ fn generate_review_thumbnails(
     case_dir: &Path,
     videos: &[serde_json::Value],
 ) -> Result<(String, ThumbnailStats), String> {
+    use crate::video_export::ReviewThumbnail;
+
     let mut stats = ThumbnailStats::default();
     let thumbs_dir = case_dir.join("review/thumbs");
     std::fs::create_dir_all(&thumbs_dir)
@@ -1853,6 +1855,7 @@ fn generate_review_thumbnails(
     let read_outs = crate::read_out::ReadOuts::load(case_dir);
     let mut cached_ids = Vec::new();
     let mut pending = Vec::new();
+    let mut withheld = 0;
     for row in videos {
         let (Some(id), Some(source)) = (row["id"].as_str(), row["source_path"].as_str()) else {
             continue;
@@ -1862,22 +1865,33 @@ fn generate_review_thumbnails(
             continue;
         }
         let output = thumbs_dir.join(format!("{id}.jpg"));
-        if crate::video_export::indexed_thumbnail(row, &output, &mut sources) {
+        let saved = crate::video_export::review_thumbnail(row, &output, &mut sources);
+        let track_unknown = saved == ReviewThumbnail::TrackUnknown;
+        if saved == ReviewThumbnail::Current {
             cached_ids.push(id.to_owned());
+        } else if !Path::new(source).is_file() && track_unknown {
+            withheld += 1;
         } else if !Path::new(source).is_file() {
             // A live video indexed from an image listing and not read out
             // yet (crate::lazy_extract): reading every clip just for a
             // thumbnail is the bulk extraction the review avoids.
             stats.not_read += 1;
         } else {
-            pending.push((id, source, row["sha256"].as_str()));
+            pending.push((id, source, row["sha256"].as_str(), track_unknown));
         }
     }
     if let Some(message) = sources.warning() {
         eprintln!("warning: {message}");
     }
-    stats.cached = cached_ids.len();
+    if withheld > 0 {
+        eprintln!(
+            "warning: {}",
+            crate::video_export::withheld_thumbnails_note(withheld)
+        );
+        stats.skipped += withheld;
+    }
 
+    let cached_ids = std::sync::Mutex::new(cached_ids);
     let created_ids: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let skipped = std::sync::atomic::AtomicUsize::new(0);
     let next_index = std::sync::atomic::AtomicUsize::new(0);
@@ -1886,6 +1900,7 @@ fn generate_review_thumbnails(
         .unwrap_or(4)
         .clamp(1, 8);
     let pending = &pending;
+    let cached_ids = &cached_ids;
     let created_ids = &created_ids;
     let skipped = &skipped;
     let next_index = &next_index;
@@ -1894,9 +1909,14 @@ fn generate_review_thumbnails(
             scope.spawn(|| {
                 loop {
                     let index = next_index.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let Some(&(id, source, indexed)) = pending.get(index) else {
+                    let Some(&(id, source, indexed, track_unknown)) = pending.get(index) else {
                         break;
                     };
+                    if track_unknown && crate::video_export::has_one_video_track(Path::new(source))
+                    {
+                        lock_or_recover(cached_ids).push(id.to_owned());
+                        continue;
+                    }
                     let output = thumbs_dir.join(format!("{id}.jpg"));
                     match crate::video_export::extract_review_thumbnail(
                         Path::new(&ffmpeg),
@@ -1916,6 +1936,8 @@ fn generate_review_thumbnails(
             });
         }
     });
+    let cached_ids = std::mem::take(&mut *lock_or_recover(cached_ids));
+    stats.cached = cached_ids.len();
     stats.created = lock_or_recover(created_ids).len();
     stats.skipped += skipped.load(std::sync::atomic::Ordering::SeqCst);
     map.extend(

@@ -340,6 +340,101 @@ fn thumbnail_tracks_match_export() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// An older version did not record which track it had shown, and a scan
+/// without ffprobe does not tell how many there are.
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn old_review_picture_of_an_unprobed_source() {
+    if !integration_enabled() {
+        return;
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let ffmpeg = ffmpeg_binary().unwrap();
+    let dir = unique_dir("thumb-unprobed");
+    std::fs::create_dir(&dir).unwrap();
+    make_video(&ffmpeg, &dir.join("one.mp4"), "blue", 1);
+    let two = dir.join("two.mp4");
+    let ffmpeg_ok = |args: &[&str], output: &Path| {
+        let mut command = Command::new(&ffmpeg);
+        command.args(["-y", "-v", "error"]).args(args).arg(output);
+        assert!(command.status().unwrap().success());
+    };
+    ffmpeg_ok(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=160x120:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=320x240:d=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        &two,
+    );
+    let case = unique_dir("thumb-unprobed-case");
+    let c = case.to_str().unwrap();
+    run_binary(exe, &["init-case", c]);
+    run_binary(
+        exe,
+        &[
+            "scan-folder",
+            c,
+            dir.to_str().unwrap(),
+            "--hash",
+            "--no-ffprobe",
+        ],
+    );
+    run_binary(exe, &["make-review", c]);
+    let picture = |id: &str| case.join("review/thumbs").join(format!("{id}.jpg"));
+    let (one_jpg, two_jpg) = (picture("vid_000001"), picture("vid_000002"));
+    ffmpeg_ok(
+        &[
+            "-i",
+            two.to_str().unwrap(),
+            "-map",
+            "0:v:1",
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+        ],
+        &two_jpg,
+    );
+    for (video, jpg) in [(dir.join("one.mp4"), &one_jpg), (two, &two_jpg)] {
+        let digest = |path: &Path| frametrace::audit::digest_file(path).unwrap();
+        std::fs::write(
+            jpg.with_extension("jpg.sha256"),
+            format!("{} {}", digest(&video), digest(jpg)),
+        )
+        .unwrap();
+    }
+    let kept = || {
+        (
+            std::fs::read(&one_jpg).unwrap(),
+            read_file(&one_jpg.with_extension("jpg.sha256")),
+        )
+    };
+    let before = kept();
+    let review = Command::new(exe)
+        .args(["make-review", c])
+        .isolated()
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&review.stdout);
+    assert!(out.contains("thumbnails: 1 created, 1 cached"), "{out}");
+    assert!(pixel(&two_jpg)[0] > 240, "the first track, as in a clip");
+    assert!(kept() == before, "one track: nothing to choose");
+    std::fs::remove_dir_all(case).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 #[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
 fn thumbnail_time_matches_clip_with_positive_pts() {
