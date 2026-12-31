@@ -5,8 +5,10 @@
 //! were deleted, and which later ones took their place. It never says what a
 //! video shows; somebody has to watch it.
 
+use crate::cut_off::CutOff;
 use crate::recovery_scan::RecoveryCandidate;
 use crate::rectime::{display_stamp, recording_name_time as parse_name_time};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Rows of one kind this close together become one line of the table.
@@ -57,6 +59,10 @@ impl Moment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum State {
     Kept,
+    /// The front part of its file ([`crate::cut_off`]).
+    Shortened,
+    /// A file with the header and none of the pictures it describes.
+    HeaderOnly,
     /// Its file is there, but ffprobe could not open it.
     Unopened,
     /// A file name without a byte of content.
@@ -76,6 +82,12 @@ impl State {
     fn text(self) -> &'static str {
         match self {
             State::Kept => "영상이 남아 있습니다.",
+            State::Shortened => {
+                "파일이 중간에서 잘려 일부만 남아 있습니다. 기록된 길이보다 일찍 끝납니다."
+            }
+            State::HeaderOnly => {
+                "파일이 잘려 앞부분의 정보만 남았고, 볼 수 있는 영상 내용은 없습니다."
+            }
             State::Unopened => {
                 "파일은 있지만 영상이 열리지 않았습니다. 손상되었거나 전용 재생 프로그램이 필요할 수 있습니다."
             }
@@ -136,6 +148,58 @@ fn name_time(path: &str) -> Option<i64> {
         .map(|time| time.secs_naive)
 }
 
+/// Cut files the validation log knows of: a case indexed by an older
+/// version, or without ffprobe, has them only there.
+struct ValidatedCuts {
+    by_hash: HashMap<String, CutOff>,
+    /// The latest validation of each path, for rows without a hash.
+    by_path: HashMap<String, (u64, Option<CutOff>)>,
+    read_outs: std::sync::Arc<crate::read_out::ReadOuts>,
+}
+
+impl ValidatedCuts {
+    fn load(case_dir: &Path) -> Self {
+        let (mut by_hash, mut by_path) = (HashMap::new(), HashMap::new());
+        let lane =
+            crate::audit::read_lane_rows(&case_dir.join("evidence/logs/validation-log.jsonl"));
+        for row in lane.iter().flat_map(|lane| lane.usable()) {
+            let field = |key: &str| row.value[key].as_str();
+            let (Some(path), Some(hash)) = (field("target_path"), field("target_sha256")) else {
+                continue;
+            };
+            let cut: Option<CutOff> = serde_json::from_value(row.value["cut_off"].clone()).ok();
+            if let Some(cut) = &cut {
+                by_hash.insert(hash.to_ascii_lowercase(), cut.clone());
+            }
+            let at = row.value["validated_unix"].as_u64().unwrap_or(0);
+            by_path.insert(crate::scan::source_key(Path::new(path)), (at, cut));
+        }
+        Self {
+            by_hash,
+            by_path,
+            read_outs: crate::read_out::ReadOuts::load(case_dir),
+        }
+    }
+
+    fn of(&self, row: &serde_json::Value) -> Option<CutOff> {
+        if let Ok(cut) = serde_json::from_value(row["cut_off"].clone()) {
+            return Some(cut);
+        }
+        let id = row["id"].as_str().unwrap_or_default();
+        if self.read_outs.foreign(id) {
+            return None;
+        }
+        let own = row["sha256"].as_str().map(str::to_owned);
+        if let Some(hash) = self.read_outs.hash_of(id, own) {
+            return self.by_hash.get(&hash.to_ascii_lowercase()).cloned();
+        }
+        let (at, cut) = self.by_path.get(&crate::model::record_path_key(row))?;
+        // The file indexed later than it was validated may be another one.
+        cut.clone()
+            .filter(|_| row["modified_unix"].as_u64().is_none_or(|time| time <= *at))
+    }
+}
+
 /// As on rescan, a missing or empty compatibility file does not erase the
 /// primary index. Never combine two snapshots or mask a read/parse error.
 fn live_recordings(
@@ -161,6 +225,7 @@ fn live_recordings(
             (String::new(), rows)
         }
     };
+    let cuts = ValidatedCuts::load(case_dir);
     let mut stale = 0;
     let mut found: Vec<Recording> = Vec::new();
     let (mut untimed, mut hashes) = (Vec::new(), std::collections::HashMap::new());
@@ -185,6 +250,12 @@ fn live_recordings(
         };
         let state = if row["size_bytes"] == 0 {
             State::Empty
+        } else if let Some(cut) = cuts.of(&row) {
+            if cut.nothing_left() {
+                State::HeaderOnly
+            } else {
+                State::Shortened
+            }
         } else if row["ffprobe_error"]
             .as_str()
             .is_some_and(|why| why != "ffprobe skipped")
@@ -196,7 +267,7 @@ fn live_recordings(
         let hash = row["sha256"].as_str().filter(|_| state != State::Empty);
         let Some(start) = name_time(source) else {
             if state != State::Empty {
-                untimed.push(hash.map(str::to_owned));
+                untimed.push((hash.map(str::to_owned), state));
             }
             continue;
         };
@@ -224,11 +295,15 @@ fn live_recordings(
         *first = at.min(*first);
     }
     let mut seen = std::collections::HashSet::new();
-    for hash in untimed {
+    for (hash, state) in untimed {
         match hash {
             Some(hash) if timed.contains_key(&hash) => found[timed[&hash]].copies += 1,
             Some(hash) if !seen.insert(hash.clone()) => {}
-            _ => unplaced.live += 1,
+            _ if state == State::HeaderOnly => unplaced.header_only += 1,
+            _ => {
+                unplaced.live += 1;
+                unplaced.shortened += usize::from(state == State::Shortened);
+            }
         }
     }
     Ok((found, stale))
@@ -384,6 +459,9 @@ struct Unplaced {
     from_db: bool,
     no_video: usize,
     live: usize,
+    /// Those of `live` whose file is cut off.
+    shortened: usize,
+    header_only: usize,
     deleted: usize,
     not_searched: bool,
 }
@@ -397,6 +475,8 @@ fn page_with_stale(
     let count = |states: &[State]| found.iter().filter(|r| states.contains(&r.state)).count();
     let kept = count(&[State::Kept, State::Unopened]);
     let unopened = count(&[State::Unopened]);
+    let shortened = count(&[State::Shortened]);
+    let header_only = count(&[State::HeaderOnly]) + unplaced.header_only;
     let empty = count(&[State::Empty]);
     let copies: usize = found.iter().map(|r| r.copies).sum();
     let overwritten = count(&[State::Overwritten]);
@@ -432,6 +512,17 @@ fn page_with_stale(
             "<b>그중 {unopened}개는 파일은 있지만 영상이 열리지 않았습니다.</b> 손상되었거나 전용 재생 프로그램이 필요할 수 있습니다."
         ));
     }
+    if shortened > 0 {
+        points.push(format!(
+            "<b>{}{shortened}개는 파일이 중간에서 잘려 일부만 남아 있습니다.</b> 기록된 길이보다 일찍 끝납니다.",
+            if kept > 0 { "이와 별도로 " } else { "" }
+        ));
+    }
+    if header_only > 0 {
+        points.push(format!(
+            "파일이 잘려 앞부분의 정보만 남은 {header_only}개는 볼 수 있는 영상 내용이 없어 남은 영상 수에 넣지 않았습니다."
+        ));
+    }
     if empty > 0 {
         points.push(format!(
             "이름만 있고 내용이 없는 빈 파일 {empty}개는 남은 영상 수에 넣지 않았습니다."
@@ -455,8 +546,16 @@ fn page_with_stale(
     }
     if unplaced.live > 0 {
         points.push(format!(
-            "이 밖에 <b>파일 이름에 녹화 시각이 없는 영상이 {}개 남아 있습니다.</b> 이 시간대의 것인지는 열어 보아야 알 수 있습니다.",
-            unplaced.live
+            "이 밖에 <b>파일 이름에 녹화 시각이 없는 영상이 {}개 남아 있습니다.</b>{} 이 시간대의 것인지는 열어 보아야 알 수 있습니다.",
+            unplaced.live,
+            if unplaced.shortened > 0 {
+                format!(
+                    " 그중 {}개는 파일이 중간에서 잘려 일부만 남아 있습니다.",
+                    unplaced.shortened
+                )
+            } else {
+                String::new()
+            }
         ));
     }
     if overwritten > 0 {
@@ -731,17 +830,68 @@ mod tests {
     }
 
     #[test]
+    fn cut_files_are_counted_apart_from_whole_ones() {
+        let root = crate::util::unique_dir(&std::env::temp_dir().join("ft-summary-cut"));
+        std::fs::create_dir(root.join("db")).unwrap();
+        let cut = |present: u64| serde_json::json!({"present_bytes": present, "media_bytes": 100, "pictures": null});
+        let row = |path: &str, hash: Option<&str>, cut: serde_json::Value| {
+            let mut row = serde_json::json!({"source_path": path, "size_bytes": 9, "sha256": hash,
+                "modified_unix": 100, "ffprobe_ok": true, "ffprobe_error": null});
+            if !cut.is_null() {
+                row["cut_off"] = cut;
+            }
+            row.to_string()
+        };
+        let old = serde_json::Value::Null;
+        let rows = [
+            row("/a/20261230_081500_F.mp4", Some("aa"), old.clone()),
+            row("/a/20261230_081600_F.mp4", Some("bb"), cut(5)),
+            row("/a/20261230_081700_F.mp4", Some("cc"), cut(0)),
+            // Indexed by an older version, and known from its validation.
+            row("/a/20261230_081800_F.mp4", Some("DD"), old.clone()),
+            row("/a/20261230_081900_F.mp4", None, old.clone()),
+            row("/a/other.mp4", Some("ee"), cut(5)),
+        ];
+        std::fs::write(root.join("db/videos.jsonl"), rows.join("\n")).unwrap();
+        let page = || render(&root, &Moment::parse("2026-12-30 08:15", 0, 5).unwrap()).unwrap();
+        let before = page();
+        let validated = |path: &str, hash: &str, at: u64, cut: serde_json::Value| {
+            serde_json::json!({"event": "validate-artifact", "target_path": path,
+                "target_sha256": hash, "validated_unix": at, "cut_off": cut})
+            .to_string()
+        };
+        let log = [
+            validated("/a/20261230_081800_F.mp4", "dd", 200, cut(5)),
+            validated("/a/20261230_081900_F.mp4", "ff", 200, cut(5)),
+            // Other bytes than the ones indexed.
+            validated("/a/20261230_081500_F.mp4", "00", 200, cut(5)),
+        ];
+        let lane = root.join("evidence/logs/validation-log.jsonl");
+        std::fs::create_dir_all(lane.parent().unwrap()).unwrap();
+        for line in log {
+            crate::audit::append_chained_jsonl(&lane, &line).unwrap();
+        }
+        let after = page();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(before.contains("<b>3개가 남아 있습니다.</b>"), "{before}");
+        assert!(before.contains("이와 별도로 1개는 파일이 중간에서 잘려"));
+        assert!(after.contains("<b>1개가 남아 있습니다.</b>"), "{after}");
+        assert!(after.contains("이와 별도로 3개는 파일이 중간에서 잘려"));
+        assert!(after.contains("앞부분의 정보만 남은 1개는"));
+        assert!(after.contains("그중 1개는 파일이 중간에서 잘려"));
+        assert!(after.contains("<td>녹화 1개</td><td>영상이 남아 있습니다.</td>"));
+    }
+
+    #[test]
     fn an_empty_window_and_an_unsearched_card_are_said_so() {
         let moment = Moment::parse("2026-01-15T14:30", 0, 10).unwrap();
         let html = page_with_stale(
             &moment,
             &[],
             &Unplaced {
-                from_db: false,
                 live: 2,
-                no_video: 0,
-                deleted: 0,
                 not_searched: true,
+                ..Default::default()
             },
             0,
         );

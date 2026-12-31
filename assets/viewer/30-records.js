@@ -843,10 +843,25 @@ function statusLabel(status) {
   if (status === "ffprobe-video-stream-confirmed") return t("status.verified");
   if (status === "ffprobe-confirmed") return t("status.confirmed");
   if (status === "validation-failed") return t("status.failed");
+  if (status === "video-cut-off") return t("status.cutOff");
   if (status === "candidate-unvalidated") return t("status.candidate");
   if (status === "duplicate-candidate") return t("status.duplicate");
   if (status === "derived") return t("status.derived");
   return status;
+}
+
+// What a file that ends before its own media still has (`cut_off` of the
+// index or of the validation of these bytes): "" where it is whole.
+function cutShareText(cut) {
+  if (!cut || cut.present_bytes === 0 || cut.pictures === 0 || !cut.media_bytes) return "";
+  const share = Math.min(99, Math.floor(cut.present_bytes * 100 / cut.media_bytes));
+  return share < 1 ? t("cut.under1") : share + "%";
+}
+function cutNote(cut) {
+  if (!cut) return "";
+  if (cut.present_bytes === 0 || cut.pictures === 0) return t("cut.nothing");
+  const share = cutShareText(cut);
+  return share ? tf("cut.share", { p: share }) : t("cut.unknown");
 }
 
 function statusClass(status) {
@@ -1346,7 +1361,10 @@ const records = [
     const knownHash = read?.sha256 || video.sha256 || (!rawName && !video.listed_source && !unconfirmed && extractedShaByKey.get(normalizePath(video.source_path)));
     const validation = rawName || foreign ? null : boundValidation(video.source_path, knownHash, video);
     const needsCheck = !foreign && !validation && validationsByPath.has(normalizePath(video.source_path));
+    const cutOff = foreign ? null : validation?.cut_off || video.cut_off || null;
     const st = recordStatusOf(null, validation, foreign ? null : untrustedValidationsByPath.get(normalizePath(video.source_path)), !needsCheck && video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
+    // Also where an older version, which read the header alone, confirmed it.
+    if (cutOff && (st.status === "ffprobe-confirmed" || st.status === "ffprobe-video-stream-confirmed")) st.status = "video-cut-off";
     return {
       id: video.id,
       kind: "video",
@@ -1367,6 +1385,7 @@ const records = [
       sha256: knownHash || "-",
       hashStatus: read?.sha256 ? "complete" : video.hash_status,
       duration: validation?.duration_seconds ?? video.duration_seconds,
+      cutOff,
       codec: validation?.video_codec || video.video_codec || "-",
       audioCodec: validation?.ffprobe_ok ? validation.audio_codec || "" : video.audio_codec || "",
       ext: video.extension || extOfPath(video.relative_path || video.source_path),
@@ -1376,7 +1395,7 @@ const records = [
       unconfirmed,
       foreign,
       stale: !!read?.stale,
-      note: unconfirmed ? t("rec.unconfirmed") + " — " + unconfirmed : needsCheck ? "현재 파일과 검증 해시가 일치하지 않습니다. 재검증 필요" : validation?.validation_note || video.source_profile?.recommended_action || "-",
+      note: unconfirmed ? t("rec.unconfirmed") + " — " + unconfirmed : needsCheck ? "현재 파일과 검증 해시가 일치하지 않습니다. 재검증 필요" : cutNote(cutOff) || validation?.validation_note || video.source_profile?.recommended_action || "-",
       indexStatus: video.index_status || "active",
       modifiedUnix: video.modified_unix,
       inode: video.listed_source?.inode ?? video.inode,

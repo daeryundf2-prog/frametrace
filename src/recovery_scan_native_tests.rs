@@ -643,7 +643,8 @@ fn a_mixed_card_recovers_both_files_and_never_calls_a_doubtful_place_intact() {
         assert_eq!(row.grade, "intact", "{}", row.note);
         assert_eq!(&read_out(&case, row).unwrap(), data);
     }
-    fs::remove_dir_all(case).unwrap();
+    // The read-outs are still compared with the image in the background.
+    let _ = fs::remove_dir_all(case);
     let row = candidate(&rows, "HEADLESS.MP4");
     assert_eq!(row.grade, "unknown");
     assert!(row.note.contains("위치가 틀릴 수 있습니다"), "{}", row.note);

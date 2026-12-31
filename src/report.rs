@@ -214,6 +214,7 @@ pub fn render_case_report_with_chains(
     <div class="box">색인 영상<strong id="count">0</strong></div>
     <div class="box">증거 총 용량<strong id="bytes">0</strong></div>
     <div class="box">ffprobe 확인<strong id="confirmed">0</strong></div>
+    <div class="box" id="cut-off-box" hidden>잘린 파일<strong id="cut-off">0</strong></div>
     <div class="box">추정 소스<strong id="sources">0</strong></div>
     <div class="box">스캔 경고<strong id="warnings-count">0</strong></div>
     <div class="box">내보낸 클립<strong id="exports">0</strong></div>
@@ -348,7 +349,21 @@ const videos = (Array.isArray(scan.videos) ? scan.videos : []).map(video => {{
   const probe = validationLog.filter(item => item?.target_path === video.source_path && String(item.target_sha256 || "").toLowerCase() === read.sha256.toLowerCase()).at(-1);
   const measured = Object.fromEntries(["duration_seconds", "format_name", "video_codec", "audio_codec", "width", "height", "ffprobe_ok"].filter(key => video[key] == null || key === "ffprobe_ok").map(key => [key, probe?.[key] ?? video[key]]));
   return {{...video, ...(probe && !video.ffprobe_ok ? measured : {{}}), sha256: read.sha256, read_out: true}};
+}}).map(video => {{
+  // An index of an older version, or one made without ffprobe, learns of a
+  // cut file from the validation of the same bytes.
+  if (video.cut_off || video.unconfirmed) return video;
+  const latest = validationLog.filter(item => item?.target_path === video.source_path &&
+    (video.sha256 ? String(item.target_sha256 || "").toLowerCase() === String(video.sha256).toLowerCase() : !video.source_path_raw_hex && fitsUnhashed(item, video))).at(-1);
+  return latest?.cut_off ? {{...video, cut_off: latest.cut_off}} : video;
 }});
+const cutText = cut => {{
+  if (!cut) return "";
+  if (cut.present_bytes === 0 || cut.pictures === 0) return "잘린 파일 — 볼 수 있는 영상 내용 없음";
+  if (!cut.media_bytes) return "잘린 파일 — 끝부분이 빠져 일찍 끝남 (남은 비율은 알 수 없음)";
+  const share = Math.min(99, Math.floor(cut.present_bytes * 100 / cut.media_bytes));
+  return `잘린 파일 — 남은 영상 데이터: ${{share < 1 ? "1% 미만" : `약 ${{share}}%`}}, 기록된 길이보다 일찍 끝남`;
+}};
 // A hash of a file that was read out of an image is stated only as the
 // comparison with the image left it, whatever an older log entry says.
 const statedHash = (path, own) => {{
@@ -451,7 +466,10 @@ document.getElementById("title").textContent = manifest.title || "FrameTrace 영
 document.getElementById("case-line").textContent = `${{manifest.case_id || "case"}} · 로컬 케이스 데이터 기반 생성 · ${{manifest.tool_name || "frametrace"}} ${{manifest.tool_version || ""}}`;
 document.getElementById("count").textContent = scan.video_count ?? videos.length;
 document.getElementById("bytes").textContent = fmtBytes(scan.total_bytes ?? 0);
-document.getElementById("confirmed").textContent = videos.filter(video => video.ffprobe_ok).length;
+document.getElementById("confirmed").textContent = videos.filter(video => video.ffprobe_ok && !video.cut_off).length;
+const cutCount = videos.filter(video => video.cut_off).length;
+document.getElementById("cut-off").textContent = cutCount;
+document.getElementById("cut-off-box").hidden = cutCount === 0;
 document.getElementById("sources").textContent = sourceCounts.size;
 document.getElementById("warnings-count").textContent = warnings.length;
 document.getElementById("exports").textContent = exportsLog.length;
@@ -550,7 +568,7 @@ document.getElementById("videos").innerHTML = videos.length ? `<table>
       <td><code>${{escapeHtml(video.relative_path || video.source_path)}}</code>${{listedIn(video) ? `<br><span class="muted">이미지: ${{escapeHtml(listedIn(video))}}</span>` : ""}}${{video.merged_from ? `<br><span class="muted">합친 케이스에서 가져옴: ${{escapeHtml(video.merged_from)}}${{video.merged_from_id ? ` (그 케이스의 ${{escapeHtml(video.merged_from_id)}})` : ""}}</span>` : ""}}${{video.duplicate_of ? `<br><span class="muted">내용이 같은 영상: ${{escapeHtml(video.duplicate_of)}} (SHA-256 일치)</span>` : ""}}</td>
       <td>${{escapeHtml(video.source_profile?.vendor || "-")}}<br><code>${{escapeHtml(video.source_profile?.parser || "-")}}</code></td>
       <td>${{escapeHtml(video.video_codec || video.extension || "-")}} ${{video.width && video.height ? `(${{escapeHtml(video.width)}}x${{escapeHtml(video.height)}})` : ""}}</td>
-      <td>${{fmtDuration(video.duration_seconds)}}</td>
+      <td>${{fmtDuration(video.duration_seconds)}}${{video.cut_off ? `<br><strong>${{escapeHtml(cutText(video.cut_off))}}</strong>` : ""}}</td>
       <td>${{fmtBytes(video.size_bytes)}}</td>
       <td><code>${{escapeHtml(hashText(video))}}</code></td>
       <td>${{escapeHtml(audioText(video))}}</td>
@@ -942,7 +960,8 @@ function techniqueRows() {{
     parser: `${{video.source_profile?.vendor || "-"}} / ${{video.source_profile?.parser || "-"}} (${{video.source_profile?.confidence || "-"}})`,
     where: video.source_path || video.relative_path || "-",
     when: video.modified_unix,
-    meta: [video.video_codec || video.format_name || "-", video.width && video.height ? `${{video.width}}x${{video.height}}` : "", fmtDuration(video.duration_seconds), fmtBytes(video.size_bytes), `소리(측정값): ${{audioText(video)}}`].filter(Boolean).join(" · "),
+    meta: [video.video_codec || video.format_name || "-", video.width && video.height ? `${{video.width}}x${{video.height}}` : "", fmtDuration(video.duration_seconds), cutText(video.cut_off), fmtBytes(video.size_bytes), `소리(측정값): ${{audioText(video)}}`].filter(Boolean).join(" · "),
+    cut_off: video.cut_off,
     unhashedIndex: !video.sha256 && !video.source_path_raw_hex ? video : null,
     hash: hashText(video)
   }}));
@@ -1018,7 +1037,9 @@ document.getElementById("techniques").innerHTML = techniqueRows().length ? `<tab
   </thead>
   <tbody>
     ${{techniqueRows().map(row => {{
-      const validation = row.historical ? null : validationForRow(row);
+      let validation = row.historical ? null : validationForRow(row);
+      // Validated by a version that did not look at the end of the file.
+      if (row.cut_off && validation?.validation_status === "ffprobe-video-stream-confirmed") validation = {{validation_status: "video-cut-off", validation_note: cutText(row.cut_off)}};
       const status = validation?.validation_status || (row.indexed ? "색인됨 (영상 열림 확인 전)" : "candidate-unvalidated");
       const reason = validation ? (validation.validation_note || validation.ffprobe_error || "-") : "영상 열림 확인 대기 — 판독자 재생 확인 필요";
       return `<tr>

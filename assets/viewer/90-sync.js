@@ -1997,10 +1997,11 @@ document.getElementById("btnSummary").addEventListener("click", () => {
       `<td>${e(warn)}${record.note && record.note !== "-" ? `<br>${e(record.note)}` : ""}${memo ? `<br><b>${t("report.memo")}</b> ${e(memo)}` : ""}</td>` +
       `<td class="mono">${e(record.originalPath || record.path || "")}</td></tr>`;
   }).join("\n");
-  const counts = { verified: 0, candidate: 0, failed: 0 };
+  const counts = { verified: 0, candidate: 0, failed: 0, cut: 0 };
   items.forEach(record => {
     if (record.status === "validation-failed") counts.failed += 1;
     else if (record.status === "ffprobe-video-stream-confirmed") counts.verified += 1;
+    else if (record.status === "video-cut-off") counts.cut += 1;
     else counts.candidate += 1;
   });
   const html = `<!doctype html><html lang="${state.locale}"><head><meta charset="utf-8">
@@ -2015,7 +2016,7 @@ th{background:#f2f5f4} .mono{font-family:Consolas,monospace;font-size:11px;word-
 </style></head><body>
 <h1>${t("report.title")}</h1>
 <div class="meta">${e(tf("report.meta", { case: manifest.case_id || "-", when: (p => `${p.date} ${p.time} UTC${p.offset}`)(recTimeParts(Date.now() / 1000)), n: items.length }))}</div>
-<div class="meta">${tf("report.counts", { v: counts.verified, c: counts.candidate, f: counts.failed })}</div>
+<div class="meta">${tf("report.counts", { v: counts.verified, c: counts.candidate, f: counts.failed })}${counts.cut ? " · " + t("status.cutOff") + " " + counts.cut : ""}</div>
 <div class="note">${t("report.note")}</div>
 <table><thead><tr><th>ID</th><th>${t("report.th.name")}</th><th>${t("report.th.kind")}</th><th>${t("report.th.status")}</th><th>${t("report.th.mark")}</th><th>${t("report.th.tags")}</th>
 <th>SHA-256</th><th>${t("report.th.size")}</th><th>${t("report.th.time")}</th><th>${t("report.th.warn")}</th><th>${t("report.th.orig")}</th></tr></thead>

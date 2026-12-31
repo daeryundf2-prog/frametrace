@@ -4,6 +4,7 @@ use crate::model::ProbeSummary;
 use crate::tool_policy::command_version;
 use crate::util::{canonicalize_display, json_escape, now_unix};
 use crate::video_export::resolve_video_source;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -299,7 +300,17 @@ pub(crate) fn proven_without_video(row: &serde_json::Value) -> bool {
             })
 }
 
-pub(crate) fn validation_status(probe: &ProbeSummary) -> (&'static str, &'static str) {
+pub(crate) fn validation_status(probe: &ProbeSummary) -> (&'static str, Cow<'static, str>) {
+    let (status, note) = stream_status(probe);
+    match &probe.cut_off {
+        Some(cut) if status == STREAM_CONFIRMED => (crate::cut_off::STATUS, cut.note().into()),
+        _ => (status, note.into()),
+    }
+}
+
+const STREAM_CONFIRMED: &str = "ffprobe-video-stream-confirmed";
+
+fn stream_status(probe: &ProbeSummary) -> (&'static str, &'static str) {
     if !probe.ok {
         return (
             "validation-failed",
@@ -339,7 +350,7 @@ pub(crate) fn validation_status(probe: &ProbeSummary) -> (&'static str, &'static
         );
     }
     (
-        "ffprobe-video-stream-confirmed",
+        STREAM_CONFIRMED,
         "ffprobe parsed a video stream; examiner playback review is still required before final reporting.",
     )
 }
@@ -478,7 +489,7 @@ pub fn append_validation_log(
         )
     };
     let line = format!(
-        "{{\"schema_version\":1,\"event\":\"validate-artifact\",\"validated_unix\":{},\"selector\":\"{}\",\"target_path\":\"{}\",\"target_sha256\":\"{}\",\"validation_status\":\"{}\",\"validation_note\":\"{}\",\"anomaly_flags\":{},\"label\":{},\"duration_seconds\":{},\"format_name\":{},\"video_codec\":{},\"audio_codec\":{},\"width\":{},\"height\":{},\"ffprobe_ok\":{},\"ffprobe_error\":{},\"ffprobe_version\":\"{}\",\"command\":\"{}\"}}",
+        "{{\"schema_version\":1,\"event\":\"validate-artifact\",\"validated_unix\":{},\"selector\":\"{}\",\"target_path\":\"{}\",\"target_sha256\":\"{}\",\"validation_status\":\"{}\",\"validation_note\":\"{}\",\"anomaly_flags\":{},\"label\":{},\"duration_seconds\":{},\"format_name\":{},\"video_codec\":{},\"audio_codec\":{},\"width\":{},\"height\":{},\"ffprobe_ok\":{},\"ffprobe_error\":{}{},\"ffprobe_version\":\"{}\",\"command\":\"{}\"}}",
         result.validated_unix,
         json_escape(&result.selector),
         json_escape(&result.target_path.to_string_lossy()),
@@ -499,6 +510,7 @@ pub fn append_validation_log(
         optional_u32(result.probe.height),
         result.probe.ok,
         audit::optional_string(result.probe.error.as_deref()),
+        cut_off_field(&result.probe),
         json_escape(&command_version(
             &options.ffprobe_bin,
             &["ffprobe"],
@@ -507,6 +519,15 @@ pub fn append_validation_log(
         json_escape(&options.ffprobe_bin)
     );
     audit::append_chained_jsonl(&case_dir.join("evidence/logs/validation-log.jsonl"), &line)
+}
+
+/// Only written for a cut file, so other lines stay as they were.
+pub(crate) fn cut_off_field(probe: &ProbeSummary) -> String {
+    probe
+        .cut_off
+        .as_ref()
+        .map(|cut| format!(",\"cut_off\":{}", cut.json()))
+        .unwrap_or_default()
 }
 
 fn optional_f64(value: Option<f64>) -> String {
@@ -576,6 +597,7 @@ mod tests {
             width: Some(1920),
             height: Some(1080),
             fps: None,
+            cut_off: None,
         };
         assert_eq!(
             validation_status(&probe).0,
@@ -600,6 +622,7 @@ mod tests {
             width: None,
             height: None,
             fps: None,
+            cut_off: None,
         };
         assert_eq!(validation_status(&probe).0, "validation-failed");
     }
@@ -617,6 +640,7 @@ mod tests {
             width: None,
             height: None,
             fps: None,
+            cut_off: None,
         };
         assert_eq!(validation_status(&probe).0, "validation-failed");
     }

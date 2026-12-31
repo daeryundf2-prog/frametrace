@@ -411,8 +411,11 @@ pub(super) fn carried_facts<'a>(
 }
 
 pub(super) fn classify_confidence(extension: &str, probe: &ProbeSummary) -> String {
-    if crate::validation::validation_status(probe).0 == "ffprobe-video-stream-confirmed" {
+    let status = crate::validation::validation_status(probe).0;
+    if status == "ffprobe-video-stream-confirmed" {
         "ffprobe-confirmed".to_string()
+    } else if status == crate::cut_off::STATUS {
+        status.to_string()
     } else if VIDEO_EXTENSIONS.contains(&extension) {
         "extension-candidate".to_string()
     } else {

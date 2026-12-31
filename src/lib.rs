@@ -13,6 +13,7 @@ pub mod checkpoint;
 pub mod cli;
 pub mod client_summary;
 pub mod custody;
+pub mod cut_off;
 pub mod dav;
 pub mod deepfake;
 pub mod detector;

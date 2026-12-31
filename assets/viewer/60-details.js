@@ -197,7 +197,7 @@ function renderDetails() {
       : t("detail.unknown")],
     [t("detail.channel"), record.channel || "-"],
     [t("detail.mark"), mark ? markLabel(mark.status) : t("detail.unmarked")],
-    [t("detail.len"), fmtDuration(record.duration)],
+    [t("detail.len"), fmtDuration(record.duration) + (record.status === "video-cut-off" ? " — " + cutNote(record.cutOff || record.validation?.cut_off) : "")],
     [t("detail.size"), fmtBytes(record.size)],
     [t("detail.audio"), audioDetailFor(record)],
     [t("detail.anomaly"), record.anomalies && record.anomalies.length ? record.anomalies.map(item => item.kind).join(", ") + (anomalySummaryNote(record) ? " (" + anomalySummaryNote(record) + ")" : "") : "-"],
@@ -551,15 +551,16 @@ function renderMetrics() {
 let staticMetricCountsCache = null;
 function staticMetricCounts() {
   if (staticMetricCountsCache) return staticMetricCountsCache;
-  let verified = 0, failed = 0, anomaly = 0, anomalyUnauth = 0, anomalyPc = 0;
+  let verified = 0, failed = 0, cutOff = 0, anomaly = 0, anomalyUnauth = 0, anomalyPc = 0;
   records.forEach(record => {
     if (record.status === "ffprobe-video-stream-confirmed" || record.status === "ffprobe-confirmed") verified += 1;
     else if (record.status === "validation-failed") failed += 1;
+    else if (record.status === "video-cut-off") cutOff += 1;
     if (record.hasAnomaly) anomaly += 1;
     if (record.hasUnauthAnomaly) anomalyUnauth += 1;
     else if (record.hasPcAnomaly) anomalyPc += 1;
   });
-  staticMetricCountsCache = { verified, failed, anomaly, anomalyUnauth, anomalyPc };
+  staticMetricCountsCache = { verified, failed, cutOff, anomaly, anomalyUnauth, anomalyPc };
   return staticMetricCountsCache;
 }
 // R18 U1 (P30): the "이상 N" pill — N counts every record with an anomaly
@@ -614,6 +615,8 @@ function renderChips() {
     // The other-PC-key chip (U2) likewise only when there are some.
     if (value === "anomaly:unauth" && !staticMetricCounts().anomalyUnauth && state.chip !== value) continue;
     if (value === "anomaly:pc" && !staticMetricCounts().anomalyPc && state.chip !== value) continue;
+    // Cut-off files likewise.
+    if (value === "status:video-cut-off" && !staticMetricCounts().cutOff && state.chip !== value) continue;
     const primary = value === "anomaly:unauth" && staticMetricCounts().anomalyUnauth > 0;
     if (secondary && !primary && !state.chipsExpanded && state.chip !== value) { hidden += 1; continue; }
     const tip = t(`chip.tip.${label.slice(5)}`);
