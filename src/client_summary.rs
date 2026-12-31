@@ -59,6 +59,8 @@ enum State {
     Kept,
     Whole,
     Partly,
+    /// The image ends partway through it.
+    Cut,
     Overwritten,
     /// Its place is in use, but not provably by a later recording.
     Taken,
@@ -71,9 +73,12 @@ impl State {
         match self {
             State::Kept => "영상이 남아 있습니다.",
             State::Whole => {
-                "지워졌지만 저장된 자리는 아직 다른 영상이 쓰지 않았습니다. 재생해서 확인해야 합니다."
+                "지워졌지만 저장된 자리는 현재 다른 파일이 쓰지 않습니다. 재생해서 확인해야 합니다."
             }
             State::Partly => "지워졌고, 저장된 자리의 일부만 남아 있습니다.",
+            State::Cut => {
+                "지워졌고, 저장장치 복사본이 영상 중간에서 끝나 앞부분만 읽을 수 있습니다. 나머지가 남아 있는지는 알 수 없습니다."
+            }
             State::Overwritten => "지워졌고, 저장된 자리를 나중에 녹화된 영상이 쓰고 있습니다.",
             State::Taken => "지워졌고, 저장된 자리를 다른 파일이 쓰고 있습니다.",
             State::Unclear => "지워졌고, 남아 있는지 알 수 없습니다.",
@@ -121,15 +126,35 @@ fn name_time(path: &str) -> Option<i64> {
         .map(|time| time.secs_naive)
 }
 
-/// The live recordings, and how many of them tell no time by their name.
-fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize, usize), String> {
-    let path = case_dir.join("db/videos.jsonl");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+/// As on rescan, a missing or empty compatibility file does not erase the
+/// primary index. Never combine two snapshots or mask a read/parse error.
+fn live_recordings(
+    case_dir: &Path,
+    unplaced: &mut Unplaced,
+) -> Result<(Vec<Recording>, usize), String> {
+    let mut path = case_dir.join("db/videos.jsonl");
+    let (text, stored) = match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => (text, Vec::new()),
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("failed to read {}: {err}", path.display()));
+        }
+        result => {
+            let rows = crate::case_db::load_video_record_lines(case_dir)?;
+            if rows.is_empty() {
+                if let Err(err) = result {
+                    return Err(format!("failed to read {}: {err}", path.display()));
+                }
+            } else {
+                path = crate::case_db::case_db_path(case_dir);
+                unplaced.from_db = true;
+            }
+            (String::new(), rows)
+        }
+    };
     let mut stale = 0;
-    let mut no_video = 0;
-    let (mut found, mut untimed) = (Vec::new(), 0);
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+    let mut found = Vec::new();
+    let lines = text.lines().filter(|line| !line.trim().is_empty());
+    for line in lines.chain(stored.iter().map(String::as_str)) {
         let row: serde_json::Value = serde_json::from_str(line)
             .map_err(|err| format!("invalid row in {}: {err}", path.display()))?;
         if row["index_status"] == "stale" {
@@ -137,7 +162,7 @@ fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize, usi
             continue;
         }
         if crate::validation::proven_without_video(&row) {
-            no_video += 1;
+            unplaced.no_video += 1;
             continue;
         }
         let Some(source) = row["listed_source"]["card_path"]
@@ -155,10 +180,10 @@ fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize, usi
                 replaced: Vec::new(),
             });
         } else {
-            untimed += 1;
+            unplaced.live += 1;
         }
     }
-    Ok((found, untimed, stale, no_video))
+    Ok((found, stale))
 }
 
 fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
@@ -172,7 +197,12 @@ fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
         kind: kind_of(path),
         state: match (own, row.grade.as_str()) {
             (None, _) => State::Piece,
-            (_, "intact") => State::Whole,
+            // Free now does not mean unused since deletion: a later file may
+            // itself have been deleted, leaving the original content uncertain.
+            (_, "intact") if row.replaced_by.is_empty() => State::Whole,
+            (_, "partial") if row.beyond_image_units > 0 && row.overwritten_units == 0 => {
+                State::Cut
+            }
             (_, "partial") => State::Partly,
             (_, "overwritten")
                 if row.replaced_by.iter().any(|file| {
@@ -194,11 +224,16 @@ fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
 }
 
 /// `1월 15일 14:17` or, on the day already named, `14:17`.
-fn spoken(seconds: i64, day: Option<&str>) -> String {
+fn spoken(seconds: i64, day: Option<&str>, precise: bool) -> String {
     let stamp = display_stamp(seconds);
-    let (date, time) = (&stamp[..10], &stamp[11..16]);
+    let date = &stamp[..10];
+    let time = if precise {
+        &stamp[11..]
+    } else {
+        &stamp[11..16]
+    };
     if day.is_some_and(|other| other[..4] != date[..4]) {
-        return format!("{}년 {}", &date[..4], spoken(seconds, None));
+        return format!("{}년 {}", &date[..4], spoken(seconds, None, precise));
     }
     if day == Some(date) {
         time.to_string()
@@ -212,12 +247,13 @@ fn spoken(seconds: i64, day: Option<&str>) -> String {
     }
 }
 
-fn span(from: i64, to: i64) -> String {
-    let start = spoken(from, None);
-    if to.div_euclid(60) == from.div_euclid(60) {
+fn span(from: i64, to: i64, precise: bool) -> String {
+    let start = spoken(from, None, precise);
+    if from == to || (!precise && to.div_euclid(60) == from.div_euclid(60)) {
         start
     } else {
-        format!("{start}~{}", spoken(to, Some(&display_stamp(from)[..10])))
+        let end = spoken(to, Some(&display_stamp(from)[..10]), precise);
+        format!("{start}~{end}")
     }
 }
 
@@ -282,24 +318,21 @@ pub fn render(case_dir: &Path, moment: &Moment) -> Result<String, String> {
         device_at + moment.minutes * 60,
     );
     let deleted = crate::recovery_scan::checked_candidates(case_dir)?;
-    let (mut found, untimed_live, stale, no_video) = live_recordings(case_dir)?;
+    let mut unplaced = Unplaced::default();
+    let (mut found, stale) = live_recordings(case_dir, &mut unplaced)?;
     let timed_live = found.len();
     found.extend(deleted.iter().filter_map(deleted_recording));
-    let untimed_deleted = deleted.len() - (found.len() - timed_live);
+    unplaced.deleted = deleted.len() - (found.len() - timed_live);
+    unplaced.not_searched = !crate::recovery_scan::scanned(case_dir);
     found.retain(|recording| (from..=to).contains(&recording.start));
     found.sort_by_key(|recording| recording.start);
-    let unplaced = Unplaced {
-        live: untimed_live,
-        no_video,
-        deleted: untimed_deleted,
-        not_searched: !crate::recovery_scan::scanned(case_dir),
-    };
     Ok(page_with_stale(moment, &found, &unplaced, stale))
 }
 
 /// What the summary cannot place in time, and says so.
 #[derive(Default)]
 struct Unplaced {
+    from_db: bool,
     no_video: usize,
     live: usize,
     deleted: usize,
@@ -315,15 +348,27 @@ fn page_with_stale(
     let count = |states: &[State]| found.iter().filter(|r| states.contains(&r.state)).count();
     let kept = count(&[State::Kept]);
     let overwritten = count(&[State::Overwritten]);
-    let open = count(&[State::Whole, State::Partly, State::Taken, State::Unclear]);
+    let open = count(&[
+        State::Whole,
+        State::Partly,
+        State::Cut,
+        State::Taken,
+        State::Unclear,
+    ]);
     let pieces = count(&[State::Piece]);
     let real = |device: i64| moment.real(device);
+    let precise = moment.at.rem_euclid(60) != 0;
     let (first, last) = (
         moment.at - moment.minutes * 60,
         moment.at + moment.minutes * 60,
     );
 
     let mut points = Vec::new();
+    if unplaced.from_db {
+        points.push(
+            "영상 색인 파일이 없거나 비어 있어 케이스 DB에 기록된 목록을 사용했습니다.".to_string(),
+        );
+    }
     points.push(if kept > 0 {
         format!("이 시간대에 시작된 녹화 중 <b>{kept}개가 남아 있습니다.</b>")
     } else {
@@ -410,12 +455,12 @@ fn page_with_stale(
             // A long list helps nobody.
             [(first, _), _, _, .., (_, last)] => format!(
                 "{}부터 {} 사이에 여러 번",
-                with_year(first, spoken(first, None)),
-                with_year(last, spoken(last, None))
+                with_year(first, spoken(first, None, precise)),
+                with_year(last, spoken(last, None, precise))
             ),
             _ => later
                 .iter()
-                .map(|(from, to)| with_year(*from, span(*from, *to)))
+                .map(|(from, to)| with_year(*from, span(*from, *to, precise)))
                 .collect::<Vec<_>>()
                 .join(" → "),
         };
@@ -430,8 +475,8 @@ fn page_with_stale(
         };
         rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{} {}개</td><td>{state}</td></tr>\n",
-            span(real(line.from), real(line.to)),
-            span(line.from, line.to),
+            span(real(line.from), real(line.to), precise),
+            span(line.from, line.to, precise),
             line.kind,
             line.count
         ));
@@ -490,7 +535,7 @@ tr {{ break-inside: avoid; }}
 </ul>
 </body></html>
 "#,
-        span(first, last),
+        span(first, last, precise),
         points
             .iter()
             .map(|point| format!("<li>{point}</li>\n"))
@@ -557,12 +602,39 @@ mod tests {
     }
 
     #[test]
+    fn second_resolution_windows_show_the_boundaries_used_for_counting() {
+        let root = crate::util::unique_dir(&std::env::temp_dir().join("ft-summary-seconds"));
+        std::fs::create_dir(root.join("db")).unwrap();
+        // The real clock is one hour ahead. Include both endpoints, but
+        // not the recordings one second beyond them.
+        let rows = ["225929", "225930", "230115", "230130", "230131"]
+            .map(|time| format!(r#"{{"id":"{time}","source_path":"20261231_{time}.mp4"}}"#));
+        std::fs::write(root.join("db/videos.jsonl"), rows.join("\n")).unwrap();
+        let page = |at| render(&root, &Moment::parse(at, 60, 1).unwrap()).unwrap();
+        let on_minute = page("2027-01-01 00:00");
+        let later = page("2027-01-01 00:00:30");
+        std::fs::remove_dir_all(root).unwrap();
+        let window = |html: &str| {
+            html.lines()
+                .find(|line| line.contains("확인한 시간대"))
+                .unwrap()
+                .to_owned()
+        };
+        assert!(on_minute.contains("2개가 남아 있습니다"));
+        assert!(later.contains("3개가 남아 있습니다"));
+        assert_ne!(window(&on_minute), window(&later));
+        assert!(window(&later).contains("12월 31일 23:59:30~2027년 1월 1일 00:01:30"));
+        assert!(later.contains("<td>12월 31일 22:59:30~23:01:30</td>"));
+    }
+
+    #[test]
     fn an_empty_window_and_an_unsearched_card_are_said_so() {
         let moment = Moment::parse("2026-01-15T14:30", 0, 10).unwrap();
         let html = page_with_stale(
             &moment,
             &[],
             &Unplaced {
+                from_db: false,
                 live: 2,
                 no_video: 0,
                 deleted: 0,

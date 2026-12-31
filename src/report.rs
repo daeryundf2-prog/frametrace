@@ -953,7 +953,7 @@ function techniqueRows() {{
   }}));
   filesystemLog.forEach(item => {{
     if (item.event === "recover-fat-entry") {{
-      const units = Number(item.total_units) || 0, lost = Number(item.overwritten_units) || 0, zeroed = Number(item.unreadable_bytes) || 0;
+      const units = Number(item.total_units) || 0, lost = Number(item.overwritten_units) || 0, cut = Number(item.beyond_image_units) || 0, zeroed = Number(item.unreadable_bytes) || 0;
       rows.push({{
         id: item.id || item.output_path,
         kind: "파일시스템 복구",
@@ -961,7 +961,7 @@ function techniqueRows() {{
         parser: "fat-native",
         where: item.output_path || "-",
         when: null,
-        meta: [fmtBytes(item.size_bytes), lost ? `덮어쓰여 빠진 클러스터 ${{lost}}/${{units}}` : "", zeroed ? `매체에서 읽히지 않아 0으로 채운 ${{zeroed}}바이트 포함` : ""].filter(Boolean).join(" · "),
+        meta: [fmtBytes(item.size_bytes), lost ? `덮어쓰여 빠진 클러스터 ${{lost}}/${{units}}` : "", cut ? `이미지가 여기서 끝나 읽을 수 없는 클러스터 ${{cut}}/${{units}}` : "", zeroed ? `매체에서 읽히지 않아 0으로 채운 ${{zeroed}}바이트 포함` : ""].filter(Boolean).join(" · "),
         unconfirmed: unconfirmedAt(item.output_path),
         hash: statedHash(item.output_path, item.sha256)
       }});
@@ -1751,6 +1751,18 @@ mod tests {
         assert!(!extracted.contains("inode:2048:9"), "{extracted}");
         let recovered = rendered_techniques("{}", "", "", &entry("recover-inode"));
         assert!(recovered.contains("파일시스템 복구"), "{recovered}");
+    }
+
+    #[test]
+    fn a_recovery_cut_by_the_image_end_is_not_reported_as_overwritten() {
+        let entry = serde_json::json!({"event":"recover-fat-entry", "id":"fat:1", "output_path":"/case/r/1.mp4", "sha256":"d".repeat(64),
+            "size_bytes":4, "total_units":59, "overwritten_units":0, "beyond_image_units":29, "grade":"partial"});
+        let techniques = rendered_techniques("{}", "", "", &entry.to_string());
+        assert!(
+            techniques.contains("이미지가 여기서 끝나 읽을 수 없는 클러스터 29/59"),
+            "{techniques}"
+        );
+        assert!(!techniques.contains("덮어쓰여"), "{techniques}");
     }
 
     #[test]

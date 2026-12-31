@@ -1546,7 +1546,13 @@ pub(crate) fn checkpoint_summary_json(
                 .ok()
                 .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs());
-            if meta.is_file() && meta.len() == size && disk_mtime == mtime {
+            if meta.is_file()
+                && meta.len() == size
+                && disk_mtime == mtime
+                && value["observed_file"].as_str().is_none_or(|saved| {
+                    crate::scan::observed_file(Path::new(path)).as_deref() == Some(saved)
+                })
+            {
                 matches += 1;
             }
         }

@@ -8,7 +8,7 @@ use crate::util::{
     canonicalize_display, json_escape, now_unix, path_to_file_url, read_to_string, unique_path,
     write_text_atomic,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -21,9 +21,10 @@ mod json_line;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use candidates::observed_file;
 use candidates::*;
-pub(crate) use index_merge::source_key;
 use index_merge::*;
+pub(crate) use index_merge::{letter_case_warning, respelled_warning, source_key, stored_spelling};
 pub(crate) use index_rows::index_values;
 pub use index_rows::{IndexRow, IndexRows, read_index_rows};
 pub(crate) use json_line::tsv_escape;
@@ -75,7 +76,14 @@ pub fn scan_folder(
     // the indexed record whose size+mtime still match, so a lighter rescan
     // never downgrades a hashed record to `hash_status=skipped` (see
     // `carried_facts`).
-    let existing_index: HashMap<String, IndexedRecordLine> = load_existing_record_lines(case_dir)?
+    let existing_records = load_existing_record_lines(case_dir)?;
+    let respelled = respelled_records(&existing_records);
+    let respelled_note = respelled_warning(
+        existing_records
+            .iter()
+            .map(|line| (line.key(), line.id.clone())),
+    );
+    let mut existing_index: HashMap<String, IndexedRecordLine> = existing_records
         .into_iter()
         .map(|line| (line.key(), line))
         .collect();
@@ -91,6 +99,8 @@ pub fn scan_folder(
     let mut processed_files = 0u64;
     let mut total_bytes = 0u64;
     let mut warnings = collection.warnings;
+    warnings.extend(respelled_note);
+    let mut read_again = 0usize;
     let mut lossy_display_owner: HashMap<String, String> = HashMap::new();
     if checkpoint.reset_stale() {
         warnings.push(
@@ -154,25 +164,53 @@ pub fn scan_folder(
                 }
             }
         }
+        // An older version stored this path under several ids. Take the one
+        // whose recording is there now, or leave them all as they are.
+        let same_path = respelled.get(&source_key).map(Vec::as_slice);
+        if same_path.is_some() || id_registry.undecided.contains(&source_key) {
+            let same_path = same_path.unwrap_or_default();
+            let Some(line) = matching_record(same_path, &path, &metadata) else {
+                warnings.push(undecided_warning(&path, same_path));
+                continue;
+            };
+            id_registry
+                .ids_by_source
+                .insert(source_key.clone(), line.id.clone());
+            existing_index.insert(source_key.clone(), line.clone());
+        }
+        // The stores keep the spelling of each, by which they tell them apart.
+        let recorded_path = match same_path {
+            Some(_) => existing_index[&source_key].record.source_path.clone(),
+            None => path.clone(),
+        };
+        // Before any byte is read, so a file replaced while it is read does
+        // not match what the checkpoint says of it.
+        let observed = observed_file(&path);
+        let still_describes = |saved: &CheckpointRecord| {
+            saved.describes(observed.as_deref())
+                && same_file_state(&saved.record, metadata.len(), modified_unix, modified_nanos)
+        };
         // A merge may have claimed the checkpoint's provisional id. Allocate
         // in scan order from the live registry. If the path itself was
         // indexed in the meantime, use the normal replacement checks below.
-        if let Some(mut existing) = resumed_records.remove(&source_key)
-            && same_file_state(&existing, metadata.len(), modified_unix, modified_nanos)
-            && existing_index.get(&source_key).is_none_or(|line| {
-                line.id == existing.id
-                    && line.record.size_bytes == existing.size_bytes
-                    && line.record.sha256 == existing.sha256
-            })
-        {
-            existing.id = id_registry.id_for(&path);
-            resumed_from_checkpoint += 1;
-            records.push(existing);
-            continue;
+        if let Some(saved) = resumed_records.remove(&source_key) {
+            if !still_describes(&saved) {
+                read_again += 1;
+            } else if existing_index.get(&source_key).is_none_or(|line| {
+                line.id == saved.record.id && same_observation(&line.record, &saved.record)
+            }) {
+                let mut existing = saved.record;
+                existing.id = id_registry.id_for(&path);
+                existing.source_path = recorded_path;
+                resumed_from_checkpoint += 1;
+                records.push(existing);
+                continue;
+            }
         }
-        let salvaged = salvaged_records.get(&source_key).filter(|record| {
-            same_file_state(record, metadata.len(), modified_unix, modified_nanos)
-        });
+        let salvaged = salvaged_records
+            .get(&source_key)
+            .filter(|saved| still_describes(saved))
+            .map(|saved| &saved.record);
         // E2: a record marked stale (e.g. its drive was unplugged during an
         // earlier rescan) still donates its facts once the file is back
         // with the same size+mtime — the stale marker says "was absent",
@@ -262,6 +300,10 @@ pub fn scan_folder(
                 && r.modified_unix == modified_unix
                 && (r.modified_nanos.is_none() || r.modified_nanos == modified_nanos)
         });
+        if changed && let Some(same_path) = same_path {
+            warnings.push(undecided_warning(&path, same_path));
+            continue;
+        }
         if changed {
             let old_id = id_registry
                 .ids_by_source
@@ -294,7 +336,7 @@ pub fn scan_folder(
         let id = id_registry.id_for(&path);
         let record = VideoRecord {
             id,
-            source_path: path,
+            source_path: recorded_path,
             relative_path,
             extension,
             size_bytes: metadata.len(),
@@ -309,8 +351,23 @@ pub fn scan_folder(
         // Checkpoint BEFORE the record goes into the in-memory list: a
         // crash after this line replays the record, a crash before it
         // simply reprocesses the file.
-        checkpoint.append_line(&record.to_json())?;
+        checkpoint.append_line(&CheckpointRecord::line(&record, observed.as_deref())?)?;
         records.push(record);
+    }
+    let mut ids_by_path: HashMap<String, String> = existing_index
+        .into_iter()
+        .map(|(key, line)| (key, line.id))
+        .collect();
+    ids_by_path.extend(
+        records
+            .iter()
+            .map(|record| (source_key(&record.source_path), record.id.clone())),
+    );
+    warnings.extend(letter_case_warning(ids_by_path.into_iter().collect()));
+    if read_again > 0 {
+        warnings.push(format!(
+            "{read_again} file(s) of the interrupted scan were read again: changed since, or recorded by a version that did not keep enough to tell"
+        ));
     }
 
     let result = ScanResult {
@@ -358,7 +415,14 @@ pub fn index_listed_videos(
     listed: &[ListedVideo],
 ) -> Result<ScanResult, String> {
     let mut id_registry = load_existing_video_ids(case_dir)?;
-    let existing: HashMap<String, VideoRecord> = load_existing_record_lines(case_dir)?
+    let existing_records = load_existing_record_lines(case_dir)?;
+    let respelled = respelled_records(&existing_records);
+    let mut warnings = Vec::from_iter(respelled_warning(
+        existing_records
+            .iter()
+            .map(|line| (line.key(), line.id.clone())),
+    ));
+    let existing: HashMap<String, VideoRecord> = existing_records
         .into_iter()
         .map(|line| (line.key(), line.record))
         .collect();
@@ -366,6 +430,13 @@ pub fn index_listed_videos(
     let mut total_bytes = 0u64;
     for file in listed {
         total_bytes = total_bytes.saturating_add(file.size_bytes);
+        // A listing has neither hash nor time to tell the records apart by.
+        let key = source_key(&file.path);
+        if respelled.contains_key(&key) || id_registry.undecided.contains(&key) {
+            let same_path = respelled.get(&key).map(Vec::as_slice).unwrap_or_default();
+            warnings.push(undecided_warning(&file.path, same_path));
+            continue;
+        }
         let card_path = file.origin["card_path"]
             .as_str()
             .filter(|p| !p.is_empty())
@@ -419,7 +490,7 @@ pub fn index_listed_videos(
         total_bytes,
         unchanged_files: 0,
         resumed_from_checkpoint: 0,
-        warnings: Vec::new(),
+        warnings,
         options: ScanOptions {
             hash_files: false,
             use_ffprobe: false,
@@ -453,8 +524,11 @@ fn publish_scan(
             .iter()
             .map(|file| (source_key(&file.path), &file.origin))
             .collect();
+        let scanned: HashSet<_> = result.records.iter().map(|r| r.id.as_str()).collect();
         for line in &mut merged_records {
-            if let Some(origin) = origins.get(&line.key()) {
+            if scanned.contains(line.id.as_str())
+                && let Some(origin) = origins.get(&line.key())
+            {
                 line.json_line =
                     try_set_json_field(&line.json_line, "listed_source", &origin.to_string())?;
             }

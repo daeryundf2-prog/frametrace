@@ -121,6 +121,24 @@ fn repaired_b_frame_video_keeps_every_picture_in_order() {
     }
 }
 
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn repair_preserves_an_existing_candidate_with_the_same_stem() {
+    let case = Case::new("repair_candidate");
+    let source = case.footage("sample.mp4", &["-c:v", "libx264", "-threads", "2"]);
+    let dir = case.dir.join("artifacts/Recovery/Repaired");
+    std::fs::create_dir_all(&dir).unwrap();
+    let prior = dir.join("sample_repaired.best.part");
+    std::fs::write(&prior, b"previous candidate").unwrap();
+    let out = case.run(&["repair-video"], &[source.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::read(prior).unwrap(), b"previous candidate");
+    assert_eq!(
+        pictures(&dir.join("sample_repaired.mp4")),
+        pictures(&source)
+    );
+}
+
 /// The viewer hands IN over in whole milliseconds: frame 2 of 29.97 fps
 /// footage (0.066733 s) arrives as 0.067 and must still be the first frame.
 #[test]

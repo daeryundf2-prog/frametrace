@@ -837,6 +837,43 @@ pub fn strip_windows_extended_prefix(path: &Path) -> PathBuf {
     }
 }
 
+/// One spelling for every way to write the same Windows drive or UNC path:
+/// no `\\?\` prefix, backslashes, an upper-case drive letter. `None` for any
+/// other path. The letter case of the rest is kept, since a Windows folder
+/// can be case-sensitive.
+pub(crate) fn windows_path_spelling(text: &str) -> Option<String> {
+    let separator = |text: &str| text.starts_with(['\\', '/']);
+    let mut rest = text;
+    if separator(rest) && separator(&rest[1..]) {
+        rest = &rest[2..];
+        let mut share = true;
+        if rest.starts_with(['?', '.']) && separator(&rest[1..]) {
+            rest = &rest[2..];
+            share = rest
+                .get(..3)
+                .is_some_and(|name| name.eq_ignore_ascii_case("UNC"))
+                && separator(&rest[3..]);
+            if share {
+                rest = &rest[4..];
+            }
+        }
+        if share {
+            return Some(format!(r"\\{}", rest.replace('/', r"\")));
+        }
+    }
+    let (letter, path) = rest.split_once(':')?;
+    let [letter] = letter.as_bytes() else {
+        return None;
+    };
+    (letter.is_ascii_alphabetic() && separator(path)).then(|| {
+        format!(
+            "{}:{}",
+            char::from(letter.to_ascii_uppercase()),
+            path.replace('/', r"\")
+        )
+    })
+}
+
 /// [`strip_windows_extended_prefix`] on the UTF-16 units (Windows); other
 /// platforms have no verbatim prefix, so the path is returned unchanged.
 fn strip_extended_prefix_lossless(path: &Path) -> PathBuf {

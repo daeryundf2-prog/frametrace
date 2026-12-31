@@ -527,6 +527,9 @@ pub fn index_image_files(case_dir: &Path) -> Result<(), String> {
         })
         .collect();
     let result = crate::scan::index_listed_videos(case_dir, &root, &listed)?;
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
     println!(
         "indexed {} live video(s) from the image listing; each is read out of the image when first played or exported",
         result.video_count
@@ -572,12 +575,13 @@ pub fn scan_deleted(case_dir: &Path) -> Result<(), String> {
     println!("deleted video scan complete (nothing read out yet)");
     println!("reader: {}", summary.backend);
     println!(
-        "deleted entries: {} (intact {}, partly overwritten {}, overwritten {}, unknown {})",
+        "deleted entries: {} (intact {}, partly overwritten {}, overwritten {}, unknown {}{})",
         summary.deleted_entries,
         summary.intact,
-        summary.partial,
+        summary.partial - summary.cut,
         summary.overwritten,
-        summary.unknown
+        summary.unknown,
+        summary.cut_count()
     );
     println!(
         "unallocated space scanned: {} bytes, carved candidates: {}",
@@ -628,12 +632,13 @@ pub fn recover_card(case_dir: &Path, admin: bool) -> Result<(), String> {
         "recover-card completed",
     )?;
     println!(
-        "카드에서 삭제된 영상 {}개를 찾아 {}개를 케이스로 꺼냈습니다 (덮어쓰기 없음 {}, 일부 덮어씀 {}, 전부 덮어씀 {}, 빈 영역에서 찾음 {}, 실패 {})",
+        "카드에서 삭제된 영상 {}개를 찾아 {}개를 케이스로 꺼냈습니다 (덮어쓰기 없음 {}, 일부 덮어씀 {}, 전부 덮어씀 {}{}, 빈 영역에서 찾음 {}, 실패 {})",
         recovery.scan.deleted_entries + recovery.scan.carved + recovery.scan.frame_runs,
         recovery.read_out,
         recovery.scan.intact,
-        recovery.scan.partial,
+        recovery.scan.partial - recovery.scan.cut,
         recovery.scan.overwritten,
+        recovery.scan.cut_count(),
         recovery.scan.carved + recovery.scan.frame_runs,
         recovery.failed
     );

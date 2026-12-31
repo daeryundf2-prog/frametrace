@@ -326,9 +326,19 @@ fn upsert_mark(
     tx: &Transaction<'_>,
     mark: &ReviewMarkRow,
     ctx: WriteContext<'_>,
+    inferred_time: bool,
 ) -> Result<bool, String> {
     let old = read_stored_mark(tx, &mark.record_id)?;
-    let new = merged_mark(old.as_ref(), mark);
+    let mut new = merged_mark(old.as_ref(), mark);
+    // Import time dates a new decision, not a replay or a note edit. The same
+    // status from another examiner is a decision of its own.
+    if inferred_time
+        && let Some(previous) = &old
+        && previous.status == new.status
+        && previous.examiner == new.examiner
+    {
+        new.marked_unix = previous.marked_unix;
+    }
     if old.as_ref() == Some(&new) {
         return Ok(false);
     }
@@ -440,6 +450,16 @@ pub fn patch_review_annotations_v2(
     actor: Option<&str>,
     client_id: Option<&str>,
 ) -> Result<PatchOutcome, String> {
+    patch_review_annotations_with_inferred_times(case_dir, patch, actor, client_id, &HashSet::new())
+}
+
+pub(crate) fn patch_review_annotations_with_inferred_times(
+    case_dir: &Path,
+    patch: &AnnotationPatch<'_>,
+    actor: Option<&str>,
+    client_id: Option<&str>,
+    inferred_times: &HashSet<&str>,
+) -> Result<PatchOutcome, String> {
     let mut conn = open_case_db(case_dir)?;
     init_schema(&conn)?;
     let now = u64_to_i64(now_unix()?);
@@ -514,7 +534,7 @@ pub fn patch_review_annotations_v2(
             changed |= store_tags(&tx, entry, ctx)?;
         }
         if let Some(mark) = marks_by_id.get(id) {
-            changed |= upsert_mark(&tx, mark, ctx)?;
+            changed |= upsert_mark(&tx, mark, ctx, inferred_times.contains(id))?;
             outcome.stored += 1;
         }
         let revision = if changed {
@@ -541,6 +561,42 @@ pub fn patch_review_annotations_v2(
     tx.commit()
         .map_err(|err| format!("failed to commit review marks: {err}"))?;
     Ok(outcome)
+}
+
+/// Every record id the case holds annotations or their history for, also
+/// when no video has that id (marks restored before the videos).
+pub(crate) fn annotated_record_ids(
+    case_dir: &Path,
+) -> Result<std::collections::HashSet<String>, String> {
+    let mut ids = std::collections::HashSet::new();
+    let path = case_db_path(case_dir);
+    if !path.is_file() {
+        return Ok(ids);
+    }
+    let conn = open_readonly_case_db(&path)?;
+    ids.extend(
+        load_review_tags_from(&conn)?
+            .into_iter()
+            .map(|entry| entry.id),
+    );
+    for table in [
+        "review_marks",
+        "review_mark_history",
+        "review_annotation_rev",
+    ] {
+        if !table_exists(&conn, table)? {
+            continue;
+        }
+        let failed = |err| format!("failed to read annotated ids from {table}: {err}");
+        let mut stmt = conn
+            .prepare(&format!("SELECT DISTINCT record_id FROM {table}"))
+            .map_err(failed)?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(failed)?;
+        for id in rows {
+            ids.insert(id.map_err(failed)?);
+        }
+    }
+    Ok(ids)
 }
 
 /// Current `{record_id: revision}` map (empty when the case has no db).

@@ -14,6 +14,7 @@ pub fn write_scan_index(
     let tx = begin_write(&mut conn)
         .map_err(|err| format!("failed to start SQLite transaction: {err}"))?;
     insert_scan_run(&tx, result)?;
+    retire_respelled_versions(&tx, merged_records)?;
     for record in merged_records {
         upsert_indexed_record(&tx, record, result.scanned_unix)?;
     }
@@ -27,6 +28,50 @@ pub fn write_scan_index(
     }
     tx.commit()
         .map_err(|err| format!("failed to commit SQLite index: {err}"))?;
+    Ok(())
+}
+
+/// A new version replaces the row of the old one through its unique path.
+/// Where an older index spelled that Windows path differently, give the row
+/// the new spelling first; otherwise both would stay live and every later
+/// scan would find two ids for one file.
+fn retire_respelled_versions(
+    tx: &Transaction<'_>,
+    merged_records: &[IndexedVideoRow],
+) -> Result<(), String> {
+    let mut live = None;
+    for record in merged_records {
+        if !record.record_json.contains("\"previous_versions\"") {
+            continue;
+        }
+        let row: serde_json::Value =
+            serde_json::from_str(&record.record_json).map_err(|e| e.to_string())?;
+        let path = indexed_source_path(&row, &record.source_path);
+        for old in row["previous_versions"].as_array().into_iter().flatten() {
+            let (Some(id), Some(display)) = (old["id"].as_str(), old["source_path"].as_str())
+            else {
+                continue;
+            };
+            let old_path = indexed_source_path(old, display);
+            let live: &std::collections::HashSet<&str> =
+                live.get_or_insert_with(|| merged_records.iter().map(|r| r.id.as_str()).collect());
+            if old_path == path || live.contains(id) {
+                continue;
+            }
+            tx.execute(
+                "UPDATE OR IGNORE videos SET source_path = ?1 WHERE id = ?2 AND source_path = ?3",
+                params![path, id, old_path],
+            )
+            .and_then(|_| {
+                // Left when the new spelling already has its row.
+                tx.execute(
+                    "DELETE FROM videos WHERE id = ?1 AND source_path = ?2",
+                    params![id, old_path],
+                )
+            })
+            .map_err(|err| format!("failed to retire SQLite video {id}: {err}"))?;
+        }
+    }
     Ok(())
 }
 

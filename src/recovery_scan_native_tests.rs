@@ -408,6 +408,34 @@ fn modified_at(fat: &mut Fat32Builder, file: &crate::fatfs::tests::FileRef, minu
 }
 
 #[test]
+fn client_summary_does_not_deny_reuse_after_both_recordings_are_deleted() {
+    let mut fat = Fat32Builder::new(1, 200);
+    let old = fat.add_file(2, "20260304_100500.MP4", &mp4_bytes(1, 4096));
+    modified_at(&mut fat, &old, 6);
+    fat.delete(&old, false);
+    let taken = fat.place(old.clusters[0], old.clusters.len());
+    let new = fat.add_file_in(2, "20260304_103000.MP4", &mp4_bytes(2, 4096), taken);
+    modified_at(&mut fat, &new, 31);
+    fat.delete(&new, false);
+
+    let case = case_with_image("summary-reuse", &fat.build(), 0, true);
+    fs::write(case.join("db/videos.jsonl"), "").unwrap();
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let first = candidate(&rows, "20260304_100500.MP4");
+    assert_eq!(first.grade, "intact");
+    assert_eq!(first.replaced_by[0].card_path, "20260304_103000.MP4");
+    assert!(!first.replaced_by[0].live);
+    let moment = crate::client_summary::Moment::parse("2026-03-04 10:05", 0, 1).unwrap();
+    let html = crate::client_summary::render(&case, &moment).unwrap();
+    fs::remove_dir_all(case).unwrap();
+    let row = html.lines().find(|l| l.contains("10:05</td>")).unwrap();
+    assert!(row.contains("10:30"), "{row}");
+    assert!(!row.contains("아직 다른 영상이 쓰지 않았습니다"), "{row}");
+    assert!(row.contains("알 수 없습니다"), "{row}");
+}
+
+#[test]
 fn footage_behind_a_live_recording_is_found_and_the_overwriting_is_named() {
     let size = 4 * 1024 * 1024;
     let old = preallocated_avi(0x11, 1200, &vec![0u8; size]);
@@ -565,6 +593,327 @@ fn a_carved_piece_is_credited_only_to_files_where_its_bytes_lie() {
     let _ = fs::remove_dir_all(&case);
 }
 
+#[test]
+fn a_clip_two_deleted_names_can_claim_is_listed_as_unknown_under_both() {
+    let mut fs = Fat32Builder::new(1, 0x1_0000 + 64);
+    fs.skip_to(0x1_0000);
+    let red = fs.add_file(2, "RED.MP4", &mp4_bytes(9, 3 * 512));
+    let green = fs.add_file(2, "GREEN.MP4", &mp4_bytes(8, 2 * 512));
+    fs.delete(&red, true);
+    fs.delete(&green, true);
+    fs.entries_mut(2)[green.index][26..28].copy_from_slice(&[0, 0]);
+    let case = case_with_image("contested", &fs.build(), 0, true);
+    let summary = scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    fs::remove_dir_all(case).unwrap();
+    assert_eq!((summary.unknown, summary.intact), (2, 0));
+    for name in ["RED.MP4", "GREEN.MP4"] {
+        let row = candidate(&rows, name);
+        assert_eq!((row.grade.as_str(), row.image_offset), ("unknown", None));
+        assert!(row.byte_runs.is_empty());
+        assert!(
+            row.note.contains("어느 파일의 영상인지 알 수 없습니다"),
+            "{}",
+            row.note
+        );
+    }
+    // Neither name is given to the footage found there.
+    assert!(rows.iter().all(|row| row.former_files.is_empty()));
+}
+
+/// A card deleted from by two devices: one cleared the high cluster word, the
+/// other kept it. Neither says anything about an unrelated file of the other.
+#[test]
+fn a_mixed_card_recovers_both_files_and_never_calls_a_doubtful_place_intact() {
+    let mut fs = Fat32Builder::new(1, 0x1_0000 + 64);
+    fs.skip_to(0x1_0000 + 10);
+    let clips = [("CLEARED.MP4", 8), ("KEPT.MP4", 9)].map(|(name, seed)| {
+        let data = mp4_bytes(seed, 3 * 512);
+        (name, fs.add_file(2, name, &data), data)
+    });
+    let headless = fs.add_file(2, "HEADLESS.MP4", &[0x5A; 3 * 512]);
+    fs.delete(&clips[0].1, true);
+    fs.delete(&clips[1].1, false);
+    fs.delete(&headless, true);
+    let case = case_with_image("mixed-card", &fs.build(), 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    for (name, _, data) in &clips {
+        let row = candidate(&rows, name);
+        assert_eq!(row.grade, "intact", "{}", row.note);
+        assert_eq!(&read_out(&case, row).unwrap(), data);
+    }
+    fs::remove_dir_all(case).unwrap();
+    let row = candidate(&rows, "HEADLESS.MP4");
+    assert_eq!(row.grade, "unknown");
+    assert!(row.note.contains("위치가 틀릴 수 있습니다"), "{}", row.note);
+}
+
+#[test]
+fn a_deleted_name_with_two_possible_clips_is_not_given_either() {
+    let mut fs = Fat32Builder::new(1, 0x1_0000 + 64);
+    fs.skip_to(10);
+    let near = fs.add_file(2, "NEAR.MP4", &mp4_bytes(8, 3 * 512));
+    fs.skip_to(0x1_0000 + 10);
+    let far = fs.add_file(2, "FAR.MP4", &mp4_bytes(9, 3 * 512));
+    fs.delete(&near, true);
+    fs.delete(&far, true);
+    // Only FAR still claims a place; both clips are there.
+    fs.entries_mut(2)[near.index][28..32].fill(0);
+    let case = case_with_image("two-clips", &fs.build(), 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let row = candidate(&rows, "FAR.MP4");
+    let read = read_out(&case, row);
+    fs::remove_dir_all(case).unwrap();
+    assert_eq!((row.grade.as_str(), row.image_offset), ("unknown", None));
+    assert!(row.byte_runs.is_empty() && read.is_err());
+    assert!(
+        row.note.contains("후보 2개 중 2개에 컨테이너 헤더가 있어"),
+        "{}",
+        row.note
+    );
+}
+
+#[test]
+fn image_cut_is_not_evidence_of_overwriting() {
+    let mut fs = ExfatBuilder::new(64);
+    let cl = fs.cluster_bytes();
+    let data = mp4_bytes(12, 3 * cl);
+    for name in ["CUT.MP4", "BEYOND.MP4"] {
+        let file = fs.add_file(3, name, &data, true);
+        fs.delete(&file);
+    }
+    let mut image = fs.build();
+    image.truncate(image.len() - (64 - 4) * cl);
+    let case = case_with_image("image-cut", &image, 0, true);
+    let summary = scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let cut = candidate(&rows, "CUT.MP4");
+    let beyond = candidate(&rows, "BEYOND.MP4");
+    let target = case.join(&cut.preview_path);
+    read_fat_entry(&case, cut, &target).unwrap();
+    assert_eq!(fs::read(target).unwrap(), &data[..2 * cl]);
+    assert_eq!(fs::read(case.join("card.img")).unwrap(), image);
+    let events = audit_events(&case);
+    fs::remove_dir_all(case).unwrap();
+    let event = events
+        .iter()
+        .find(|e| e["event"] == "recover-fat-entry")
+        .unwrap();
+    for row in [cut, beyond] {
+        println!(
+            "{} {} {}/{}",
+            row.name, row.grade, row.overwritten_units, row.total_units
+        );
+    }
+    assert_eq!(
+        (summary.unknown, summary.overwritten, summary.partial),
+        (1, 0, 1)
+    );
+    assert_eq!(event["overwritten_units"], 0);
+    assert_eq!(event["beyond_image_units"], 1);
+    assert_eq!(event["grade"], "partial");
+    assert_eq!(event["size_bytes"], 2 * cl);
+    for (row, grade, missing, reason) in [
+        (
+            cut,
+            "partial",
+            1,
+            "이미지가 여기서 끝나 3 클러스터 중 1개는 읽을 수 없고",
+        ),
+        (beyond, "unknown", 3, "덮어쓰기 여부를 확인할 수 없습니다"),
+    ] {
+        assert_eq!(row.grade, grade);
+        assert_eq!(
+            (row.overwritten_units, row.beyond_image_units),
+            (0, missing)
+        );
+        assert!(row.note.contains(reason), "{}", row.note);
+        assert!(!row.note.contains("다른 파일이 쓰고 있어"));
+    }
+    assert!(beyond.byte_runs.is_empty());
+    assert_eq!(beyond.image_offset, None);
+
+    // One readable, one reused, one outside: only the reused one counts.
+    fs.overwrite(5, 0xAA);
+    let mut mixed = fs.build();
+    mixed.truncate(image.len());
+    let case = case_with_image("image-cut-mixed", &mixed, 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let cut = candidate(&rows, "CUT.MP4");
+    fs::remove_dir_all(case).unwrap();
+    assert_eq!((cut.grade.as_str(), cut.overwritten_units), ("partial", 1));
+    assert_eq!(cut.byte_runs[0].1, cl as u64);
+    assert_eq!(cut.beyond_image_units, 1);
+    assert!(cut.note.contains("이미지가 여기서 끝나"), "{}", cut.note);
+}
+
+#[test]
+fn client_summary_says_the_image_ends_inside_a_deleted_video() {
+    let mut fat = Fat32Builder::new(1, 200);
+    let file = fat.add_file(2, "20260304_100500.MP4", &mp4_bytes(1, 8 * 512));
+    fat.delete(&file, false);
+    let mut image = fat.build();
+    let end = crate::fatfs::Volume::open(std::io::Cursor::new(&image), 0)
+        .unwrap()
+        .cluster_offset(file.first + 3)
+        .unwrap();
+    image.truncate(end as usize);
+    let case = case_with_image("summary-cut", &image, 0, true);
+    fs::write(case.join("db/videos.jsonl"), "").unwrap();
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let moment = crate::client_summary::Moment::parse("2026-03-04 10:05", 0, 1).unwrap();
+    let html = crate::client_summary::render(&case, &moment).unwrap();
+    fs::remove_dir_all(case).unwrap();
+    let row = candidate(&rows, "20260304_100500.MP4");
+    assert_eq!((row.grade.as_str(), row.beyond_image_units), ("partial", 5));
+    let line = html.lines().find(|l| l.contains("10:05</td>")).unwrap();
+    assert!(line.contains("앞부분만 읽을 수 있습니다"), "{line}");
+}
+
+#[test]
+fn exfat_recovered_tail_is_not_the_missing_file_header() {
+    let mut fs = ExfatBuilder::new(400);
+    let cl = fs.cluster_bytes();
+    let tail = mp4_bytes(42, 256 * 1024);
+    let mut data = vec![0; cl];
+    data.extend_from_slice(&tail);
+    for name in ["MATCH.MP4", "OTHER.AVI", "TEMP.BIN"] {
+        let file = fs.add_file(3, name, &data, true);
+        fs.delete(&file);
+        fs.overwrite(file.first, 0xAA);
+    }
+    let image = fs.build();
+    let case = case_with_image("missing-head", &image, 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    assert_eq!(fs::read(case.join("card.img")).unwrap(), image);
+    fs::remove_dir_all(case).unwrap();
+    let mut source = std::io::Cursor::new(image);
+    let mut headers = Vec::new();
+    for name in ["MATCH.MP4", "OTHER.AVI", "TEMP.BIN"] {
+        let row = candidate(&rows, name);
+        let mut recovered = Vec::new();
+        crate::fatfs::copy_runs(&mut source, &row.byte_runs, &mut recovered).unwrap();
+        assert_eq!(recovered, tail);
+        assert_eq!(row.grade, "partial");
+        headers.push(row.header_ok);
+    }
+    assert_eq!(headers, [None; 3]);
+    assert!(
+        candidate(&rows, "TEMP.BIN")
+            .note
+            .contains("남은 부분에서 MP4")
+    );
+    for name in ["MATCH.MP4", "OTHER.AVI", "TEMP.BIN"] {
+        let note = &candidate(&rows, name).note;
+        assert!(note.contains("헤더를 확인할 수 없습니다"), "{note}");
+        assert!(!note.contains("첫 부분이"), "{note}");
+    }
+}
+
+#[test]
+fn exfat_grades_and_checks_only_written_video_bytes() {
+    let mut fs = ExfatBuilder::new(64);
+    let cl = fs.cluster_bytes();
+    let data = mp4_bytes(10, 3 * cl);
+    let cases = [
+        ("FULL.MP4", 3 * cl, None),
+        ("MID.MP4", 3 * cl, Some(1)),
+        ("END.MP4", 3 * cl, Some(2)),
+        ("SHORT.MP4", 2 * cl + 17, None),
+        ("SPLIT.MP4", 2 * cl + 17, Some(1)),
+        ("EMPTY.MP4", 0, None),
+        ("LOST.MP4", cl, Some(0)),
+        ("RESERVE.MP4", cl, Some(2)),
+    ];
+    for (name, valid, reused) in cases {
+        let file = fs.add_file(3, name, &data, true);
+        let stream = &mut fs.entries_mut(3)[file.index + 1];
+        stream[8..16].copy_from_slice(&(valid as u64).to_le_bytes());
+        fs.modified_later(&file, 0);
+        fs.delete(&file);
+        if let Some(i) = reused {
+            fs.overwrite(file.first + i, 0xAA);
+        }
+    }
+    let image = fs.build();
+    let case = case_with_image("written-length", &image, 0, true);
+    let summary = scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    assert_eq!(fs::read(case.join("card.img")).unwrap(), image);
+    fs::remove_dir_all(case).unwrap();
+    let mut source = std::io::Cursor::new(image);
+    for (name, valid, reused) in cases {
+        let row = candidate(&rows, name);
+        let mut bytes = Vec::new();
+        crate::fatfs::copy_runs(&mut source, &row.byte_runs, &mut bytes).unwrap();
+        let expected: Vec<u8> = data[..valid]
+            .chunks(cl)
+            .enumerate()
+            .filter(|(i, _)| Some(*i as u32) != reused)
+            .flat_map(|(_, chunk)| chunk.iter().copied())
+            .collect();
+        assert_eq!(bytes, expected);
+        println!("{name} {} {:?} {}", row.grade, row.header_ok, bytes.len());
+    }
+    let empty = candidate(&rows, "EMPTY.MP4");
+    assert_eq!((empty.grade.as_str(), empty.header_ok), ("unknown", None));
+    assert_eq!(empty.size_bytes, data.len() as u64);
+    assert!(empty.note.contains("유효 길이 0 B"));
+    assert_eq!(candidate(&rows, "LOST.MP4").grade, "overwritten");
+    assert_eq!(candidate(&rows, "LOST.MP4").header_ok, None);
+    assert_eq!(candidate(&rows, "RESERVE.MP4").grade, "intact");
+    assert_eq!(
+        (
+            summary.intact,
+            summary.partial,
+            summary.overwritten,
+            summary.unknown
+        ),
+        (3, 3, 1, 1)
+    );
+}
+
+/// A recording whose valid length was never updated: its row reads nothing
+/// and claims nothing, but the footage at its place keeps the name and time.
+#[test]
+fn footage_at_the_place_of_a_file_with_valid_length_zero_keeps_its_name() {
+    for name in ["20260304_100500.MP4", "20260304_100500.tmp"] {
+        let mut fs = ExfatBuilder::new(400);
+        // A whole MP4: ftyp, then an mdat to the end.
+        let mut data = mp4_bytes(7, 256 * 1024);
+        let mut head = vec![0, 0, 0, 0x18];
+        head.extend(b"ftypisom\0\0\x02\0isomiso2");
+        head.extend(((256 * 1024 - 0x18) as u32).to_be_bytes());
+        head.extend(b"mdat");
+        data[..head.len()].copy_from_slice(&head);
+        let file = fs.add_file(3, name, &data, true);
+        let stream = &mut fs.entries_mut(3)[file.index + 1];
+        stream[8..16].copy_from_slice(&0u64.to_le_bytes());
+        fs.modified_later(&file, 0);
+        fs.delete(&file);
+        let case = case_with_image("vdl-zero", &fs.build(), 0, true);
+        let summary = scan_deleted_with(&case, None, Backend::Native).unwrap();
+        let rows = latest_candidates(&case);
+        fs::remove_dir_all(case).unwrap();
+        assert_eq!((summary.intact, summary.unknown), (0, 1));
+        let row = candidate(&rows, name);
+        assert_eq!((row.grade.as_str(), row.header_ok), ("unknown", None));
+        assert!(row.byte_runs.is_empty());
+        let piece = rows
+            .iter()
+            .find(|row| row.source == STREAM_UNALLOCATED)
+            .expect("the footage itself");
+        assert_eq!(piece.former_files[0].card_path, name);
+        assert!(piece.former_files[0].modified.is_some());
+        assert!(piece.note.contains(name), "{}", piece.note);
+    }
+}
+
 /// exFAT valid length counts file positions: with an overwritten cluster
 /// skipped by the exact extents, nothing past the valid length is read.
 /// A deleted entry whose first cluster is off the volume has no offset
@@ -604,6 +953,7 @@ fn valid_length_cuts_at_the_file_position_and_an_unknown_place_has_no_offset() {
     let rows = latest_candidates(&case);
     let row = candidate(&rows, "GONE.MP4");
     assert_eq!(row.image_offset, None);
+    assert_eq!((row.grade.as_str(), row.overwritten_units), ("unknown", 0));
     assert!(row.byte_runs.is_empty(), "{:?}", row.byte_runs);
     let _ = fs::remove_dir_all(&case);
 }

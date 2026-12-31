@@ -731,7 +731,7 @@ fn by_name<'a>(scan: &'a Scan, name: &str) -> &'a Entry {
         .unwrap_or_else(|| panic!("{name} missing from {:?}", scan.entries))
 }
 
-fn mp4_header(head: &[u8]) -> Option<bool> {
+fn mp4_header(_extension: &str, head: &[u8]) -> Option<bool> {
     Some(head.len() >= 8 && &head[4..8] == b"ftyp")
 }
 
@@ -855,9 +855,158 @@ fn fat32_zeroed_high_word_is_resolved_against_the_container_header() {
     assert_eq!(read_out(&mut volume, &layout), video);
     // No header rule for the extension: the literal cluster is kept and
     // the unresolved alias is reported.
-    let layout = volume.layout(entry, &|_| None).unwrap();
+    let layout = volume.layout(entry, &|_, _| None).unwrap();
     assert_eq!(layout.alias, Some((2, 0)));
     assert_eq!(layout.first_cluster, 10);
+}
+
+/// One clip on the card and two deleted names, whether the low word is a data
+/// cluster (10) or not (0).
+#[test]
+fn fat32_alias_goes_only_to_the_file_the_entries_allow() {
+    for low in [0u32, 10] {
+        let start = 0x1_0000 + low;
+        let mut fs = Fat32Builder::new(1, 0x1_0000 + 64);
+        fs.skip_to(start);
+        let video = mp4_bytes(9, 3 * 512);
+        let red = fs.add_file(2, "RED.MP4", &video);
+        let green = fs.add_file(2, "GREEN.MP4", &pattern(3, 2 * 512));
+        assert_eq!(red.first, start);
+        fs.delete(&red, false);
+        fs.delete(&green, true);
+        put16(&mut fs.entries_mut(2)[green.index], 26, low as u16);
+        let layouts = |fs: &Fat32Builder| {
+            let mut volume = open(&fs.build());
+            let scan = scan_all(&mut volume);
+            ["RED.MP4", "GREEN.MP4"].map(|name| {
+                let layout = volume.layout(by_name(&scan, name), &mp4_header).unwrap();
+                let bytes = read_out(&mut volume, &layout);
+                (layout, bytes)
+            })
+        };
+
+        // RED states the clip's cluster in full: it is not GREEN's.
+        let [red_found, green_found] = layouts(&fs);
+        assert_eq!(green_found.0.alias_refused, Some(AliasRefusal::Owned));
+        assert_eq!(green_found.0.first_cluster, low);
+        assert!(green_found.0.doubtful());
+        assert_eq!(green_found.0.runs.is_empty(), low == 0);
+        assert_ne!(green_found.1, video[..2 * 512]);
+        assert_eq!(red_found.1, video);
+
+        // Both zeroed with one time: the clip is either's.
+        put16(&mut fs.entries_mut(2)[red.index], 20, 0);
+        for (layout, bytes) in layouts(&fs) {
+            assert_eq!(layout.alias_refused, Some(AliasRefusal::Contested));
+            assert!(bytes.is_empty(), "{layout:?}");
+        }
+
+        // RED was written a minute later, over GREEN.
+        let time = le16(&fs.entries_mut(2)[red.index], 22);
+        put16(&mut fs.entries_mut(2)[red.index], 22, time + (1 << 5));
+        let [red_found, green_found] = layouts(&fs);
+        if low < 2 {
+            // The number may have been cleared as a whole: no order helps.
+            for (layout, bytes) in [red_found, green_found] {
+                assert_eq!(layout.alias_refused, Some(AliasRefusal::Contested));
+                assert!(bytes.is_empty(), "{layout:?}");
+            }
+        } else {
+            assert!(red_found.0.last_of_several);
+            assert_eq!(red_found.1, video);
+            assert_eq!(green_found.0.alias_refused, Some(AliasRefusal::Superseded));
+            assert!(green_found.1.is_empty());
+        }
+
+        // No time to order them by.
+        let date = le16(&fs.entries_mut(2)[green.index], 24);
+        put16(&mut fs.entries_mut(2)[green.index], 24, 0);
+        for (layout, _) in layouts(&fs) {
+            assert_eq!(layout.alias_refused, Some(AliasRefusal::Contested));
+        }
+        put16(&mut fs.entries_mut(2)[green.index], 24, date);
+
+        // The same size and times: RED under its name before a move.
+        put16(&mut fs.entries_mut(2)[green.index], 22, time + (1 << 5));
+        put32(&mut fs.entries_mut(2)[green.index], 28, video.len() as u32);
+        for (layout, bytes) in layouts(&fs) {
+            assert_eq!((layout.alias_refused, layout.first_cluster), (None, start));
+            assert!(!layout.last_of_several);
+            assert_eq!(bytes, video);
+        }
+
+        // An empty file claims no cluster.
+        put32(&mut fs.entries_mut(2)[green.index], 28, 0);
+        let [red_found, _] = layouts(&fs);
+        assert_eq!(red_found.0.alias_refused, None);
+        assert_eq!(red_found.1, video);
+    }
+}
+
+#[test]
+fn fat32_deleted_low_words_zero_and_one_can_have_one_real_location() {
+    // Keep only the boot sector, FATs, root and two tiny videos on disk.
+    // A seek over the gap makes a sparse image on Unix.
+    let spc = if cfg!(unix) { 128 } else { 1 };
+    let mut fs = Fat32Builder::new(spc, 4);
+    let videos = [mp4_bytes(1, 300), mp4_bytes(2, 400)];
+    for (i, video) in videos.iter().enumerate() {
+        let name = format!("C{i}.MP4");
+        let file = fs.add_file(2, &name, video);
+        fs.delete(&file, true);
+        put16(&mut fs.entries_mut(2)[file.index], 26, i as u16);
+    }
+    let mut image = fs.build();
+    let old_heap = (fs.reserved + 2 * fs.fat_sectors()) as usize * 512;
+    fs.clusters = 0x1_0000;
+    let heap = fs.reserved + 2 * fs.fat_sectors();
+    put32(&mut image, 32, heap + fs.clusters * spc);
+    put32(&mut image, 36, fs.fat_sectors());
+    let path = std::env::temp_dir().join(format!("ft-low-word-{}.img", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    file.write_all(&image[..fs.reserved as usize * 512])
+        .unwrap();
+    for copy in 0..2 {
+        file.seek(SeekFrom::Start(
+            u64::from(fs.reserved + copy * fs.fat_sectors()) * 512,
+        ))
+        .unwrap();
+        file.write_all(&image[fs.reserved as usize * 512..][..512])
+            .unwrap();
+    }
+    let offset = |cluster: u64| u64::from(heap) * 512 + (cluster - 2) * u64::from(spc) * 512;
+    file.seek(SeekFrom::Start(offset(2))).unwrap();
+    file.write_all(&image[old_heap..][..512]).unwrap();
+    for (i, video) in videos.iter().enumerate() {
+        file.seek(SeekFrom::Start(offset(0x1_0000 + i as u64)))
+            .unwrap();
+        file.write_all(video).unwrap();
+    }
+    file.set_len(offset(0x1_0002)).unwrap();
+    drop(file);
+    let mut volume = Volume::open(std::fs::File::open(&path).unwrap(), 0).unwrap();
+    let scan = volume.list().unwrap();
+    let mut results = Vec::new();
+    for entry in &scan.entries {
+        let layout = volume.layout(entry, &mp4_header).unwrap();
+        let mut bytes = Vec::new();
+        volume.copy_runs(&layout.runs, &mut bytes).unwrap();
+        let unknown = volume.layout(entry, &|_, _| None).unwrap();
+        results.push((layout, bytes, unknown));
+    }
+    drop(volume);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(results.len(), 2);
+    for (i, (layout, bytes, unknown)) in results.iter().enumerate() {
+        assert_eq!(layout.first_cluster, 0x1_0000 + i as u32);
+        assert_eq!(layout.alias, Some((1, 1)));
+        assert_eq!(
+            layout.runs,
+            [(offset(0x1_0000 + i as u64), bytes.len() as u64)]
+        );
+        assert_eq!(bytes, &videos[i]);
+        assert!(unknown.runs.is_empty());
+    }
 }
 
 #[test]
@@ -1103,6 +1252,49 @@ fn exfat_without_a_bitmap_entry_is_refused() {
     fs.entries_mut(3).remove(0);
     let err = Volume::open(Cursor::new(fs.build()), 0).unwrap_err();
     assert!(err.contains("allocation bitmap"), "{err}");
+}
+
+#[test]
+fn exfat_vendor_entries_do_not_hide_the_video_or_its_neighbors() {
+    let mut fs = ExfatBuilder::new(64);
+    let data = mp4_bytes(77, 3000);
+    for (name, extra, deleted) in [
+        ("FIRST.MP4", None, false),
+        ("LONG_RECORDING_NAME.MP4", Some(0xE0), false),
+        ("DELETED.MP4", Some(0xE1), true),
+        ("CRITICAL.MP4", Some(0xC2), false),
+        ("LAST.MP4", None, false),
+    ] {
+        let mut file = fs.add_file(3, name, &data, true);
+        if let Some(kind) = extra {
+            let mut vendor = [0u8; 32];
+            vendor[0] = kind;
+            vendor[1] = u8::from(kind == 0xE1);
+            vendor[2..18].fill(0x42);
+            fs.entries_mut(3).push(vendor);
+            fs.entries_mut(3)[file.index][1] += 1;
+            file.extra += 1;
+            fs.modified_later(&file, 0);
+        }
+        if deleted {
+            fs.delete(&file);
+        }
+    }
+    let mut volume = open(&fs.build());
+    let scan = volume.list().unwrap();
+    let names = |files: &[Entry]| files.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    let live = names(&scan.live);
+    let deleted = names(&scan.entries);
+    println!("live={live:?} deleted={deleted:?}");
+    assert_eq!(live, ["FIRST.MP4", "LONG_RECORDING_NAME.MP4", "LAST.MP4"]);
+    assert_eq!(deleted, ["DELETED.MP4"]);
+    assert!(scan.live.iter().chain(&scan.entries).all(|f| f.checksum_ok));
+    let runs = volume.file_runs(&scan.live[1]).unwrap();
+    let mut bytes = Vec::new();
+    volume.copy_runs(&runs, &mut bytes).unwrap();
+    assert_eq!(bytes, data);
+    let layout = volume.layout(&scan.entries[0], &mp4_header).unwrap();
+    assert_eq!(read_out(&mut volume, &layout), data);
 }
 
 #[test]

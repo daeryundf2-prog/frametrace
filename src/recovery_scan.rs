@@ -91,6 +91,10 @@ pub struct RecoveryCandidate {
     pub stream_offset: Option<u64>,
     pub total_units: u64,
     pub overwritten_units: u64,
+    /// [`SOURCE_FAT_ENTRY`] rows: clusters of the file behind the end of the
+    /// image. They are missing, but nothing says they were overwritten.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub beyond_image_units: u64,
     /// `intact` | `partial` | `overwritten` | `unknown` | `unallocated`.
     pub grade: String,
     #[serde(default)]
@@ -142,6 +146,10 @@ pub const STREAM_UNALLOCATED: &str = "unallocated";
 /// Allocated files past their current content: preallocated (format-free)
 /// recordings' older footage, reserved recording files.
 pub const STREAM_TAILS: &str = "allocated-tails";
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
 
 fn default_stream() -> String {
     STREAM_UNALLOCATED.to_string()
@@ -230,6 +238,9 @@ pub struct ScanSummary {
     pub deleted_entries: usize,
     pub intact: usize,
     pub partial: usize,
+    /// Of the partial ones, those that only lack what lies behind the end of
+    /// the image.
+    pub cut: usize,
     pub overwritten: usize,
     pub unknown: usize,
     pub unallocated_bytes: u64,
@@ -245,6 +256,17 @@ pub struct ScanSummary {
     pub candidates_path: PathBuf,
     /// [`Backend::label`] of the reader that produced the scan.
     pub backend: String,
+}
+
+impl ScanSummary {
+    /// The files cut off by the end of the image, to follow the other counts;
+    /// empty when there are none.
+    pub fn cut_count(&self) -> String {
+        match self.cut {
+            0 => String::new(),
+            cut => format!(", 이미지가 여기서 끝나 일부를 읽을 수 없음 {cut}"),
+        }
+    }
 }
 
 /// Which reader a scan uses.
@@ -886,7 +908,13 @@ fn add_region_candidates(
             candidates[*at]
                 .note
                 .push_str(" · 빈 영역 스캔에서도 같은 위치에 영상 시그니처가 확인됐습니다");
-            covered.push((hit.offset, hit.offset + candidates[*at].size_bytes));
+            let row = &candidates[*at];
+            let bytes = if row.source == SOURCE_FAT_ENTRY {
+                row.byte_runs.iter().map(|run| run.1).sum()
+            } else {
+                row.size_bytes
+            };
+            covered.push((hit.offset, hit.offset.saturating_add(bytes)));
             continue;
         }
         // A start code inside a container is that container's payload.
@@ -942,6 +970,7 @@ fn add_region_candidates(
             stream_offset: Some(hit.offset),
             total_units: size.div_ceil(unit),
             overwritten_units: 0,
+            beyond_image_units: 0,
             grade: grade.to_string(),
             header_ok: Some(true),
             preview_path: format!("{}/{name}", region.preview_dir),
@@ -1017,13 +1046,14 @@ fn add_region_candidates(
             card_path: region.owner(run.start).map(str::to_string),
             name: name.clone(),
             extension: extension.to_string(),
-            signature: Some(run.kind.signature().to_string()),
+            signature: Some(run.signature().to_string()),
             size_bytes: size,
             size_exact: true,
             image_offset: Some(image_offset),
             stream_offset: Some(run.start),
             total_units: size.div_ceil(unit),
             overwritten_units: 0,
+            beyond_image_units: 0,
             grade: "frames".to_string(),
             header_ok: None,
             preview_path: format!("{}/{name}", region.preview_dir),
@@ -1563,18 +1593,6 @@ fn native_target(case_dir: &Path) -> Result<(ImageTarget, Vec<String>), String> 
 }
 
 /// Trims `runs` to their first `limit` bytes.
-/// The parts of `runs` that lie before file position `limit`, for runs of
-/// one extent that starts at reader offset `origin`.
-fn runs_before(runs: &[(u64, u64)], origin: u64, limit: u64) -> Vec<(u64, u64)> {
-    let end = origin.saturating_add(limit);
-    runs.iter()
-        .filter_map(|&(offset, bytes)| {
-            let take = bytes.min(end.saturating_sub(offset));
-            (take > 0).then_some((offset, take))
-        })
-        .collect()
-}
-
 fn trim_runs(runs: &[(u64, u64)], limit: u64) -> Vec<(u64, u64)> {
     let mut left = limit;
     runs.iter()
@@ -1594,6 +1612,7 @@ fn native_note(
     layout: &crate::fatfs::Layout,
     grade: &str,
     header: Option<bool>,
+    missing_start: bool,
     sniffed: Option<&str>,
     kind: crate::fatfs::FsKind,
 ) -> String {
@@ -1607,17 +1626,23 @@ fn native_note(
     } else {
         "삭제된 폴더 안의 엔트리 (자체 삭제 표시는 없음)".to_string()
     });
-    notes.push(if layout.exact {
+    notes.push(if layout.exact && layout.outside_units > 0 {
+        "exFAT NoFatChain — 엔트리에는 연속 저장으로 기록되어 있습니다".to_string()
+    } else if layout.exact {
         "exFAT NoFatChain — 데이터 위치가 정확합니다".to_string()
     } else if kind == crate::fatfs::FsKind::Exfat {
         "FAT 체인을 쓰는 exFAT 파일이라 첫 클러스터부터 연속 저장을 가정했습니다 (지금의 FAT 체인은 다른 파일의 것일 수 있습니다)".to_string()
     } else {
         "FAT 체인이 남아 있지 않아 첫 클러스터부터 연속 저장을 가정했습니다".to_string()
     });
-    let (overwritten, total) = (layout.overwritten_units, layout.total_units);
+    let overwritten = layout.overwritten_units - layout.outside_units;
+    let total = layout.total_units;
     notes.push(match grade {
         "intact" if layout.exact => "데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다".to_string(),
         "intact" => "가정한 데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다 — 나뉘어 저장된 파일이었다면 뒷부분이 다른 내용일 수 있습니다".to_string(),
+        "partial" if overwritten == 0 && layout.outside_units > 0 => {
+            "읽을 수 있는 앞부분을 현재 다른 파일이 쓰고 있지 않습니다".to_string()
+        }
         "partial" if layout.exact => format!(
             "데이터 영역 {overwritten}/{total} 클러스터를 현재 다른 파일이 쓰고 있어 건너뛰었습니다 — 그 부분은 빠져 있습니다"
         ),
@@ -1625,31 +1650,71 @@ fn native_note(
             "데이터 영역 {overwritten}/{total} 클러스터는 현재 다른 파일이 쓰고 있거나 읽을 수 없어 그 앞까지만 읽습니다"
         ),
         "overwritten" => "데이터 영역 전체를 현재 다른 파일이 쓰고 있습니다 — 원래 내용은 남아 있지 않을 가능성이 큽니다".to_string(),
-        _ => "크기가 0이라 읽을 데이터가 없습니다".to_string(),
+        _ if layout.unplaced() => "데이터 위치를 정할 수 없어 읽지 않습니다".to_string(),
+        _ if layout.outside_units > 0 => format!(
+            "데이터 영역 {total} 클러스터 중 현재 다른 파일이 쓰는 것으로 확인된 수: {overwritten}"
+        ),
+        _ if total > 0 => "읽는 자리를 현재 다른 파일이 쓰고 있지 않지만, 이 파일이 있던 자리인지는 확실하지 않습니다".to_string(),
+        _ => "유효 길이가 0이라 읽을 데이터가 없습니다".to_string(),
     });
-    if layout.truncated {
-        notes.push("이미지가 볼륨보다 짧아 그 뒤는 읽을 수 없습니다".to_string());
+    // The image ends partway through the file.
+    let cut = if layout.runs.is_empty() {
+        0
+    } else {
+        layout.beyond_image_units
+    };
+    if cut > 0 {
+        notes.push(format!(
+            "이미지가 여기서 끝나 {total} 클러스터 중 {cut}개는 읽을 수 없고, 덮어쓰기 여부도 알 수 없습니다"
+        ));
     }
+    if layout.outside_units > cut {
+        notes.push(format!(
+            "{} 클러스터는 읽을 수 있는 볼륨 범위 밖이라 덮어쓰기 여부를 확인할 수 없습니다",
+            layout.outside_units - cut
+        ));
+    } else if layout.truncated && cut == 0 {
+        notes.push("기록된 파일 크기가 읽을 수 있는 볼륨 범위를 넘습니다".to_string());
+    }
+    use crate::fatfs::AliasRefusal;
     match layout.alias {
+        Some(_) if layout.alias_refused == Some(AliasRefusal::Superseded) => notes.push(
+            "첫 클러스터 상위 워드가 0으로 지워져 있고, 컨테이너 헤더가 맞는 클러스터를 더 나중에 기록된 다른 파일도 가리킵니다 — 남은 영상은 그 파일의 것으로 보고 이 이름으로는 읽지 않습니다".to_string(),
+        ),
+        Some(_) if layout.alias_refused == Some(AliasRefusal::Owned) => notes.push(
+            "첫 클러스터 상위 워드가 0으로 지워져 있고, 컨테이너 헤더가 맞는 클러스터는 다른 엔트리가 자기 시작 위치로 기록한 곳이라 제외했습니다. 기록된 값을 그대로 썼습니다 — 위치가 틀릴 수 있습니다".to_string(),
+        ),
+        Some((tried, 1)) if layout.last_of_several => notes.push(format!(
+            "첫 클러스터 상위 워드가 0으로 지워져 있어 후보 {tried}개 중 컨테이너 헤더가 맞는 클러스터를 골랐습니다. 같은 위치를 가리킬 수 있는 다른 파일이 있어, 기록 시각이 가장 늦은 이 파일의 영상으로 보았습니다"
+        )),
+        Some((tried, 1)) if layout.unplaced() => notes.push(format!(
+            "첫 클러스터 상위 워드가 0으로 지워져 있어 후보 {tried}개 중 컨테이너 헤더가 맞는 클러스터를 찾았지만, 둘 이상의 엔트리가 같은 위치를 가리킬 수 있어 어느 파일의 영상인지 알 수 없습니다"
+        )),
         Some((tried, 1)) => notes.push(format!(
             "첫 클러스터 상위 워드가 0으로 지워져 있어 후보 {tried}개 중 컨테이너 헤더가 맞는 클러스터를 골랐습니다"
         )),
         Some((tried, found @ 2..)) => notes.push(format!(
-            "첫 클러스터 상위 워드가 0으로 지워져 있고 후보 {tried}개 중 {found}개에 컨테이너 헤더가 있어 위치를 정하지 못했습니다 — 다른 파일의 내용일 수 있습니다"
+            "첫 클러스터 상위 워드가 0으로 지워져 있고 후보 {tried}개 중 {found}개에 컨테이너 헤더가 있어 어느 것이 이 파일의 영상인지 알 수 없습니다"
         )),
         Some((tried, 0)) => notes.push(format!(
             "첫 클러스터 상위 워드가 0으로 지워져 있고 후보 {tried}개 중 헤더가 맞는 것이 없어 기록된 값을 그대로 썼습니다 — 위치가 틀릴 수 있습니다"
         )),
         None => {}
     }
-    if header == Some(false) {
+    if missing_start {
+        notes.push("첫 클러스터가 없어 원래 파일의 헤더를 확인할 수 없습니다".to_string());
+    } else if header == Some(false) {
         notes.push("첫 단위가 확장자의 컨테이너 시그니처와 맞지 않습니다".to_string());
     }
     if let Some(ext) = sniffed {
-        notes.push(format!(
-            "확장자가 없지만 첫 부분이 {} 영상 구조입니다 (녹화 중 임시 파일일 수 있음)",
-            ext.to_uppercase()
-        ));
+        let ext = ext.to_uppercase();
+        notes.push(if entry.written_bytes() == 0 {
+            format!("이 자리에 {ext} 영상 구조가 보이지만 이 파일이 기록한 것인지는 알 수 없습니다")
+        } else if missing_start {
+            format!("남은 부분에서 {ext} 영상 구조가 보입니다")
+        } else {
+            format!("확장자가 없지만 첫 부분이 {ext} 영상 구조입니다 (녹화 중 임시 파일일 수 있음)")
+        });
     }
     if let Some(valid) = entry.valid_data_length
         && valid < entry.size
@@ -1744,9 +1809,10 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
     let mut entry_units = Vec::new();
     let mut history = crate::place_history::PlaceHistory::new(unit);
     let mut places = Vec::new();
+    let heap = volume.cluster_count() * unit;
     // A recorder that leaves the high cluster word of its deleted entries
     // alone shows it on the entries of the higher clusters; a zero is then
-    // the recorded value and no trace of the deletion.
+    // likely the recorded value and no trace of the deletion.
     let keeps_high_word = scan
         .entries
         .iter()
@@ -1758,10 +1824,19 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             continue;
         }
         let layout = volume
-            .layout(entry, &|head| header_matches(&extension, head))
+            .layout(entry, &header_matches)
             .map_err(|err| format!("{}: {err}", entry.name))?;
+        // Space set aside with no byte recorded as written: nothing is read
+        // as this file, but footage at its place may be linked to its name.
+        let reserved = entry.size > 0 && entry.written_bytes() == 0;
         let sniffed = if video {
             None
+        } else if reserved {
+            volume
+                .free_head(layout.first_cluster)
+                .map_err(|err| format!("{}: {err}", entry.name))?
+                .as_deref()
+                .and_then(sniff_video)
         } else {
             sniff_video(&layout.head)
         };
@@ -1769,14 +1844,37 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             continue;
         }
         summary.deleted_entries += 1;
-        let grade = grade(layout.total_units, layout.overwritten_units);
+        let overwritten = layout.overwritten_units - layout.outside_units;
+        let grade = if layout.unplaced() || layout.outside_units > 0 && layout.runs.is_empty() {
+            "unknown"
+        } else if layout.outside_units > 0 {
+            // Some of it can be read, the rest cannot.
+            "partial"
+        } else {
+            match grade(layout.total_units, overwritten) {
+                "intact" if layout.doubtful() => "unknown",
+                grade => grade,
+            }
+        };
         match grade {
             "intact" => summary.intact += 1,
             "partial" => summary.partial += 1,
             "overwritten" => summary.overwritten += 1,
             _ => summary.unknown += 1,
         }
-        let header = if layout.head.is_empty() {
+        if grade == "partial" && overwritten == 0 && layout.beyond_image_units > 0 {
+            summary.cut += 1;
+        }
+        // The first surviving run may start in the middle of an exFAT file.
+        // Keep sniffed footage, but don't test it as the original header.
+        let image_offset = volume
+            .cluster_offset(layout.first_cluster)
+            .filter(|_| !layout.unplaced());
+        let missing_start = layout
+            .runs
+            .first()
+            .is_some_and(|run| Some(run.0) != image_offset);
+        let header = if layout.head.is_empty() || missing_start {
             None
         } else if video {
             header_matches(&extension, &layout.head)
@@ -1815,19 +1913,11 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             ),
             None => (extension, entry_preview_path(&key, &card_path)),
         };
-        // Valid length counts file positions; exact extents skip the
-        // clusters others hold now, so the runs are cut where the file is.
-        let byte_runs = match (
-            entry.valid_data_length,
-            volume.cluster_offset(layout.first_cluster),
-        ) {
-            (Some(valid), Some(origin)) if valid < entry.size => {
-                runs_before(&layout.runs, origin, valid)
-            }
-            _ => layout.runs.clone(),
-        };
-        let note = native_note(entry, &layout, grade, header, sniffed, kind);
-        if let Some((start, _)) = byte_runs.first() {
+        let note = native_note(entry, &layout, grade, header, missing_start, sniffed, kind);
+        // A place the zeroed cluster word leaves open is not lined up.
+        let lined_up = !layout.doubtful() || keeps_high_word && layout.alias_refused.is_none();
+        let byte_runs = layout.runs;
+        if !missing_start && let Some((start, _)) = byte_runs.first() {
             entry_by_first.insert((start - base) / SECTOR, candidates.len());
         }
         if layout.exact {
@@ -1836,25 +1926,17 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
                 first..first + bytes.div_ceil(SECTOR)
             }));
         }
-        // A place the zeroed cluster word leaves open is not lined up.
-        let place = volume
-            .cluster_offset(layout.first_cluster)
-            .filter(|_| match layout.alias {
-                None | Some((_, 1)) => true,
-                Some((_, matched)) => matched == 0 && keeps_high_word,
-            })
+        let place = image_offset
+            .filter(|_| lined_up)
             // A damaged 64-bit size claims no more than the volume holds.
-            .map(|start| {
-                let heap = volume.cluster_count() * volume.cluster_bytes();
-                (start, entry.size.min(heap), layout.exact)
-            });
+            .map(|start| (start, entry.written_bytes().min(heap), layout.exact));
         if let Some((start, bytes, _)) = place {
-            history.add(
-                &card_path,
-                entry.times.modified.as_deref(),
-                false,
-                &[(start, bytes)],
-            );
+            let modified = entry.times.modified.as_deref();
+            if reserved {
+                history.add_reserved(&card_path, modified, (start, entry.size.min(heap)));
+            } else {
+                history.add(&card_path, modified, false, &[(start, bytes)]);
+            }
         }
         places.push(place);
         candidates.push(RecoveryCandidate {
@@ -1869,10 +1951,11 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             signature: None,
             size_bytes: entry.size,
             size_exact: true,
-            image_offset: volume.cluster_offset(layout.first_cluster),
+            image_offset,
             stream_offset: None,
             total_units: layout.total_units,
-            overwritten_units: layout.overwritten_units,
+            overwritten_units: overwritten,
+            beyond_image_units: layout.beyond_image_units,
             grade: grade.to_string(),
             header_ok: header,
             preview_path,
@@ -2496,6 +2579,7 @@ fn scan_deleted_tsk(
             stream_offset: None,
             total_units: total,
             overwritten_units: overwritten,
+            beyond_image_units: 0,
             grade: grade.to_string(),
             header_ok: header,
             preview_path,
@@ -3180,7 +3264,7 @@ pub(crate) fn publish_fat_entry(
     crate::tsk::append_tsk_audit(
         case_dir,
         &format!(
-            "{{\"schema_version\":1,\"event\":\"recover-fat-entry\",\"backend\":\"fat-native\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",{},\"partition_offset\":{},\"card_path\":\"{}\",\"byte_runs\":[{}],\"declared_size\":{},\"size_bytes\":{written},\"unreadable_bytes\":{unreadable},\"total_units\":{},\"overwritten_units\":{},\"grade\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\"}}",
+            "{{\"schema_version\":1,\"event\":\"recover-fat-entry\",\"backend\":\"fat-native\",\"recovered_unix\":{},\"id\":\"{}\",\"image_path\":\"{}\",{},\"partition_offset\":{},\"card_path\":\"{}\",\"byte_runs\":[{}],\"declared_size\":{},\"size_bytes\":{written},\"unreadable_bytes\":{unreadable},\"total_units\":{},\"overwritten_units\":{},\"beyond_image_units\":{},\"grade\":\"{}\",\"output_path\":\"{}\",\"sha256\":\"{sha256}\",\"validation_status\":\"candidate-unvalidated\"}}",
             now_unix()?,
             json_escape(&candidate.id),
             json_escape(&candidate.image_path),
@@ -3191,6 +3275,7 @@ pub(crate) fn publish_fat_entry(
             candidate.size_bytes,
             candidate.total_units,
             candidate.overwritten_units,
+            candidate.beyond_image_units,
             json_escape(&candidate.grade),
             json_escape(&target.to_string_lossy()),
         ),
@@ -3335,7 +3420,7 @@ pub(crate) type CopyRuns<'a> =
 pub(crate) fn frame_kind(candidate: &RecoveryCandidate) -> Option<crate::frame_carve::RunKind> {
     match candidate.signature.as_deref() {
         Some("avi-frames") => Some(crate::frame_carve::RunKind::AviChunks),
-        Some("h264-frames") => Some(crate::frame_carve::RunKind::AvccNals),
+        Some("h264-frames" | "h265-frames") => Some(crate::frame_carve::RunKind::AvccNals),
         _ => None,
     }
 }

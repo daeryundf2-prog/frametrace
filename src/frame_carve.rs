@@ -19,7 +19,7 @@
 
 use crate::video_repair::{AvccProbe, INBAND_PEEK, VideoConfig, inband_config};
 
-/// Video frames a run needs before it is reported (~1 s at 30 fps).
+/// Video slices needed to recognise a run (one per frame on many cameras).
 pub const MIN_VIDEO_FRAMES: u64 = 30;
 /// The same for AVI chunks: each one names the place of the next, so a
 /// short chain is footage already. Between the files of a dashcam often
@@ -37,15 +37,6 @@ pub enum RunKind {
     AvccNals,
 }
 
-impl RunKind {
-    pub fn signature(self) -> &'static str {
-        match self {
-            RunKind::AviChunks => "avi-frames",
-            RunKind::AvccNals => "h264-frames",
-        }
-    }
-}
-
 /// A chain of frames found in the stream: `[start, end)` stream offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameRun {
@@ -53,6 +44,8 @@ pub struct FrameRun {
     pub start: u64,
     pub end: u64,
     pub units: u64,
+    /// Keep the detection threshold independent of slices per picture.
+    video_units: u64,
     pub video_frames: u64,
     /// NAL runs: recognised with an H.265 configuration.
     pub hevc: bool,
@@ -61,7 +54,7 @@ pub struct FrameRun {
 impl FrameRun {
     /// Long enough to be footage.
     fn proven(&self) -> bool {
-        self.video_frames
+        self.video_units
             >= match self.kind {
                 RunKind::AviChunks => MIN_AVI_FRAMES,
                 RunKind::AvccNals => MIN_VIDEO_FRAMES,
@@ -90,7 +83,14 @@ impl FrameRun {
     }
 }
 
-/// One unit check: `(unit length, counts as a video frame)`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnitKind {
+    PictureStart,
+    MoreSlices,
+    Other,
+}
+
+/// One unit check: `(unit length, role in the video)`.
 trait UnitCheck {
     /// Bytes needed from a unit's first byte to judge it.
     fn peek(&self) -> usize;
@@ -102,7 +102,7 @@ trait UnitCheck {
     fn hevc(&self) -> bool {
         false
     }
-    fn unit(&self, head: &[u8], starting: bool) -> Option<(u64, bool)>;
+    fn unit(&self, head: &[u8], starting: bool) -> Option<(u64, UnitKind)>;
     /// Bytes after a unit of `len` that may be padding: writers disagree
     /// whether an odd AVI chunk gets one.
     fn maybe_padding(&self, _len: u64) -> u64 {
@@ -139,7 +139,7 @@ impl UnitCheck for AviCheck {
     fn kind(&self) -> RunKind {
         RunKind::AviChunks
     }
-    fn unit(&self, head: &[u8], starting: bool) -> Option<(u64, bool)> {
+    fn unit(&self, head: &[u8], starting: bool) -> Option<(u64, UnitKind)> {
         let id = head.get(..4)?;
         let size = u32::from_le_bytes(head.get(4..8)?.try_into().ok()?) as u64;
         let stream = id[0].is_ascii_digit() && id[1].is_ascii_digit();
@@ -154,7 +154,12 @@ impl UnitCheck for AviCheck {
         if !(video || audio || filler) || size == 0 || size > MAX_AVI_CHUNK {
             return None;
         }
-        Some((8 + size, video))
+        let kind = if video {
+            UnitKind::PictureStart
+        } else {
+            UnitKind::Other
+        };
+        Some((8 + size, kind))
     }
     fn maybe_padding(&self, len: u64) -> u64 {
         len & 1
@@ -176,7 +181,7 @@ impl UnitCheck for AvccCheck {
     fn hevc(&self) -> bool {
         self.0.is_hevc()
     }
-    fn unit(&self, head: &[u8], starting: bool) -> Option<(u64, bool)> {
+    fn unit(&self, head: &[u8], starting: bool) -> Option<(u64, UnitKind)> {
         self.0.unit(head, starting)
     }
     /// MP4 interleaves each video sample (or second) with an audio chunk:
@@ -309,8 +314,8 @@ impl FootageScanner {
     }
 }
 
-/// Non-picture units (parameter sets, SEI) a run may begin with before
-/// its first picture: an in-band SPS/PPS pair precedes each key frame.
+/// Non-picture units allowed before the first picture. A validated HEVC
+/// VPS/SPS/PPS sequence counts as one, leaving room for prefix SEIs.
 const LEAD_UNITS: usize = 4;
 
 /// Follows AVI-chunk and AVCC-NAL chains (one tracker per codec
@@ -388,17 +393,32 @@ impl FrameScanner {
             .min(self.end())
     }
 
-    /// Whether the units from `at` reach a strictly checked picture start
-    /// within LEAD_UNITS (`None`: more bytes are needed to tell).
-    fn leads_to_picture(&self, check: &dyn UnitCheck, mut at: u64, eof: bool) -> Option<bool> {
+    /// `at` follows the first non-picture unit at `start`. Require a
+    /// strictly checked picture start (`None`: more bytes needed).
+    fn leads_to_picture(
+        &self,
+        check: &dyn UnitCheck,
+        start: u64,
+        mut at: u64,
+        eof: bool,
+    ) -> Option<bool> {
         let peek = check.peek();
-        for _ in 0..LEAD_UNITS {
+        for i in 0..LEAD_UNITS + 2 {
+            // Only look past the usual limit for a complete parameter-set
+            // sequence, not arbitrary chains of plausible non-picture NALs.
+            if i == LEAD_UNITS
+                && !(check.hevc()
+                    && inband_config(&self.buffer[(start - self.base) as usize..])
+                        .is_some_and(|config| config.hevc))
+            {
+                return Some(false);
+            }
             if at + peek as u64 > self.end() {
                 return if eof { Some(false) } else { None };
             }
             match check.unit(self.peek(at, peek), true) {
-                Some((_, true)) => return Some(true),
-                Some((len, false)) => at += len,
+                Some((_, UnitKind::PictureStart)) => return Some(true),
+                Some((len, _)) => at += len,
                 None => return Some(false),
             }
         }
@@ -432,7 +452,7 @@ impl FrameScanner {
                     }
                     Mode::Follow { next, run } => {
                         let next = *next;
-                        if next + peek as u64 > end {
+                        if next >= end || (!eof && next + peek as u64 > end) {
                             if eof {
                                 let mut run = run.clone();
                                 run.end = run.end.min(end);
@@ -442,8 +462,13 @@ impl FrameScanner {
                             break;
                         }
                         let padding = self.trackers[index].padding;
-                        let head = self.peek(next, peek);
-                        match check.unit(head, false) {
+                        // PEEK bounds header parsing, not the minimum NAL size.
+                        // At EOF a shorter lookahead can still hold complete units.
+                        let head = self.peek(next, peek.min((end - next) as usize));
+                        match check
+                            .unit(head, false)
+                            .filter(|(len, _)| head.len() == peek || *len <= end - next)
+                        {
                             None if padding > 0 => {
                                 let tracker = &mut self.trackers[index];
                                 tracker.padding = 0;
@@ -451,7 +476,8 @@ impl FrameScanner {
                                     *next += padding;
                                 }
                             }
-                            Some((len, video)) => {
+                            Some((len, kind)) => {
+                                let video = kind != UnitKind::Other;
                                 let padding = check.maybe_padding(len);
                                 let order = if video { check.order(head) } else { None };
                                 let tracker = &mut self.trackers[index];
@@ -462,7 +488,8 @@ impl FrameScanner {
                                 }
                                 if let Mode::Follow { next, run } = &mut tracker.mode {
                                     run.units += 1;
-                                    run.video_frames += u64::from(video);
+                                    run.video_units += u64::from(video);
+                                    run.video_frames += u64::from(kind == UnitKind::PictureStart);
                                     run.end = *next + len;
                                     *next += len;
                                 }
@@ -489,11 +516,12 @@ impl FrameScanner {
                         let last = self.trackers[index].last_order;
                         let mut pos = *pos;
                         let mut resumed = None;
-                        while pos <= limit && pos + peek as u64 <= end {
+                        while pos <= limit && pos < end && (eof || pos + peek as u64 <= end) {
                             // Only a strictly checked picture start that
                             // continues the numbering resumes the chain.
-                            let head = self.peek(pos, peek);
-                            if let Some((len, true)) = check.unit(head, true)
+                            let head = self.peek(pos, peek.min((end - pos) as usize));
+                            if let Some((len, UnitKind::PictureStart)) = check.unit(head, true)
+                                && (head.len() == peek || len <= end - pos)
                                 && len <= cap
                                 && check.continues(last, head)
                             {
@@ -528,7 +556,8 @@ impl FrameScanner {
                             if pos + peek as u64 > end {
                                 break;
                             }
-                            if let Some((len, video)) = check.unit(self.peek(pos, peek), true) {
+                            if let Some((len, unit)) = check.unit(self.peek(pos, peek), true) {
+                                let video = unit == UnitKind::PictureStart;
                                 let next = pos + len;
                                 if check.max_gap() > 0 {
                                     // A chain that skips gaps (MP4 audio after
@@ -541,7 +570,7 @@ impl FrameScanner {
                                         started = Some((pos, len, video));
                                         break;
                                     }
-                                    match self.leads_to_picture(check.as_ref(), next, eof) {
+                                    match self.leads_to_picture(check.as_ref(), pos, next, eof) {
                                         Some(true) => {
                                             started = Some((pos, len, video));
                                             break;
@@ -581,6 +610,7 @@ impl FrameScanner {
                                         start,
                                         end: start + len,
                                         units: 1,
+                                        video_units: u64::from(video),
                                         video_frames: u64::from(video),
                                         hevc,
                                     },
@@ -698,6 +728,95 @@ mod tests {
         assert_eq!(runs[0].units, 80);
         assert_eq!(runs[1].start, second);
         assert_eq!(runs[1].video_frames, 35);
+    }
+
+    fn hevc_run(pictures: usize) -> Vec<u8> {
+        let mut data = Vec::new();
+        for header in [0x40, 0x42, 0x44] {
+            data.extend([0, 0, 0, 3, header, 1, 0x80]);
+        }
+        for _ in 0..pictures {
+            data.extend([0, 0, 0, 27, 2, 1, 0xC0]);
+            data.extend([0x55; 24]);
+        }
+        data
+    }
+
+    #[test]
+    fn hevc_metadata_before_the_first_picture_keeps_the_parameter_sets() {
+        let mut bytes = hevc_run(0);
+        let sets = bytes.len();
+        // Content light level, mastering display, user data: three prefix SEIs.
+        for (kind, len) in [(144, 4), (137, 24), (5, 64)] {
+            bytes.extend([0, 0, 0, len + 5, 0x4E, 1, kind, len]);
+            bytes.extend(std::iter::repeat_n(0x55, len as usize));
+            bytes.push(0x80);
+        }
+        bytes.extend_from_slice(&hevc_run(45)[sets..]);
+        for chunk in [17, bytes.len()] {
+            let mut scanner = FootageScanner::new(None, 0);
+            for part in bytes.chunks(chunk) {
+                scanner.feed(part);
+            }
+            let runs = scanner.finish();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].start, 0, "the rebuilt stream needs the VPS");
+            assert_eq!(runs[0].end, bytes.len() as u64);
+            assert_eq!(runs[0].video_frames, 45);
+        }
+    }
+
+    #[test]
+    fn multi_slice_pictures_count_once_without_losing_short_runs() {
+        for pictures in [15, 45] {
+            for hevc in [true, false] {
+                let (mut bytes, probe) = if hevc {
+                    (hevc_run(0), None)
+                } else {
+                    let config = crate::video_repair::test_config();
+                    (Vec::new(), Some(AvccProbe::new(&config)))
+                };
+                for _ in 0..pictures {
+                    for first in [true, false] {
+                        // HEVC: first_slice_segment_in_pic_flag, PPS 0.
+                        // AVC: first_mb_in_slice 0 or 1, P slice, PPS 0.
+                        if hevc {
+                            bytes.extend([0, 0, 0, 67, 2, 1, if first { 0xC0 } else { 0x40 }]);
+                        } else {
+                            bytes.extend([0, 0, 0, 66, 0x41, if first { 0xE0 } else { 0x58 }]);
+                        }
+                        bytes.extend([0x55; 64]);
+                    }
+                }
+                let mut scanner = FootageScanner::new(probe, 0);
+                scanner.feed(&bytes);
+                let runs = scanner.finish();
+                assert_eq!(runs.len(), 1);
+                assert_eq!(runs[0].end, bytes.len() as u64);
+                assert_eq!(runs[0].video_frames, pictures, "hevc={hevc}");
+            }
+        }
+    }
+
+    #[test]
+    fn short_last_hevc_picture_completes_the_run_at_eof() {
+        for gap in [0, 9] {
+            let mut bytes = hevc_run(30);
+            let end = bytes.len() - 31;
+            bytes.splice(end..end, std::iter::repeat_n(0xFF, gap));
+            let scan = |data: &[u8]| {
+                let mut scanner = FootageScanner::new(None, 0);
+                for part in data.chunks(17) {
+                    scanner.feed(part);
+                }
+                scanner.finish()
+            };
+            assert!(scan(&bytes[..end + gap + 7]).is_empty());
+            let runs = scan(&bytes);
+            assert_eq!(runs.len(), 1, "gap={gap}");
+            assert_eq!(runs[0].video_frames, 30);
+            assert_eq!(runs[0].end, bytes.len() as u64);
+        }
     }
 
     /// AVCC with audio interleaved after every sample (ffmpeg/dashcam MP4).

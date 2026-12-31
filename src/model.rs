@@ -355,6 +355,15 @@ pub fn canonicalize_lossless(path: &std::path::Path) -> std::io::Result<PathBuf>
     Ok(crate::util::strip_windows_extended_prefix(&canonical))
 }
 
+/// [`record_path_key`] as versions built it that told `C:\`, `c:\` and `C:/`
+/// apart: what their indexes hold as different records.
+pub(crate) fn record_stored_key(record: &serde_json::Value) -> String {
+    if record["source_path_raw_hex"].is_string() {
+        return record_path_key(record);
+    }
+    crate::scan::stored_spelling(record["source_path"].as_str().unwrap_or_default())
+}
+
 /// R5-P3: lossless identity key of an indexed record's file — the display
 /// path, plus (after a NUL no real path contains) the raw encoding when the
 /// record carries one. Two distinct non-Unicode names that share one lossy

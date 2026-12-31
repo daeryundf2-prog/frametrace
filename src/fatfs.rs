@@ -18,7 +18,7 @@
 //! Microsoft "exFAT file system specification" (2019).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 /// Deepest folder nesting the walk follows.
@@ -122,6 +122,10 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub(crate) fn written_bytes(&self) -> u64 {
+        self.valid_data_length.unwrap_or(self.size).min(self.size)
+    }
+
     /// Folder and name, `/`-separated.
     pub fn card_path(&self) -> String {
         if self.folder.is_empty() {
@@ -148,6 +152,68 @@ pub struct Scan {
     pub limits: Vec<String>,
 }
 
+/// Why a zero high cluster word was not resolved to another cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasRefusal {
+    /// Another file states the cluster found as its own start: the recorded
+    /// cluster is taken as it stands.
+    Owned,
+    /// Several clusters hold the header, or several files can claim the only
+    /// one and their times do not tell the last. Nothing is read.
+    Contested,
+    /// A file written later claims the cluster found. Nothing is read.
+    Superseded,
+}
+
+/// What tells one file from another among entries that name the same start:
+/// a rename or a finished temporary file leaves a second entry with the same
+/// size and times. Entries without a time are never taken for one file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FileKey {
+    size: u64,
+    created: Option<String>,
+    modified: Option<String>,
+    /// The entry's own offset when it has no time.
+    undated: Option<u64>,
+}
+
+impl FileKey {
+    fn of(entry: &Entry) -> Self {
+        FileKey {
+            size: entry.size,
+            created: entry.times.created.clone(),
+            modified: entry.times.modified.clone(),
+            undated: entry.times.modified.is_none().then_some(entry.offset),
+        }
+    }
+
+    /// When it was last written on this volume: a copied file keeps an older
+    /// modification time than its creation here.
+    fn written(&self) -> Option<&String> {
+        self.modified.as_ref()?;
+        self.modified.as_ref().max(self.created.as_ref())
+    }
+}
+
+/// Whether bytes start like the container a file extension implies (`None` =
+/// no rule for the extension).
+pub type HeaderRule<'a> = dyn Fn(&str, &[u8]) -> Option<bool> + 'a;
+
+fn extension(name: &str) -> String {
+    std::path::Path::new(name)
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// [`HeaderRule`] for one file under all its names.
+fn starts_like(extensions: &[String], head: &[u8], header_ok: &HeaderRule<'_>) -> Option<bool> {
+    extensions
+        .iter()
+        .filter_map(|ext| header_ok(ext, head))
+        .max()
+}
+
 /// Where a deleted entry's bytes are, graded against the allocation now.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -159,6 +225,11 @@ pub struct Layout {
     /// Clusters not read: allocated to something else now, or past the
     /// image end.
     pub overwritten_units: u64,
+    /// Of the unread clusters, those outside the addressable volume.
+    /// Their allocation is unknown, not evidence of another file.
+    pub outside_units: u64,
+    /// Of those, clusters the volume has but the image ends before.
+    pub beyond_image_units: u64,
     /// The extents are known (exFAT NoFatChain), not assumed contiguous.
     pub exact: bool,
     pub first_cluster: u32,
@@ -166,12 +237,31 @@ pub struct Layout {
     /// them are free and hold the container header)`. Only a single match
     /// decides the location.
     pub alias: Option<(usize, usize)>,
+    pub alias_refused: Option<AliasRefusal>,
+    /// Other files name the cluster too; this one was written last.
+    pub last_of_several: bool,
     /// The run stopped at a cluster allocated now (assumed layout).
     pub stopped_at_allocated: bool,
     /// The run reached the end of the volume or image.
     pub truncated: bool,
     /// First bytes of the first run (at most 512) for header checks.
     pub head: Vec<u8>,
+}
+
+impl Layout {
+    /// Nothing is read: whose the footage found is cannot be told, or it is
+    /// a later file's.
+    pub fn unplaced(&self) -> bool {
+        matches!(
+            self.alias_refused,
+            Some(AliasRefusal::Contested | AliasRefusal::Superseded)
+        )
+    }
+
+    /// The recorded cluster was taken although the high word may be missing.
+    pub fn doubtful(&self) -> bool {
+        matches!(self.alias, Some((_, 0)))
+    }
 }
 
 /// A FAT32 / exFAT volume open for reading at `base` bytes into a reader.
@@ -189,7 +279,17 @@ pub struct Volume<R> {
     /// Data clusters addressable (cluster `2 .. 2 + cluster_count`), bounded
     /// by the image and the FAT.
     cluster_count: u64,
+    /// Data clusters the boot sector states, in the image or not.
+    declared_clusters: u64,
+    /// Data clusters the image holds, whatever the volume states.
+    image_clusters: u64,
     root_cluster: u32,
+    /// FAT32, from the last walk: the files whose start cluster is stated in
+    /// full, by that cluster (deleted or lost ones).
+    stated_starts: BTreeMap<u32, BTreeSet<FileKey>>,
+    /// FAT32, from the last walk: the deleted files with a zero high word, by
+    /// the low word, with the extensions of their names.
+    zeroed_starts: BTreeMap<u32, BTreeMap<FileKey, Vec<String>>>,
     /// One bit per data cluster: allocated now.
     alloc: Vec<u64>,
     limits: Vec<String>,
@@ -783,6 +883,11 @@ impl EntryParser {
             0xC0 | 0xC1 if !self.set.is_empty() => {
                 self.set.push(entry);
             }
+            // Benign secondary entries (e.g. vendor data) follow the file
+            // name. They count towards SecondaryCount and the set checksum.
+            0xE0..=0xFF if self.set.len() >= 3 => {
+                self.set.push(entry);
+            }
             _ => {
                 self.set.clear();
                 return;
@@ -801,6 +906,13 @@ impl EntryParser {
         let in_use = set.iter().all(|e| e[0] & 0x80 != 0);
         let stream = set[1];
         let name_length = usize::from(stream[3]);
+        if let Some(extra) = set[2..].iter().position(|e| e[0] & 0x60 == 0x60)
+            && (extra != name_length.div_ceil(15)
+                || set[2..2 + extra].iter().any(|e| e[0] | 0x80 != 0xC1)
+                || set[2 + extra..].iter().any(|e| e[0] & 0x60 != 0x60))
+        {
+            return;
+        }
         let mut units: Vec<u16> = Vec::with_capacity(name_length);
         for name_entry in set[2..].iter().filter(|e| e[0] | 0x80 == 0xC1) {
             for at in (2..32).step_by(2) {
@@ -949,7 +1061,11 @@ impl<R: Read + Seek> Volume<R> {
             fat_bytes: 0,
             heap_offset: 0,
             cluster_count: 0,
+            declared_clusters: 0,
+            image_clusters: 0,
             root_cluster: 0,
+            stated_starts: BTreeMap::new(),
+            zeroed_starts: BTreeMap::new(),
             alloc: Vec::new(),
             limits: Vec::new(),
             fat_cache: None,
@@ -1066,6 +1182,8 @@ impl<R: Read + Seek> Volume<R> {
             return Err("the volume has no data cluster within the image".to_string());
         }
         self.cluster_count = count;
+        self.declared_clusters = declared;
+        self.image_clusters = in_image;
         self.alloc = vec![0u64; count.div_ceil(64) as usize];
         if u64::from(self.root_cluster) < 2 || u64::from(self.root_cluster) - 2 >= count {
             return Err(format!(
@@ -1505,7 +1623,7 @@ impl<R: Read + Seek> Volume<R> {
                     state.entry_limited = true;
                     return Ok(());
                 }
-                list.push(Entry {
+                let entry = Entry {
                     name: entry.name,
                     folder: folder.clone(),
                     orphan_cluster: orphan,
@@ -1521,7 +1639,29 @@ impl<R: Read + Seek> Volume<R> {
                     times: entry.times,
                     offset: entry.offset,
                     checksum_ok: entry.checksum_ok,
-                });
+                };
+                // An empty file names cluster 0 without claiming any.
+                if self.kind == FsKind::Fat32 && !live && entry.size > 0 {
+                    let key = FileKey::of(&entry);
+                    if entry.deleted && entry.hi_word_zero {
+                        let extension = extension(&entry.name);
+                        let known = self
+                            .zeroed_starts
+                            .entry(entry.first_cluster)
+                            .or_default()
+                            .entry(key)
+                            .or_default();
+                        if !known.contains(&extension) {
+                            known.push(extension);
+                        }
+                    } else {
+                        self.stated_starts
+                            .entry(entry.first_cluster)
+                            .or_default()
+                            .insert(key);
+                    }
+                }
+                list.push(entry);
             }
             if state.parsed_entries >= MAX_ENTRIES {
                 state.entry_limited = true;
@@ -1534,6 +1674,8 @@ impl<R: Read + Seek> Volume<R> {
     fn walk_tree(&mut self) -> Res<(WalkState, Scan)> {
         let mut scan = Scan::default();
         let mut state = WalkState::default();
+        self.stated_starts.clear();
+        self.zeroed_starts.clear();
         let root = self.root_cluster;
         let root_clusters = self.chain(root, MAX_DIR_CLUSTERS)?;
         state.starts.insert(root);
@@ -1561,9 +1703,7 @@ impl<R: Read + Seek> Volume<R> {
     /// chain ends early or exFAT states that less was written: what lies
     /// behind that is another file's.
     pub fn file_runs(&mut self, entry: &Entry) -> Res<Vec<(u64, u64)>> {
-        let size = entry
-            .valid_data_length
-            .map_or(entry.size, |valid| valid.min(entry.size));
+        let size = entry.written_bytes();
         // Bounded by the image before anything is allocated: exFAT sizes are
         // 64-bit, and a damaged one can claim billions of clusters.
         let total = size.div_ceil(self.cluster_bytes).min(self.cluster_count);
@@ -1694,20 +1834,25 @@ impl<R: Read + Seek> Volume<R> {
     /// skip clusters allocated now; otherwise one contiguous run from the
     /// first cluster is assumed, stopping at the first cluster allocated
     /// now. A FAT32 deleted entry whose high cluster word was zeroed has
-    /// its aliases tried against `header_ok` (the container signature the
-    /// entry's extension implies; `None` = no rule).
-    pub fn layout(
-        &mut self,
-        entry: &Entry,
-        header_ok: &dyn Fn(&[u8]) -> Option<bool>,
-    ) -> Res<Layout> {
+    /// its aliases tried against `header_ok`; the entries of the last walk
+    /// can speak against the one found ([`AliasRefusal`]).
+    pub fn layout(&mut self, entry: &Entry, header_ok: &HeaderRule<'_>) -> Res<Layout> {
         let mut layout = Layout {
             first_cluster: entry.first_cluster,
             exact: entry.no_fat_chain,
             ..Layout::default()
         };
-        let total = entry.size.div_ceil(self.cluster_bytes);
+        // ValidDataLength is a file position, not a count of free bytes.
+        // Bound the walk before skipping occupied clusters or probing a header.
+        let size = entry.written_bytes();
+        let total = size.div_ceil(self.cluster_bytes);
         layout.total_units = total;
+        if size < entry.size
+            && let Some(start) = self.cluster_offset(entry.first_cluster)
+        {
+            let heap_end = self.base + self.heap_offset + self.cluster_count * self.cluster_bytes;
+            layout.truncated = entry.size > heap_end - start;
+        }
         if total == 0 {
             return Ok(layout);
         }
@@ -1722,36 +1867,79 @@ impl<R: Read + Seek> Volume<R> {
                 .filter_map(|k| k.checked_mul(0x1_0000)?.checked_add(low))
                 .filter(|c| self.cluster_offset(*c).is_some())
                 .collect();
-            if aliases.len() > 1 {
+            // Low words 0 and 1 are not data clusters. The only in-range
+            // alias can still be a different location worth checking.
+            if aliases.iter().any(|&alias| alias != first) {
+                let key = FileKey::of(entry);
+                let extensions = self
+                    .zeroed_starts
+                    .get(&low)
+                    .and_then(|files| files.get(&key))
+                    .cloned()
+                    .unwrap_or_else(|| vec![extension(&entry.name)]);
                 let mut matched = Vec::new();
+                let mut owned = Vec::new();
                 for alias in &aliases {
                     // A cluster in use now starts another, live file.
-                    if self.is_allocated(*alias) == Some(false)
-                        && header_ok(&self.read_head(*alias)?) == Some(true)
-                    {
-                        matched.push(*alias);
+                    if self.is_allocated(*alias) != Some(false) {
+                        continue;
+                    }
+                    let head = self.read_head(*alias)?;
+                    if starts_like(&extensions, &head, header_ok) != Some(true) {
+                        continue;
+                    }
+                    let another = self
+                        .stated_starts
+                        .get(alias)
+                        .is_some_and(|files| files.iter().any(|file| *file != key));
+                    if another {
+                        owned.push(*alias);
+                    } else {
+                        matched.push((*alias, head));
                     }
                 }
                 layout.alias = Some((aliases.len(), matched.len()));
-                if let [only] = matched[..] {
-                    first = only;
+                match &matched[..] {
+                    [] if owned.contains(&first) => {
+                        layout.alias = Some((aliases.len(), 1));
+                        layout.alias_refused = Some(AliasRefusal::Contested);
+                    }
+                    [] if !owned.is_empty() => {
+                        layout.alias_refused = Some(AliasRefusal::Owned);
+                    }
+                    [] => {}
+                    [(only, head)] => match self.last_claimant(low, &key, head, header_ok) {
+                        Ok(several) => {
+                            first = *only;
+                            layout.last_of_several = several;
+                        }
+                        Err(refusal) => layout.alias_refused = Some(refusal),
+                    },
+                    _ => layout.alias_refused = Some(AliasRefusal::Contested),
+                }
+                if layout.unplaced() {
+                    return Ok(layout);
                 }
             }
         }
         layout.first_cluster = first;
         if self.cluster_offset(first).is_none() {
             layout.overwritten_units = total;
+            layout.outside_units = total;
+            layout.beyond_image_units = self.beyond_image(first, total);
             layout.truncated = true;
             return Ok(layout);
         }
-        let mut remaining = entry.size;
+        let mut remaining = size;
         for index in 0..total {
             let Some(cluster) = u32::try_from(u64::from(first) + index).ok() else {
                 layout.truncated = true;
+                layout.outside_units = total - index;
                 break;
             };
             let Some(offset) = self.cluster_offset(cluster) else {
                 layout.truncated = true;
+                layout.outside_units = total - index;
                 break;
             };
             let take = remaining.min(self.cluster_bytes);
@@ -1774,6 +1962,9 @@ impl<R: Read + Seek> Volume<R> {
             .iter()
             .map(|(_, bytes)| bytes.div_ceil(self.cluster_bytes))
             .sum();
+        if layout.outside_units > 0 {
+            layout.beyond_image_units = self.beyond_image(first, total);
+        }
         // Exact extents counted their skipped clusters above; an assumed or
         // cut-short run owes the rest of the file.
         if !layout.exact || layout.truncated {
@@ -1786,6 +1977,57 @@ impl<R: Read + Seek> Volume<R> {
             layout.head = head;
         }
         Ok(layout)
+    }
+
+    /// Whether `key` was written last of the deleted files that share its low
+    /// word and may start with `head`: `Ok(true)` when there are others.
+    fn last_claimant(
+        &self,
+        low: u32,
+        key: &FileKey,
+        head: &[u8],
+        header_ok: &HeaderRule<'_>,
+    ) -> Result<bool, AliasRefusal> {
+        let mut several = false;
+        let mut superseded = false;
+        for (other, extensions) in self.zeroed_starts.get(&low).into_iter().flatten() {
+            if other == key || starts_like(extensions, head, header_ok) == Some(false) {
+                continue;
+            }
+            several = true;
+            match (key.written(), other.written()) {
+                // 0 and 1 are no data clusters: a recorder that clears the
+                // whole field leaves them on files from anywhere, and the
+                // last written need not be the one found.
+                (Some(mine), Some(theirs)) if low >= 2 && mine != theirs => {
+                    superseded |= mine < theirs;
+                }
+                _ => return Err(AliasRefusal::Contested),
+            }
+        }
+        if superseded {
+            return Err(AliasRefusal::Superseded);
+        }
+        Ok(several)
+    }
+
+    /// Of the `total` clusters from `first`, those of the volume that lie
+    /// behind the end of the image.
+    fn beyond_image(&self, first: u32, total: u64) -> u64 {
+        let first = u64::from(first);
+        if first < 2 {
+            return 0;
+        }
+        let end = (first + total).min(self.declared_clusters + 2);
+        end.saturating_sub(first.max(self.image_clusters + 2))
+    }
+
+    /// The first bytes of `cluster` while no file holds it.
+    pub(crate) fn free_head(&mut self, cluster: u32) -> Res<Option<Vec<u8>>> {
+        if self.is_allocated(cluster) != Some(false) {
+            return Ok(None);
+        }
+        self.read_head(cluster).map(Some)
     }
 
     fn read_head(&mut self, cluster: u32) -> Res<Vec<u8>> {

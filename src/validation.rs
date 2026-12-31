@@ -4,7 +4,9 @@ use crate::model::ProbeSummary;
 use crate::tool_policy::command_version;
 use crate::util::{canonicalize_display, json_escape, now_unix};
 use crate::video_export::resolve_video_source;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub struct ValidationOptions {
@@ -39,9 +41,46 @@ pub fn validate_artifact(
     // An unreadable index previously surfaced as "no anomaly flag", so keep
     // that failure-soft behaviour by falling back to an empty map.
     let index = crate::anomaly::index_by_id(case_dir).unwrap_or_default();
-    let result = compute_validation(case_dir, selector, options, &index)?;
+    let result = compute_validation(case_dir, selector, options, &ValidationIndex::new(&index))?;
     append_validation_log(case_dir, &result, options)?;
     Ok(result)
+}
+
+/// Share the reverse lookup across a batch. ID-only selections need no
+/// second index. A path shared by several records does not identify one.
+pub struct ValidationIndex<'a> {
+    by_id: &'a HashMap<String, crate::anomaly::IndexedRow>,
+    by_path: OnceLock<HashMap<PathBuf, Option<&'a str>>>,
+}
+
+impl<'a> ValidationIndex<'a> {
+    pub fn new(by_id: &'a HashMap<String, crate::anomaly::IndexedRow>) -> Self {
+        Self {
+            by_id,
+            by_path: OnceLock::new(),
+        }
+    }
+
+    fn record_id(&self, selector: &str, target: &Path) -> Option<&str> {
+        if let Some(row) = self.by_id.get(selector) {
+            return Some(&row.id);
+        }
+        let paths = self.by_path.get_or_init(|| {
+            let mut paths = HashMap::new();
+            for row in self.by_id.values() {
+                let path = row
+                    .raw_path
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(&row.source_path));
+                paths
+                    .entry(crate::util::strip_windows_extended_prefix(path))
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(row.id.as_str()));
+            }
+            paths
+        });
+        paths.get(target).copied().flatten()
+    }
 }
 
 /// Compute phase of a validation (resolve target, hash, ffprobe) with no side
@@ -53,7 +92,7 @@ pub fn compute_validation(
     case_dir: &Path,
     selector: &str,
     options: &ValidationOptions,
-    index: &std::collections::HashMap<String, crate::anomaly::IndexedRow>,
+    index: &ValidationIndex<'_>,
 ) -> Result<ValidationResult, String> {
     let target_path = resolve_artifact_path(case_dir, selector)?;
     let validated_unix = now_unix()?;
@@ -61,7 +100,10 @@ pub fn compute_validation(
     let probe = ffprobe::probe_with_binary(&options.ffprobe_bin, &target_path);
     let (validation_status, validation_note) = validation_status(&probe);
     let mut anomaly_flags = Vec::new();
-    if let Some(finding) = crate::anomaly::hash_mismatch_finding(index, selector, &target_sha256) {
+    if let Some(id) = index.record_id(selector, &target_path)
+        && let Some(finding) =
+            crate::anomaly::hash_mismatch_finding(index.by_id, id, &target_sha256)
+    {
         anomaly_flags.push(finding.kind.to_string());
     }
     Ok(ValidationResult {
@@ -89,6 +131,11 @@ const ARTIFACT_LOGS: [&str; 5] = [
 /// path to an existing file. Shared by validate-artifact and the batch
 /// commands so carved/recovered selectors work everywhere.
 pub fn resolve_artifact_path(case_dir: &Path, selector: &str) -> Result<PathBuf, String> {
+    // A bare video ID names only the indexed recording. A same-named
+    // local file can still be selected explicitly as ./vid_000001.
+    if crate::video_export::is_index_video_id(selector) {
+        return resolve_video_source(case_dir, selector);
+    }
     let direct = PathBuf::from(selector);
     if direct.is_file() {
         return canonicalize_display(&direct)
@@ -194,15 +241,15 @@ fn resolve_from_log(log_path: &Path, selector: &str) -> Option<PathBuf> {
     resolve_all_from_log(log_path, selector).into_iter().next()
 }
 
-/// The output path of one log line when its id / inode / selector /
-/// output path equals `selector`.
+/// In export-video the selector names the input, not the resulting clip.
+/// DAV/HIK remuxes instead use the selector as their artifact name.
 fn match_line(line: &str, selector: &str) -> Option<PathBuf> {
     let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
     let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
     let output_path = field("output_path");
     let matches = field("id") == Some(selector)
         || field("inode") == Some(selector)
-        || field("selector") == Some(selector)
+        || (field("event") != Some("export-video") && field("selector") == Some(selector))
         || output_path == Some(selector);
     matches.then(|| output_path.map(PathBuf::from)).flatten()
 }
@@ -594,6 +641,84 @@ mod tests {
             "/tmp/out.mp4"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validation_flags_changed_files_by_path_as_well_as_id() {
+        let dir = crate::util::unique_dir(&std::env::temp_dir().join("ft-validate-path"));
+        let dir = crate::util::canonicalize_display(&dir).unwrap();
+        let carved = dir.join("artifacts/carved");
+        fs::create_dir_all(&carved).unwrap();
+        fs::create_dir_all(dir.join("db")).unwrap();
+        let video = dir.join("recording.mp4");
+        let recovered = carved.join("recording.mp4");
+        let other = dir.join("db/recording.mp4");
+        let original = crate::sha256::digest_bytes(b"old");
+        let row = serde_json::json!({"id":"vid_000001","source_path":video,
+            "relative_path":"recording.mp4","sha256":original});
+        fs::write(dir.join("db/videos.jsonl"), row.to_string()).unwrap();
+        let entry = serde_json::json!({"event":"carve-file","id":"carve_000001",
+            "output_path":recovered,"sha256":original});
+        crate::audit::test_write_lane(&carved.join("carve-log.jsonl"), &entry.to_string());
+        for file in [&video, &recovered, &other] {
+            fs::write(file, b"new").unwrap();
+        }
+        let flags = |s| {
+            super::validate_artifact(&dir, s, &Default::default())
+                .unwrap()
+                .anomaly_flags
+        };
+        let results = [
+            "vid_000001",
+            video.to_str().unwrap(),
+            "recording.mp4",
+            "carve_000001",
+            recovered.to_str().unwrap(),
+        ]
+        .map(flags);
+        assert!(flags(other.to_str().unwrap()).is_empty());
+        fs::write(&video, b"old").unwrap();
+        assert!(flags(video.to_str().unwrap()).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+        assert!(
+            results.iter().all(|v| v == &["hash-revalidation-mismatch"]),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn missing_video_is_not_replaced_by_an_earlier_clip() {
+        let dir = crate::util::unique_dir(&std::env::temp_dir().join("ft-missing-video"));
+        let clips = dir.join("artifacts/clips");
+        fs::create_dir_all(&clips).unwrap();
+        fs::create_dir_all(dir.join("db")).unwrap();
+        let source = dir.join("source.mp4");
+        let clip = clips.join("range.mp4");
+        fs::write(&source, b"full recording").unwrap();
+        fs::write(&clip, b"short range").unwrap();
+        let id = "vid_000001";
+        let row = serde_json::json!({"id":id,"source_path":source,"relative_path":"source.mp4"});
+        fs::write(dir.join("db/videos.jsonl"), row.to_string()).unwrap();
+        let selectors = [id, source.to_str().unwrap(), "source.mp4"];
+        let mut log = String::new();
+        for selector in selectors {
+            let export = serde_json::json!({"event":"export-video","selector":selector,
+                "source_path":source,"output_path":clip});
+            log.push_str(&format!("{export}\n"));
+            let path = resolve_artifact_path(&dir, selector).unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"full recording");
+        }
+        let remux = serde_json::json!({"event":"export-dav","selector":"cam","output_path":clip});
+        log.push_str(&format!("{remux}\n"));
+        crate::audit::test_write_lane(&clips.join("export-log.jsonl"), &log);
+        fs::remove_file(&source).unwrap();
+        for selector in ["cam", clip.to_str().unwrap()] {
+            let path = resolve_artifact_path(&dir, selector).unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"short range");
+        }
+        let substituted = selectors.map(|s| resolve_artifact_path(&dir, s).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(substituted, [false; 3]);
     }
 
     /// E4: two legacy carve runs both logged `carve_000001`. The old

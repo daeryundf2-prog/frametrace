@@ -1101,35 +1101,49 @@ pub fn resolve_video_source(case_dir: &Path, selector: &str) -> Result<PathBuf, 
         )
     })?;
 
+    let mut selected: Option<PathBuf> = None;
     for line in text.lines().skip(1) {
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 3 {
+        let mut fields = line.split('\t');
+        let (Some(id), Some(source), Some(relative)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if id_shaped && selector != id {
             continue;
         }
-        let id = fields[0];
-        let source_path = tsv_unescape(fields[1]);
-        let relative_path = tsv_unescape(fields[2]);
-        let matched = if id_shaped {
-            selector == id
-        } else {
-            selector == id || selector == source_path || selector == relative_path
-        };
-        if matched {
-            let path = PathBuf::from(&source_path);
-            crate::lazy_extract::ensure_materialized(case_dir, &path)?;
-            if path.is_file() {
-                return canonicalize_display(&path)
-                    .map_err(|err| format!("failed to canonicalize source path: {err}"));
-            }
-            return Err(format!(
-                "indexed source file no longer exists: {source_path}"
-            ));
+        let source = tsv_unescape(source);
+        if selector != id && selector != source && selector != tsv_unescape(relative) {
+            continue;
         }
+        let path = PathBuf::from(source);
+        if let Some(prior) = &selected {
+            if crate::scan::source_key(prior) != crate::scan::source_key(&path) {
+                return Err(conflicting_selector(selector));
+            }
+        } else {
+            selected = Some(path);
+        }
+    }
+    if let Some(path) = selected {
+        crate::lazy_extract::ensure_materialized(case_dir, &path)?;
+        if path.is_file() {
+            return canonicalize_display(&path)
+                .map_err(|err| format!("failed to canonicalize source path: {err}"));
+        }
+        return Err(format!(
+            "indexed source file no longer exists: {}",
+            path.display()
+        ));
     }
 
     Err(format!(
         "video selector not found: {selector} (use an indexed id like vid_000001 or a source path)"
     ))
+}
+
+fn conflicting_selector(selector: &str) -> String {
+    format!("ambiguous video selector {selector}: different indexed files; specify the full path")
 }
 
 /// R6-I10: [`resolve_video_source`] through `db/videos.jsonl`, which keeps
@@ -1154,11 +1168,18 @@ fn resolve_through_records(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     };
-    let found = match rows
+    let mut by_id = rows
         .iter()
-        .find(|row| field(row, "id").as_deref() == Some(selector))
-    {
-        Some(row) => row,
+        .filter(|row| row["id"].as_str() == Some(selector));
+    let found = match by_id.next() {
+        Some(row) => {
+            if by_id.any(|other| {
+                crate::model::record_path_key(row) != crate::model::record_path_key(other)
+            }) {
+                return Some(Err(conflicting_selector(selector)));
+            }
+            row
+        }
         None if id_shaped => return None,
         None => {
             let matches: Vec<&serde_json::Value> = rows
@@ -1280,7 +1301,7 @@ fn optional_f64(value: Option<f64>) -> String {
         .unwrap_or_else(|| "null".to_string())
 }
 
-fn tsv_unescape(value: &str) -> String {
+pub(crate) fn tsv_unescape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {
@@ -1348,6 +1369,46 @@ mod tests {
         let err = super::resolve_video_source(&dir, &display).unwrap_err();
         assert!(err.contains("2 indexed files"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflicting_index_selectors_do_not_choose_the_first_recording() {
+        let dir = crate::util::unique_dir(&std::env::temp_dir().join("ft-conflicting-videos"));
+        let db = dir.join("db");
+        std::fs::create_dir(&db).unwrap();
+        let mut jsonl = String::new();
+        let mut tsv = String::from("id\tsource_path\trelative_path\n");
+        for (id, name, relative) in [
+            ("vid_000001", "first.mp4", "same.mp4"),
+            ("vid_000002", "known.mp4", "known.mp4"),
+            ("vid_000001", "last.mp4", "same.mp4"),
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, name).unwrap();
+            let row = serde_json::json!({"id":id,"source_path":file,"relative_path":relative});
+            jsonl.push_str(&format!("{row}\n"));
+            tsv.push_str(&format!("{id}\t{}\t{relative}\n", file.display()));
+        }
+        std::fs::write(db.join("video_paths.tsv"), tsv).unwrap();
+        std::fs::write(db.join("videos.jsonl"), jsonl).unwrap();
+        let resolve = |s| super::resolve_video_source(&dir, s);
+        let mut chosen = Vec::new();
+        for format in ["jsonl", "tsv"] {
+            if format == "tsv" {
+                std::fs::remove_file(db.join("videos.jsonl")).unwrap();
+            }
+            assert_eq!(
+                std::fs::read(resolve("vid_000002").unwrap()).unwrap(),
+                b"known.mp4"
+            );
+            for selector in ["vid_000001", "same.mp4"] {
+                if let Ok(file) = resolve(selector) {
+                    chosen.push((format, selector, std::fs::read_to_string(file).unwrap()));
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(chosen.is_empty(), "{chosen:?}");
     }
 
     #[test]
@@ -1763,67 +1824,134 @@ fn publish_thumbnail(
 }
 
 pub(crate) fn thumbnail_matches(source: &Path, output: &Path, indexed: Option<&str>) -> bool {
-    check_thumbnail(source, output, indexed, &mut Default::default(), true)
+    check_thumbnail(source, output, indexed, &mut Default::default()) == Some(true)
 }
 
+/// Whether the receipt names the video track, for a picture that matches
+/// its receipt and the source.
 fn check_thumbnail(
     source: &Path,
     output: &Path,
     indexed: Option<&str>,
     sources: &mut crate::media_receipt::ReviewSources,
-    require_track: bool,
-) -> bool {
-    let Ok(text) = std::fs::read_to_string(output.with_extension("jpg.sha256")) else {
-        return false;
-    };
-    if require_track && !text.ends_with(" 0:v:0") {
-        return false;
-    }
+) -> Option<bool> {
+    let text = std::fs::read_to_string(output.with_extension("jpg.sha256")).ok()?;
     let mut parts = text.split(' ');
-    let (Some(input), Some(sha)) = (parts.next(), parts.next()) else {
-        return false;
-    };
-    sources.source_matches(source, indexed, input, parts.next())
-        && crate::media_receipt::matches(output, sha, parts.next())
+    let (input, sha) = (parts.next()?, parts.next()?);
+    (sources.source_matches(source, indexed, input, parts.next())
+        && crate::media_receipt::matches(output, sha, parts.next()))
+    .then(|| text.ends_with(" 0:v:0"))
 }
 
-pub(crate) fn indexed_thumbnail(
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReviewThumbnail {
+    Current,
+    Stale,
+    /// Made of this source by a version that let ffmpeg choose the video
+    /// track, and the index does not tell how many the source has: it may
+    /// show another camera.
+    TrackUnknown,
+}
+
+pub(crate) fn review_thumbnail(
     row: &serde_json::Value,
     output: &Path,
     sources: &mut crate::media_receipt::ReviewSources,
-) -> bool {
+) -> ReviewThumbnail {
     let Some(source) = crate::model::record_os_path(row) else {
-        return false;
+        return ReviewThumbnail::Stale;
     };
-    // Automatic selection in old receipts could be a different camera.
-    // A known single-track file still has an unambiguous legacy picture.
-    let multiple = row["ffprobe"]["streams"].as_array().is_some_and(|streams| {
+    let tracks = video_tracks(&row["ffprobe"]);
+    match check_thumbnail(&source, output, row["sha256"].as_str(), sources) {
+        Some(true) => return ReviewThumbnail::Current,
+        Some(false) => {}
+        None if tracks.is_none_or(|count| count < 2)
+            && matches!(output.with_extension("jpg.sha256").try_exists(), Ok(false))
+            && output.is_file()
+            && sources.legacy_source(
+                &source,
+                row["size_bytes"].as_u64(),
+                row["modified_unix"].as_u64(),
+                row["modified_nanos"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok()),
+                output
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| crate::audit::modified_nanos(&meta))
+                    .map(|ns| (ns / 1_000_000_000) as u64),
+            ) => {}
+        None => return ReviewThumbnail::Stale,
+    }
+    match tracks {
+        Some(1) => ReviewThumbnail::Current,
+        Some(2..) => ReviewThumbnail::Stale,
+        _ => ReviewThumbnail::TrackUnknown,
+    }
+}
+
+/// The number of video tracks in ffprobe's JSON.
+fn video_tracks(probe: &serde_json::Value) -> Option<usize> {
+    let streams = probe["streams"].as_array()?;
+    Some(
         streams
             .iter()
-            .filter(|s| s["codec_type"] == "video")
-            .nth(1)
-            .is_some()
-    });
-    if !multiple
-        && matches!(output.with_extension("jpg.sha256").try_exists(), Ok(false))
-        && output.is_file()
-        && sources.legacy_source(
-            &source,
-            row["size_bytes"].as_u64(),
-            row["modified_unix"].as_u64(),
-            row["modified_nanos"]
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok()),
-            output
-                .metadata()
-                .ok()
-                .and_then(|meta| crate::audit::modified_nanos(&meta))
-                .map(|ns| (ns / 1_000_000_000) as u64),
-        )
-    {
-        return true;
-    }
-    check_thumbnail(&source, output, row["sha256"].as_str(), sources, multiple)
+            .filter(|stream| stream["codec_type"] == "video")
+            .count(),
+    )
+}
+
+/// Settles [`ReviewThumbnail::TrackUnknown`]: with one video track there
+/// was nothing to choose.
+pub(crate) fn has_one_video_track(source: &Path) -> bool {
+    crate::ffprobe::probe(source)
+        .raw_json
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .and_then(|probe| video_tracks(&probe))
+        == Some(1)
+}
+
+/// For pictures left out because their source is not there to ask.
+pub(crate) fn withheld_thumbnails_note(count: usize) -> String {
+    format!(
+        "이전 판에서 만든 검토 사진 {count}장은 어느 카메라의 화면인지 원본 없이는 확인할 수 없어 표시하지 않습니다. 원본을 연결하고 리뷰를 다시 만드십시오."
+    )
+}
+
+#[test]
+fn old_pictures_need_a_known_single_track() {
+    let root = crate::util::unique_dir(&std::env::temp_dir().join("ft-thumb-track"));
+    let (source, picture) = (root.join("source"), root.join("image.jpg"));
+    let part = root.join("part");
+    std::fs::write(&source, "a").unwrap();
+    std::fs::write(&part, "frame").unwrap();
+    let hash = audit::digest_file(&source).unwrap();
+    publish_thumbnail(&source, &hash, &part, &picture).unwrap();
+    let state = |probe: serde_json::Value| {
+        let row = serde_json::json!({"source_path": source, "sha256": hash, "ffprobe": probe});
+        review_thumbnail(&row, &picture, &mut Default::default())
+    };
+    let streams = |count: usize| {
+        let video = serde_json::json!({"codec_type": "video"});
+        serde_json::json!({"streams": vec![video; count]})
+    };
+    assert_eq!(state(streams(2)), ReviewThumbnail::Current);
+    assert_eq!(state(serde_json::Value::Null), ReviewThumbnail::Current);
+    let receipt = picture.with_extension("jpg.sha256");
+    let text = std::fs::read_to_string(&receipt).unwrap();
+    std::fs::write(&receipt, text.strip_suffix(" 0:v:0").unwrap()).unwrap();
+    assert_eq!(state(streams(1)), ReviewThumbnail::Current);
+    assert_eq!(state(streams(2)), ReviewThumbnail::Stale);
+    assert_eq!(
+        state(serde_json::Value::Null),
+        ReviewThumbnail::TrackUnknown
+    );
+    std::fs::remove_file(&source).unwrap();
+    assert_eq!(
+        state(serde_json::Value::Null),
+        ReviewThumbnail::TrackUnknown
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

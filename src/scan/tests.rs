@@ -441,6 +441,57 @@ fn stale_marking_dedupes_legacy_and_clean_spellings() {
     let _ = fs::remove_dir_all(case_dir);
 }
 
+/// One id under two spellings of a path used to lose the second row, and
+/// its mark was then shown on the first recording.
+#[test]
+fn one_id_with_two_contents_stops_the_scan() {
+    let (case_dir, source_dir) = incremental_fixture("one-id-two-contents");
+    let row = |path: &str, sha: Option<&str>, modified| {
+        VideoRecord {
+            id: "vid_000001".into(),
+            source_path: path.into(),
+            relative_path: "a.mp4".into(),
+            extension: "mp4".into(),
+            size_bytes: 4,
+            modified_unix: Some(modified),
+            modified_nanos: None,
+            sha256: sha.map(str::to_string),
+            hash_status: "complete".into(),
+            probe: ProbeSummary::skipped(),
+            confidence: "extension-candidate".into(),
+            source_profile: SourceProfile::generic_media("test"),
+        }
+        .to_json()
+    };
+    let (plain, extended) = (r"C:\cam\a.mp4", r"\\?\C:\cam\a.mp4");
+    let scan = || {
+        super::scan_folder(
+            &case_dir,
+            &source_dir,
+            &Default::default(),
+            ResumeMode::Auto,
+            None,
+        )
+    };
+    let index = case_dir.join("db/videos.jsonl");
+    let red = row(plain, Some("aa"), 1);
+    for other in [
+        row(extended, Some("bb"), 1),
+        row(extended, None, 1),
+        row(plain, Some("bb"), 1),
+    ] {
+        let before = format!("{red}\n{other}\n");
+        fs::write(&index, &before).unwrap();
+        let err = scan().unwrap_err();
+        assert!(err.contains("conflicting scan id vid_000001"), "{err}");
+        assert_eq!(fs::read_to_string(&index).unwrap(), before);
+    }
+    fs::write(&index, format!("{red}\n{}\n", row(extended, Some("AA"), 2))).unwrap();
+    scan().unwrap();
+    assert_eq!(fs::read_to_string(&index).unwrap().lines().count(), 1);
+    fs::remove_dir_all(case_dir.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn merges_scan_records_without_dropping_existing_case_index() {
     let case_dir =
@@ -577,6 +628,46 @@ fn incremental_fixture(name: &str) -> (PathBuf, PathBuf) {
     fs::create_dir_all(case_dir.join("db")).unwrap();
     fs::create_dir_all(&source_dir).unwrap();
     (case_dir, source_dir)
+}
+
+#[test]
+fn client_summary_recovers_an_empty_or_missing_index_from_sqlite() {
+    let (case, source) = incremental_fixture("summary-sqlite");
+    let kept = source.join("20260304_100500.mp4");
+    let lost = source.join("20260304_100600.mp4");
+    fs::write(&kept, b"kept").unwrap();
+    fs::write(&lost, b"lost").unwrap();
+    let options = ScanOptions {
+        use_ffprobe: false,
+        ..Default::default()
+    };
+    super::scan_folder(&case, &source, &options, ResumeMode::Auto, None).unwrap();
+    fs::remove_file(lost).unwrap();
+    super::scan_folder(&case, &source, &options, ResumeMode::Auto, None).unwrap();
+
+    let moment = crate::client_summary::Moment::parse("2026-03-04 10:05", 0, 2).unwrap();
+    let report = || crate::client_summary::render(&case, &moment).unwrap();
+    let full = report();
+    assert!(full.contains("1개가 남아 있습니다"));
+    assert!(full.contains("이전 색인 1개는 잔존 집계에서 제외"));
+    let index = case.join("db/videos.jsonl");
+    fs::write(&index, "").unwrap();
+    let empty = report();
+    assert_eq!(fs::read(&index).unwrap(), b"");
+    fs::write(&index, " \n\t").unwrap();
+    assert_eq!(report(), empty);
+    fs::write(&index, "{").unwrap();
+    assert!(crate::client_summary::render(&case, &moment).is_err());
+    fs::remove_file(&index).unwrap();
+    let missing = crate::client_summary::render(&case, &moment);
+    assert!(!index.exists());
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
+    assert!(empty.contains("1개가 남아 있습니다"), "{empty}");
+    for html in [empty, missing.unwrap()] {
+        assert!(html.contains("이전 색인 1개는 잔존 집계에서 제외"));
+        assert!(html.contains("케이스 DB"));
+        assert_eq!(html.split("<tbody>").nth(1), full.split("<tbody>").nth(1));
+    }
 }
 
 #[test]
@@ -839,7 +930,11 @@ fn leave_checkpoint(
     )
     .unwrap();
     for line in record_lines {
-        checkpoint.append_line(line).unwrap();
+        let record: VideoRecord = serde_json::from_str(line).unwrap();
+        let observed = super::observed_file(&record.source_path);
+        checkpoint
+            .append_line(&super::CheckpointRecord::line(&record, observed.as_deref()).unwrap())
+            .unwrap();
     }
     // Drop without finish: the interrupted run's state stays on disk.
 }
@@ -1613,4 +1708,255 @@ fn interrupted_replacement_keeps_history_and_marks_on_resume_or_rescan() {
         assert!(!case.join("db/scan-progress.jsonl").exists());
         fs::remove_dir_all(case.parent().unwrap()).unwrap();
     }
+}
+
+/// The path of an interrupted scan can hold another recording when it is
+/// resumed, down to the same size and mtime.
+#[test]
+fn resume_reads_a_replaced_file_again() {
+    let at = |path: &Path, bytes: &[u8], secs| {
+        fs::write(path, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    };
+    let interrupt = |case: &Path, scan: &dyn Fn() -> Result<ScanResult, String>| {
+        let blocked = case.join("db/scan_runs");
+        fs::write(&blocked, b"blocked").unwrap();
+        assert!(scan().unwrap_err().contains("scan run snapshot"));
+        fs::remove_file(blocked).unwrap();
+    };
+    for hash_files in [true, false] {
+        let (case, source) = incremental_fixture("resume-replaced");
+        let (path, kept) = (source.join("a.mp4"), source.join("b.mp4"));
+        let options = ScanOptions {
+            hash_files,
+            use_ffprobe: false,
+            ..Default::default()
+        };
+        let scan = || super::scan_folder(&case, &source, &options, ResumeMode::Auto, None);
+        at(&path, b"blue", 100);
+        at(&kept, b"kept", 100);
+        interrupt(&case, &scan);
+        // Moved into place, which leaves the bytes and times of the other
+        // file as they are on every platform.
+        let other = source.join("red.tmp");
+        at(&other, b"red!", 100);
+        fs::rename(&other, &path).unwrap();
+        let result = scan().unwrap();
+        assert_eq!(result.resumed_from_checkpoint, 1, "only the untouched file");
+        assert!(result.warnings.iter().any(|w| w.contains("read again")));
+        if hash_files {
+            assert_eq!(
+                result.records[0].sha256.as_deref(),
+                Some(crate::sha256::digest_bytes(b"red!").as_str())
+            );
+        }
+        fs::remove_dir_all(case.parent().unwrap()).unwrap();
+    }
+
+    // Unhashed, with another recording of the path indexed in between.
+    let (case, source) = incremental_fixture("resume-other-indexed");
+    let path = source.join("a.mp4");
+    let options = ScanOptions {
+        use_ffprobe: false,
+        ..Default::default()
+    };
+    let scan = || super::scan_folder(&case, &source, &options, ResumeMode::Auto, None);
+    at(&path, b"blue", 101);
+    interrupt(&case, &scan);
+    let line = fs::read_to_string(case.join("db/scan-progress.jsonl")).unwrap();
+    let mut other: VideoRecord = serde_json::from_str(line.lines().last().unwrap()).unwrap();
+    other.modified_unix = Some(100);
+    fs::write(case.join("db/videos.jsonl"), other.to_json()).unwrap();
+    let result = scan().unwrap();
+    assert_eq!(result.resumed_from_checkpoint, 0);
+    assert_ne!(result.records[0].id, other.id, "its marks stay with it");
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
+}
+
+fn windows_record(id: &str, path: &str, sha: &str) -> VideoRecord {
+    VideoRecord {
+        id: id.into(),
+        source_path: path.into(),
+        relative_path: "a.mp4".into(),
+        extension: "mp4".into(),
+        size_bytes: 4,
+        modified_unix: Some(1),
+        modified_nanos: Some(0),
+        sha256: Some(sha.into()),
+        hash_status: "complete".into(),
+        probe: ProbeSummary::skipped(),
+        confidence: "extension-candidate".into(),
+        source_profile: SourceProfile::generic_media("test"),
+    }
+}
+
+/// Folders can tell letter case apart, so such paths stay two records, but
+/// not without a word.
+#[test]
+fn windows_paths_differing_only_in_case_are_kept_and_named() {
+    let (case, source) = incremental_fixture("letter-case");
+    let scan = |rows: [&str; 2]| {
+        let rows = [
+            windows_record("vid_000001", rows[0], "aa").to_json(),
+            windows_record("vid_000002", rows[1], "bb").to_json(),
+        ];
+        fs::write(case.join("db/videos.jsonl"), rows.join("\n")).unwrap();
+        let _ = fs::remove_file(case.join("db/case.db"));
+        let result =
+            super::scan_folder(&case, &source, &Default::default(), ResumeMode::Auto, None)
+                .unwrap();
+        assert_eq!(super::load_existing_record_lines(&case).unwrap().len(), 2);
+        result.warnings
+    };
+    let warned = scan([r"C:\CARD\A.MP4", r"c:/card/a.mp4"]);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("vid_000001") && warned[0].contains("vid_000002"));
+    assert!(scan([r"C:\CARD\A.MP4", r"D:\CARD\A.MP4"]).is_empty());
+    assert!(scan(["/CARD/A.MP4", "/card/a.mp4"]).is_empty());
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
+}
+
+/// A replaced file whose old row spelled the drive differently: the old
+/// version is history in every store, also when SQLite was not reached.
+#[test]
+fn a_new_version_retires_the_row_of_another_spelling() {
+    let (case, source) = incremental_fixture("respelled");
+    let publish = |record: VideoRecord, scanned_unix| {
+        let result = ScanResult {
+            source_path: source.clone(),
+            scanned_unix,
+            video_count: 1,
+            total_bytes: 4,
+            unchanged_files: 0,
+            resumed_from_checkpoint: 0,
+            warnings: Vec::new(),
+            options: ScanOptions::default(),
+            records: vec![record],
+        };
+        super::write_scan_outputs(&case, &result).unwrap();
+    };
+    publish(windows_record("vid_000001", "c:/cam/a.mp4", "aa"), 1);
+    let database = case.join("db/case.db");
+    let before = fs::read(&database).unwrap();
+    publish(windows_record("vid_000002", r"C:\cam\a.mp4", "bb"), 2);
+    let ids = || {
+        let stored = crate::case_db::load_video_ids(&case).unwrap();
+        stored.into_iter().map(|row| row.id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(), ["vid_000002"]);
+    fs::write(&database, before).unwrap();
+    assert_eq!(ids(), ["vid_000001"]);
+    for _ in 0..2 {
+        super::scan_folder(&case, &source, &Default::default(), ResumeMode::Auto, None).unwrap();
+        assert_eq!(ids(), ["vid_000002"]);
+    }
+    let rows = super::load_existing_record_lines(&case).unwrap();
+    let row: serde_json::Value = serde_json::from_str(&rows[0].json_line).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(row["previous_versions"][0]["id"], "vid_000001");
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
+}
+
+/// Of two ids an older version gave one path, a scan updates the one whose
+/// recording is there, and neither when that is not one.
+#[test]
+fn a_file_stored_under_two_ids_keeps_the_matching_one() {
+    let (case, source) = incremental_fixture("two-ids");
+    let file = source.join("a.mp4");
+    fs::write(&file, b"blue").unwrap();
+    let metadata = fs::metadata(&file).unwrap();
+    let blue = crate::sha256::digest_bytes(b"blue");
+    let modified = super::modified_unix(&metadata);
+    let line = |id: &str, sha: Option<&str>, modified_unix| {
+        super::IndexedRecordLine::from_record(&VideoRecord {
+            sha256: sha.map(str::to_string),
+            modified_unix,
+            modified_nanos: None,
+            ..windows_record(id, r"C:\cam\a.mp4", "")
+        })
+    };
+    let found = |first, second| {
+        super::matching_record(&[first, second], &file, &metadata).map(|line| line.id.clone())
+    };
+    let hashed = |id, sha: &str| line(id, Some(sha), modified);
+    assert_eq!(
+        found(hashed("1", "aa"), hashed("2", &blue)).as_deref(),
+        Some("2")
+    );
+    assert_eq!(found(hashed("1", &blue), hashed("2", &blue)), None);
+    assert_eq!(found(hashed("1", "aa"), hashed("2", "bb")), None);
+    assert_eq!(
+        found(line("1", None, modified), hashed("2", "bb")).as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        found(line("1", None, modified), line("2", None, Some(1))).as_deref(),
+        Some("1")
+    );
+
+    // Published, the other record and both spellings stay.
+    let result = |records| ScanResult {
+        source_path: source.clone(),
+        scanned_unix: 5,
+        video_count: 1,
+        total_bytes: 4,
+        unchanged_files: 0,
+        resumed_from_checkpoint: 0,
+        warnings: Vec::new(),
+        options: ScanOptions::default(),
+        records,
+    };
+    let red = windows_record("vid_000001", r"C:\cam\a.mp4", "aa");
+    let other = windows_record("vid_000002", "C:/cam/a.mp4", "bb");
+    let index = case.join("db/videos.jsonl");
+    fs::write(&index, format!("{}\n{}\n", red.to_json(), other.to_json())).unwrap();
+    let updated = VideoRecord {
+        modified_unix: Some(9),
+        ..other
+    };
+    super::write_scan_outputs(&case, &result(vec![updated])).unwrap();
+    let rows = super::load_existing_record_lines(&case).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].record.sha256.as_deref(), Some("aa"));
+    assert_eq!(rows[1].record.modified_unix, Some(9));
+    assert_eq!(rows[1].source_path, "C:/cam/a.mp4");
+    super::load_existing_video_ids(&case).unwrap();
+
+    // Only Windows can scan a file such records name.
+    if cfg!(windows) {
+        let path = crate::util::canonicalize_display(&file).unwrap();
+        let plain = path.to_string_lossy().to_string();
+        let slashes = plain.replace('\\', "/");
+        for (first, expected) in [("aa", 1), (blue.as_str(), 0)] {
+            let rows = [
+                windows_record("vid_000001", &plain, first).to_json(),
+                windows_record("vid_000002", &slashes, &blue).to_json(),
+            ];
+            fs::write(&index, rows.join("\n")).unwrap();
+            let _ = fs::remove_file(case.join("db/case.db"));
+            for mode in [ResumeMode::Auto, ResumeMode::Disabled] {
+                let scanned = super::scan_folder(
+                    &case,
+                    &source,
+                    &ScanOptions {
+                        hash_files: true,
+                        use_ffprobe: false,
+                        ..Default::default()
+                    },
+                    mode,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(scanned.records.len(), expected, "{:?}", scanned.warnings);
+                assert!(scanned.records.iter().all(|r| r.id == "vid_000002"));
+                assert_eq!(super::load_existing_record_lines(&case).unwrap().len(), 2);
+            }
+        }
+    }
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
 }

@@ -24,21 +24,57 @@ pub(super) fn scan_fingerprint(
     checkpoint::fingerprint(&parts.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
-/// Decodes a resumed checkpoint's record lines (verbatim `videos.jsonl`
-/// records) into the replay map keyed by normalized source path. Later
-/// lines win so a reprocessed file's newest record is the one replayed.
+/// A `videos.jsonl` record as a checkpoint keeps it.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct CheckpointRecord {
+    #[serde(flatten)]
+    pub(super) record: VideoRecord,
+    /// [`observed_file`] before the file was read. Size and mtime can both
+    /// be those of another recording; copying one in place or moving one
+    /// there still shows in the change time or the file number. Versions
+    /// that did not keep it leave a record that has to be read again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_file: Option<String>,
+}
+
+impl CheckpointRecord {
+    pub(super) fn line(record: &VideoRecord, observed: Option<&str>) -> Result<String, String> {
+        match observed {
+            Some(observed) => try_set_json_field(
+                &record.to_json(),
+                "observed_file",
+                &format!("\"{}\"", json_escape(observed)),
+            ),
+            None => Ok(record.to_json()),
+        }
+    }
+
+    pub(super) fn describes(&self, observed: Option<&str>) -> bool {
+        self.observed_file.as_deref() == observed
+    }
+}
+
+/// What the system says of the file now. `None` when it cannot be opened,
+/// and then there is nothing to read again either.
+pub(crate) fn observed_file(path: &Path) -> Option<String> {
+    Some(crate::serve::file_identity(&File::open(path).ok()?)?.stamp())
+}
+
+/// Decodes a resumed checkpoint's record lines into the replay map keyed by
+/// normalized source path. Later lines win so a reprocessed file's newest
+/// record is the one replayed.
 pub(super) fn load_checkpoint_records(
     checkpoint: &RunCheckpoint,
-) -> Result<HashMap<String, VideoRecord>, String> {
+) -> Result<HashMap<String, CheckpointRecord>, String> {
     let mut records = HashMap::new();
     for line in checkpoint.data_lines() {
-        let record: VideoRecord = serde_json::from_str(line).map_err(|err| {
+        let saved: CheckpointRecord = serde_json::from_str(line).map_err(|err| {
             format!(
                 "checkpoint {} holds a line that is not a video record ({err}); delete it or rerun with --no-resume",
                 checkpoint.path().display()
             )
         })?;
-        records.insert(source_key(&record.source_path), record);
+        records.insert(source_key(&saved.record.source_path), saved);
     }
     Ok(records)
 }
@@ -281,12 +317,12 @@ pub(super) fn record_is_unchanged(
 /// re-hash), never an error.
 pub(super) fn salvage_checkpoint_records(
     checkpoint: &RunCheckpoint,
-) -> HashMap<String, VideoRecord> {
+) -> HashMap<String, CheckpointRecord> {
     checkpoint
         .stale_data_lines()
         .iter()
-        .filter_map(|line| serde_json::from_str::<VideoRecord>(line).ok())
-        .map(|record| (source_key(&record.source_path), record))
+        .filter_map(|line| serde_json::from_str::<CheckpointRecord>(line).ok())
+        .map(|saved| (source_key(&saved.record.source_path), saved))
         .collect()
 }
 

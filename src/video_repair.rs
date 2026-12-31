@@ -15,6 +15,7 @@
 //!   remuxes the Annex-B stream at that video's frame rate. Video only:
 //!   audio frames cannot be delimited without their table and are left out.
 
+use crate::frame_carve::UnitKind;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -226,7 +227,11 @@ pub(crate) fn rebuild_frames(
                 target,
                 false,
             )?;
-            report.method = "h264-frames-rebuild";
+            report.method = if report.codec.as_deref() == Some("hevc") {
+                "h265-frames-rebuild"
+            } else {
+                "h264-frames-rebuild"
+            };
             report.notes.insert(
                 0,
                 "헤더(ftyp·moov) 없이 남은 H.264/H.265 프레임을 다시 묶었습니다".to_string(),
@@ -804,15 +809,12 @@ fn boxes(data: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> 
             0 => (end - p, 8),
             size => (size as usize, 8),
         };
-        if size < header {
+        if size < header || header > end - p {
             break;
         }
         let box_end = p.saturating_add(size).min(end);
         out.push((kind, p + header, box_end));
-        if p + size > end {
-            break;
-        }
-        p += size;
+        p = box_end;
     }
     out
 }
@@ -827,7 +829,7 @@ fn child(data: &[u8], parent: (usize, usize), kind: &[u8; 4]) -> Option<(usize, 
 /// The video codec configuration of a moov.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct VideoConfig {
-    hevc: bool,
+    pub(crate) hevc: bool,
     length_size: usize,
     /// Parameter-set NAL units (SPS/PPS, VPS) in decoding order.
     parameter_sets: Vec<Vec<u8>>,
@@ -972,10 +974,10 @@ impl AvccProbe {
         }
     }
 
-    /// `(unit length incl. prefix, is a slice)` when `head` starts a
+    /// `(unit length incl. prefix, slice role)` when `head` starts a
     /// plausible NAL unit; with `first` only a picture's first slice (or a
     /// parameter-set/SEI unit) qualifies.
-    pub(crate) fn unit(&self, head: &[u8], first: bool) -> Option<(u64, bool)> {
+    pub(crate) fn unit(&self, head: &[u8], first: bool) -> Option<(u64, UnitKind)> {
         let n = self.n;
         if head.len() < n + 2 {
             return None;
@@ -990,7 +992,7 @@ impl AvccProbe {
         if !is_slice(self.hevc, header) {
             // Parameter sets, SEI, AUD are small; a long one is a false
             // match whose length would swallow real frames.
-            return (len <= MAX_NON_SLICE_NAL).then_some(((n + len) as u64, false));
+            return (len <= MAX_NON_SLICE_NAL).then_some(((n + len) as u64, UnitKind::Other));
         }
         let header_len = if self.hevc { 2 } else { 1 };
         let payload = head.get(n + header_len..)?;
@@ -1009,8 +1011,24 @@ impl AvccProbe {
             (first_mb == 0, bits.ue()?)
         };
         let known = self.pps.is_empty() || self.pps.contains(&pps);
-        (known && (!first || is_first)).then_some(((n + len) as u64, true))
+        let kind = if is_first {
+            UnitKind::PictureStart
+        } else {
+            UnitKind::MoreSlices
+        };
+        (known && (!first || is_first)).then_some(((n + len) as u64, kind))
     }
+}
+
+fn media_timescale(data: &[u8], mdia: (usize, usize)) -> Option<u32> {
+    let (start, end) = child(data, mdia, b"mdhd")?;
+    let mdhd = &data[start..end];
+    let offset = match mdhd.first()? {
+        0 => 12,
+        1 => 20,
+        _ => return None,
+    };
+    be32(mdhd, offset)
 }
 
 /// The first video track's configuration from the moov in `data`.
@@ -1032,13 +1050,7 @@ fn video_config(data: &[u8]) -> Option<VideoConfig> {
         if data.get(hdlr.0 + 8..hdlr.0 + 12) != Some(b"vide") {
             continue;
         }
-        let timescale = child(data, mdia, b"mdhd").and_then(|mdhd| {
-            if data.get(mdhd.0) == Some(&1) {
-                be32(data, mdhd.0 + 20)
-            } else {
-                be32(data, mdhd.0 + 12)
-            }
-        });
+        let timescale = media_timescale(data, mdia);
         let stbl = child(data, mdia, b"minf").and_then(|minf| child(data, minf, b"stbl"))?;
         let rate = sample_rate(data, stbl, timescale);
         let fps = rate.unwrap_or(30.0);
@@ -1695,7 +1707,11 @@ fn repair_mp4(
         );
     }
 
-    let part = crate::join::pid_part_path(target, std::process::id());
+    // Two repairs can choose the same final name before either publishes.
+    // Keep their candidates separate, including jobs within the same process.
+    let scratch = crate::util::unique_temp_sibling(&target.with_file_name("repair"));
+    let part = crate::join::pid_part_path(&scratch, std::process::id());
+    let kept = part.with_extension("part.best");
     let mut best: Option<Attempt> = None;
     let mut last_error = String::new();
     for (config, reference) in configs {
@@ -1726,7 +1742,11 @@ fn repair_mp4(
             stream.extend_from_slice(set);
         }
         stream.extend_from_slice(&walk.annexb);
-        let raw = part.with_extension(if config.hevc { "hevc" } else { "h264" });
+        let raw = part.with_extension(if config.hevc {
+            "part.hevc"
+        } else {
+            "part.h264"
+        });
         fs::write(&raw, &stream)
             .map_err(|err| format!("failed to write {}: {err}", raw.display()))?;
         let _ = fs::remove_file(&part);
@@ -1740,9 +1760,7 @@ fn repair_mp4(
         let errors = decode_errors(&ffmpeg, &part);
         let better = best.as_ref().is_none_or(|(known, ..)| errors < *known);
         if better {
-            let keep = target.with_extension("best.part");
-            let _ = fs::remove_file(&keep);
-            fs::rename(&part, &keep).map_err(|err| format!("failed to keep candidate: {err}"))?;
+            fs::rename(&part, &kept).map_err(|err| format!("failed to keep candidate: {err}"))?;
             best = Some((errors, config, reference, walk));
             if errors == 0 {
                 break;
@@ -1754,7 +1772,6 @@ fn repair_mp4(
     let Some((errors, config, reference, walk)) = best else {
         return Err(last_error);
     };
-    let kept = target.with_extension("best.part");
     publish_part(&kept, target)?;
     let mut notes = vec![format!(
         "mdat의 NAL 단위 {}개(프레임 조각 {}개)를 따라가 재구성했습니다 — 오디오는 표(moov) 없이 경계를 알 수 없어 제외했습니다",
@@ -2135,6 +2152,37 @@ mod tests {
     }
 
     #[test]
+    fn truncated_media_clock_does_not_read_the_next_box_size() {
+        for (version, offset) in [(0, 12), (1, 20)] {
+            let mut data = vec![0; 8 + offset];
+            data[..4].copy_from_slice(&((8 + offset) as u32).to_be_bytes());
+            data[4..8].copy_from_slice(b"mdhd");
+            data[8] = version;
+            data.extend_from_slice(b"\0\0\0\x0cfreeABCD");
+            assert_eq!(media_timescale(&data, (0, data.len())), None);
+            data.truncate(8 + offset);
+            data.extend_from_slice(&90_000u32.to_be_bytes());
+            data[..4].copy_from_slice(&((12 + offset) as u32).to_be_bytes());
+            assert_eq!(media_timescale(&data, (0, data.len())), Some(90_000));
+            data[8] = 255;
+            assert_eq!(media_timescale(&data, (0, data.len())), None);
+        }
+    }
+
+    #[test]
+    fn damaged_large_mdat_keeps_the_available_payload() {
+        let mut file = b"\0\0\0\x08free\0\0\0\x01mdat".to_vec();
+        file.extend_from_slice(&u64::MAX.to_be_bytes());
+        let payload = avcc_nal(0x65, IDR_SLICE, 40);
+        file.extend_from_slice(&payload);
+        let (start, end) = mdat_range(&file);
+        assert_eq!(&file[start..end], payload);
+        assert_eq!(walk_nals(&file, start, end, &h264_config()).slices, 1);
+        // A partial extended header cannot borrow bytes from the next box.
+        assert_eq!(boxes(&file, 0, 20), [(*b"free", 8, 8)]);
+    }
+
+    #[test]
     fn mdat_range_survives_a_cut_off_size() {
         let mut file = 24u32.to_be_bytes().to_vec();
         file.extend_from_slice(b"ftypisom");
@@ -2279,8 +2327,20 @@ fn sample_rate(data: &[u8], stbl: (usize, usize), timescale: Option<u32>) -> Opt
         samples = samples.checked_add(n)?;
         ticks = ticks.checked_add(n * delta)?;
     }
-    Some(f64::from(scale) * samples as f64 / ticks as f64)
+    // A broken clock need not invalidate the codec configuration or pictures.
+    let fps = f64::from(scale) * samples as f64 / ticks as f64;
+    crate::es_remux::SUPPORTED_FPS.contains(&fps).then_some(fps)
 }
+#[test]
+fn unusable_mp4_clock_is_unknown_before_remux() {
+    let mut table = b"\0\0\0\x18stts\0\0\0\0\0\0\0\x01\0\0\0\x0f\0\0\x08\0".to_vec();
+    let stbl = (0, table.len());
+    assert_eq!(sample_rate(&table, stbl, Some(u32::MAX)), None);
+    assert_eq!(sample_rate(&table, stbl, Some(10_240)), Some(5.0));
+    table[20..].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(sample_rate(&table, stbl, Some(10_240)), None);
+}
+
 #[test]
 fn redo_unknown_rate() {
     assert!(sample_rate(&[], (0, 0), Some(90000)).is_none());

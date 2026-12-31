@@ -189,6 +189,83 @@ fn review_annotations_roundtrip_and_explicit_removals_preserve_unrelated_rows() 
 }
 
 #[test]
+fn import_marks_without_a_time_preserves_the_original_decision_time() {
+    use frametrace::case_db::{load_review_mark_history, load_review_marks, load_review_revisions};
+
+    let root = unique_temp_dir("marks-time");
+    let case_dir = root.join("case");
+    assert_success(&run(&["init-case", path(&case_dir)]));
+    let input = root.join("marks.json");
+    let import = |marks: serde_json::Value| {
+        fs::write(&input, serde_json::json!({"marks":marks}).to_string()).unwrap();
+        assert_success(&run(&["import-marks", path(&case_dir), path(&input)]));
+    };
+    import(serde_json::json!([
+        {"id":"a","status":"important","marked_unix":123,"note":"확인"},
+        {"id":"b","status":"reviewed","marked_unix":456}
+    ]));
+    import(serde_json::json!([
+        {"id":"a","status":"important","note":"확인"},
+        {"id":"b","status":"reviewed","marked_unix":789}
+    ]));
+    let marks = load_review_marks(&case_dir).unwrap();
+    let revisions = load_review_revisions(&case_dir).unwrap();
+    let history = load_review_mark_history(&case_dir, Some("a")).unwrap();
+    assert_eq!(
+        (marks[0].marked_unix, revisions["a"], history.len()),
+        (123, 1, 1)
+    );
+    assert_eq!((marks[1].marked_unix, revisions["b"]), (789, 2));
+
+    import(serde_json::json!([
+        {"id":"a","status":"important","note":"추가"},
+        {"id":"b","status":"needs_verification"}
+    ]));
+    let marks = load_review_marks(&case_dir).unwrap();
+    assert_eq!(marks[0].note.as_deref(), Some("추가"));
+    assert_eq!(marks[0].marked_unix, 123);
+    assert_eq!(marks[1].status, "needs_verification");
+    assert!(marks[1].marked_unix > 789);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn import_marks_without_a_time_dates_another_examiners_decision_anew() {
+    use frametrace::case_db::load_review_marks;
+
+    let root = unique_temp_dir("marks-examiner-time");
+    let case_dir = root.join("case");
+    assert_success(&run(&["init-case", path(&case_dir)]));
+    let input = root.join("marks.json");
+    let import = |marks: serde_json::Value| {
+        fs::write(&input, serde_json::json!({"marks":marks}).to_string()).unwrap();
+        assert_success(&run(&["import-marks", path(&case_dir), path(&input)]));
+        let mark = load_review_marks(&case_dir).unwrap().remove(0);
+        (mark.examiner, mark.marked_unix)
+    };
+    let kim = (Some("Kim".to_string()), 123);
+    assert_eq!(
+        import(
+            serde_json::json!([{"id":"a","status":"important","marked_unix":123,"examiner":"Kim"}])
+        ),
+        kim
+    );
+    assert_eq!(
+        import(serde_json::json!([{"id":"a","status":"important","examiner":"Kim"}])),
+        kim
+    );
+    assert_eq!(
+        import(serde_json::json!([{"id":"a","status":"important","note":"확인"}])),
+        kim
+    );
+    let (examiner, marked) =
+        import(serde_json::json!([{"id":"a","status":"important","examiner":"Lee"}]));
+    assert_eq!(examiner.as_deref(), Some("Lee"));
+    assert!(marked > 123, "Lee did not decide at Kim's time");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn export_marks_restores_full_and_one_sided_ranges() {
     let root = unique_temp_dir("marks-ranges");
     let case_dir = root.join("case");
@@ -666,6 +743,51 @@ fn export_batch_skips_recovery_items_from_viewer_selections() {
     }
     assert!(stdout.contains("use recover-batch"), "{stdout}");
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn skipped_recovery_does_not_make_a_failed_export_successful() {
+    let root = unique_temp_dir("failed-export");
+    let case = root.join("case");
+    assert_success(&run(&["init-case", path(&case)]));
+    let selection = root.join("selection.json");
+    fs::write(
+        &selection,
+        r#"{"items":[{"selector":"vid_000001","action":"export"},
+                     {"selector":"fls:42","action":"recover"}]}"#,
+    )
+    .unwrap();
+    let result = run(&["export-batch", path(&case), path(&selection)]);
+    let dry = run(&["export-batch", path(&case), path(&selection), "--dry-run"]);
+    let log = fs::read_to_string(case.join("artifacts/logs/batch-log.jsonl")).unwrap();
+    let row: serde_json::Value = serde_json::from_str(&log).unwrap();
+    let db = rusqlite::Connection::open(case.join("db/case.db")).unwrap();
+    let failures: u32 = db
+        .query_row(
+            "SELECT count(*) FROM jobs WHERE job_type='export-batch' AND status='failed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        (
+            row["ok"].as_u64(),
+            row["failed"].as_u64(),
+            row["skipped"].as_u64()
+        ),
+        (Some(0), Some(1), Some(1))
+    );
+    assert_eq!(
+        (result.status.success(), dry.status.success(), failures),
+        (false, false, 2)
+    );
+    for output in [result, dry] {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("[failed] vid_000001"), "{stdout}");
+        assert!(stdout.contains("use recover-batch"), "{stdout}");
+    }
 }
 
 #[test]

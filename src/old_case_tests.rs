@@ -199,11 +199,11 @@ impl OldCase {
         assert_eq!(proxies[0].file_name(), self.proxy().file_name());
         let index = serde_json::json!({ "videos": [row] });
         assert_eq!(crate::artifacts::indexed_proxies(&case, &index).len(), 1);
-        assert!(crate::video_export::indexed_thumbnail(
-            &row,
-            &self.thumbnail(),
-            &mut Default::default()
-        ));
+        // Kept once ffprobe finds the one video track it was made of.
+        assert_ne!(
+            crate::video_export::review_thumbnail(&row, &self.thumbnail(), &mut Default::default()),
+            crate::video_export::ReviewThumbnail::Stale
+        );
         let read_outs = ReadOuts::load(&case);
         assert!(!read_outs.foreign("vid_000001"));
         assert_eq!(

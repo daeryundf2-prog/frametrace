@@ -14,6 +14,7 @@ fn resolve_batch_selector(case_dir: &Path, selector: &str) -> Result<PathBuf, St
     // carve-log miss instead of "not indexed").
     match crate::video_export::resolve_video_source(case_dir, selector) {
         Ok(path) => Ok(path),
+        Err(index_err) if video_export::is_index_video_id(selector) => Err(index_err),
         Err(index_err) => crate::validation::resolve_artifact_path(case_dir, selector)
             .map_err(|artifact_err| format!("{index_err}; artifact lookup: {artifact_err}")),
     }
@@ -215,35 +216,31 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
         audit::append_chained_jsonl(&case_dir.join("artifacts/logs/batch-log.jsonl"), &line)?;
     }
 
-    // A batch whose every item failed is NOT a success: the job row must
-    // reflect that, or `inspect` summarizes a fully-failed batch as complete.
-    if ok == 0 && failed > 0 && failed == outcomes.len() {
-        let _ = case_db::fail_job(
+    // Skipped actions belong to other commands. They are neither failed
+    // attempts nor successful exports; a skipped-only selection is valid.
+    let result = if ok == 0 && failed > 0 {
+        let message = format!(
+            "export batch failed: all {failed} attempted item(s) failed, {skipped} skipped"
+        );
+        case_db::fail_job(case_dir, &job.job_id, &message)?;
+        Err(message)
+    } else {
+        case_db::complete_job(
             case_dir,
             &job.job_id,
-            &format!("all {failed} item(s) failed"),
+            outcomes.len() as u64,
+            if dry_run {
+                "export-batch dry run"
+            } else {
+                "export-batch completed"
+            },
+        )?;
+        println!(
+            "export batch {}",
+            if dry_run { "dry run" } else { "complete" }
         );
-        return Err(format!(
-            "export batch failed: {failed} of {} item(s) failed",
-            outcomes.len()
-        ));
-    }
-
-    case_db::complete_job(
-        case_dir,
-        &job.job_id,
-        outcomes.len() as u64,
-        if dry_run {
-            "export-batch dry run"
-        } else {
-            "export-batch completed"
-        },
-    )?;
-
-    println!(
-        "export batch {}",
-        if dry_run { "dry run" } else { "complete" }
-    );
+        Ok(())
+    };
     println!("requested: {}", outcomes.len());
     println!("ok: {ok}");
     println!("failed: {failed}");
@@ -254,7 +251,7 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
             outcome.status, outcome.selector, outcome.action, outcome.detail
         );
     }
-    Ok(())
+    result
 }
 
 pub fn validate_batch(
@@ -355,6 +352,7 @@ pub fn validate_batch(
     // O(items x index size). An unreadable index previously surfaced as "no
     // anomaly flag" per item, so keep that failure-soft behaviour.
     let video_index = crate::anomaly::index_by_id(case_dir).unwrap_or_default();
+    let video_index = validation::ValidationIndex::new(&video_index);
     let options = ValidationOptions::default();
     let items = &selection.items;
     let pending: Vec<usize> = (0..items.len())
@@ -605,6 +603,7 @@ pub fn import_marks_quiet(
         marks_path,
         crate::selection::ImportKind::Marks,
     )?;
+    let mut inferred_times = std::collections::HashSet::new();
     let rows = marks_file
         .marks
         .iter()
@@ -613,7 +612,10 @@ pub fn import_marks_quiet(
                 Some(stamp) => stamp,
                 // A clock failure must not silently stamp epoch-adjacent
                 // times into the case record — fail the import instead.
-                None => now_unix()?,
+                None => {
+                    inferred_times.insert(entry.id.as_str());
+                    now_unix()?
+                }
             };
             Ok(case_db::ReviewMarkRow {
                 record_id: entry.id.clone(),
@@ -637,11 +639,12 @@ pub fn import_marks_quiet(
         deleted_ids: &marks_file.deleted_ids,
         base_revisions: marks_file.base_revisions.as_ref(),
     };
-    case_db::patch_review_annotations_v2(
+    case_db::patch_review_annotations_with_inferred_times(
         case_dir,
         &patch,
         marks_file.examiner.as_deref(),
         marks_file.client_id.as_deref(),
+        &inferred_times,
     )
 }
 
