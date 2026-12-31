@@ -787,6 +787,11 @@ impl EntryParser {
             0xC0 | 0xC1 if !self.set.is_empty() => {
                 self.set.push(entry);
             }
+            // Benign secondary entries (e.g. vendor data) follow the file
+            // name. They count towards SecondaryCount and the set checksum.
+            0xE0..=0xFF if self.set.len() >= 3 => {
+                self.set.push(entry);
+            }
             _ => {
                 self.set.clear();
                 return;
@@ -805,6 +810,13 @@ impl EntryParser {
         let in_use = set.iter().all(|e| e[0] & 0x80 != 0);
         let stream = set[1];
         let name_length = usize::from(stream[3]);
+        if let Some(extra) = set[2..].iter().position(|e| e[0] & 0x60 == 0x60)
+            && (extra != name_length.div_ceil(15)
+                || set[2..2 + extra].iter().any(|e| e[0] | 0x80 != 0xC1)
+                || set[2 + extra..].iter().any(|e| e[0] & 0x60 != 0x60))
+        {
+            return;
+        }
         let mut units: Vec<u16> = Vec::with_capacity(name_length);
         for name_entry in set[2..].iter().filter(|e| e[0] | 0x80 == 0xC1) {
             for at in (2..32).step_by(2) {
