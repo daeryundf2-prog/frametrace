@@ -234,7 +234,9 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 let mut kept: serde_json::Value =
                     serde_json::from_str(&existing_lines[position])
                         .map_err(|err| format!("invalid merged record: {err}"))?;
-                let (kept_sha256, sha256) = (merge_digest(&kept), merge_digest(&value));
+                // Both observations name the same location. Reading it now
+                // cannot recover either card's missing historical digest.
+                let (kept_sha256, sha256) = (recorded_digest(&kept), recorded_digest(&value));
                 let same = kept_sha256
                     .as_ref()
                     .zip(sha256.as_ref())
@@ -580,24 +582,8 @@ fn line_id(line: &str) -> String {
         .unwrap_or_default()
 }
 
-// A digest obtained now can stand in for a missing scan digest only
-// while the lossless source still agrees with that case's observation.
-fn merge_digest(row: &serde_json::Value) -> Option<String> {
-    if let Some(hash) = row["sha256"].as_str().filter(|h| !h.trim().is_empty()) {
-        return Some(hash.to_owned());
-    }
-    let path = crate::model::record_os_path(row)?;
-    let before = crate::audio_level::stat_stamp(&path)?;
-    if row["size_bytes"].as_u64() != Some(before.size)
-        || row["modified_unix"].as_u64() != before.binding().1
-        || row["modified_nanos"].as_u64().is_some_and(|n| {
-            before.modified_nanos.map(|t| t % 1_000_000_000) != Some(u128::from(n))
-        })
-    {
-        return None;
-    }
-    let digest = crate::audit::digest_file(&path).ok()?;
-    (crate::audio_level::stat_stamp(&path) == Some(before)).then_some(digest)
+fn recorded_digest(row: &serde_json::Value) -> Option<String> {
+    opt_string(row, "sha256").filter(|h| !h.trim().is_empty())
 }
 
 fn string_field(value: &serde_json::Value, key: &str) -> String {
@@ -1852,7 +1838,72 @@ mod tests {
     }
 
     #[test]
+    fn reused_path_cannot_supply_missing_historical_hashes() {
+        for (a, b) in [(false, false), (true, false), (false, true)] {
+            let source = temp_case("card-a", None);
+            let target = temp_case("card-b", None);
+            let media = source.join("card");
+            fs::create_dir(&media).unwrap();
+            let path = media.join("rec.mp4");
+            for (dir, bytes, hash_files) in [(&source, b"aaa", a), (&target, b"bbb", b)] {
+                fs::write(&path, bytes).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1700000000),
+                    )
+                    .unwrap();
+                crate::scan::scan_folder(
+                    dir,
+                    &media,
+                    &crate::model::ScanOptions {
+                        hash_files,
+                        use_ffprobe: false,
+                        ..Default::default()
+                    },
+                    crate::checkpoint::ResumeMode::Auto,
+                    None,
+                )
+                .unwrap();
+            }
+            annotate(
+                &source,
+                "vid_000001",
+                "important",
+                Some("aaa"),
+                None,
+                &["a"],
+            );
+            let result = merge_cases(&target, std::slice::from_ref(&source)).unwrap();
+            assert_eq!(result.duplicate_records, 0);
+            assert!(!result.sources[0].not_merged[0].differs());
+            assert!(mark_of(&target, "vid_000001").is_none());
+            assert!(tags_of(&target, "vid_000001").is_empty());
+            fs::remove_dir_all(source).unwrap();
+            fs::remove_dir_all(target).unwrap();
+        }
+    }
+
+    #[test]
     fn merge_measures_unhashed_observations_only_while_current() {
+        // Reproduce the old measurement: even a matching live observation
+        // is not a digest recorded by the scan.
+        fn merge_digest(row: &serde_json::Value) -> Option<String> {
+            let path = crate::model::record_os_path(row)?;
+            let before = crate::audio_level::stat_stamp(&path)?;
+            if row["size_bytes"].as_u64() != Some(before.size)
+                || row["modified_unix"].as_u64() != before.binding().1
+                || row["modified_nanos"].as_u64().is_some_and(|n| {
+                    before.modified_nanos.map(|t| t % 1_000_000_000) != Some(u128::from(n))
+                })
+            {
+                return None;
+            }
+            let digest = crate::audit::digest_file(&path).ok()?;
+            (crate::audio_level::stat_stamp(&path) == Some(before)).then_some(digest)
+        }
         let dir = temp_case("measured", None);
         for i in 0..30 {
             let file = dir.join(format!("{i}.mp4"));
@@ -1864,8 +1915,10 @@ mod tests {
                 merge_digest(&row).unwrap(),
                 crate::audit::digest_file(&file).unwrap()
             );
+            assert!(recorded_digest(&row).is_none());
             row["modified_unix"] = 1.into();
             assert!(merge_digest(&row).is_none());
+            assert!(recorded_digest(&row).is_none());
         }
         fs::remove_dir_all(dir).unwrap();
     }
