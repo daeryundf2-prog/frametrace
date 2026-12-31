@@ -355,6 +355,7 @@ pub fn validate_batch(
     // O(items x index size). An unreadable index previously surfaced as "no
     // anomaly flag" per item, so keep that failure-soft behaviour.
     let video_index = crate::anomaly::index_by_id(case_dir).unwrap_or_default();
+    let video_index = validation::ValidationIndex::new(&video_index);
     let options = ValidationOptions::default();
     let items = &selection.items;
     let pending: Vec<usize> = (0..items.len())

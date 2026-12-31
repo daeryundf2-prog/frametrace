@@ -221,7 +221,7 @@ fn validate_batch_resume_reuses_pending_computed_results() {
         &case_dir,
         &target_a.to_string_lossy(),
         &ValidationOptions::default(),
-        &std::collections::HashMap::new(),
+        &crate::validation::ValidationIndex::new(&Default::default()),
     )
     .unwrap();
     {
@@ -272,7 +272,7 @@ fn validate_batch_rechecks_computed_content_with_unchanged_size_and_mtime() {
         &case_dir,
         &target.to_string_lossy(),
         &ValidationOptions::default(),
-        &std::collections::HashMap::new(),
+        &crate::validation::ValidationIndex::new(&Default::default()),
     )
     .unwrap();
     let modified = fs::metadata(&target).unwrap().modified().unwrap();
