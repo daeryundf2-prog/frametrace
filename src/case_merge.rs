@@ -214,7 +214,7 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
     let mut mappings: Vec<Vec<MergedIdMapping>> = Vec::new();
     let generated_unix = now_unix()?;
 
-    for (source_root, source_lines, _) in &sources {
+    for (source_root, source_lines, annotations) in &mut sources {
         let mut merged = 0usize;
         let mut duplicates = 0usize;
         let mut not_merged = Vec::new();
@@ -243,7 +243,7 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                     .zip(sha256.as_ref())
                     .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
                 let mut provenance =
-                    serde_json::json!({"source_case": source_root, "record": value});
+                    serde_json::json!({"source_case": &*source_root, "record": value});
                 if !same {
                     provenance["identity_conflict"] = true.into();
                     let record = NotMerged {
@@ -321,6 +321,19 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
             positions_by_path.insert(path_key, existing_lines.len());
             existing_lines.push(merged_line);
             merged += 1;
+        }
+        // These records and their withheld annotations are already reported
+        // in not_merged. Only true orphans should reach the unmapped count.
+        if !not_merged.is_empty() && !annotations.is_empty() {
+            let held: std::collections::HashSet<_> =
+                not_merged.iter().map(|r| r.id.as_str()).collect();
+            annotations
+                .marks
+                .retain(|m| !held.contains(m.record_id.as_str()));
+            annotations.tags.retain(|t| !held.contains(t.id.as_str()));
+            annotations
+                .history
+                .retain(|h| !held.contains(h.record_id.as_str()));
         }
         summaries.push(MergeSourceSummary {
             case_dir: source_root.clone(),
@@ -1959,6 +1972,35 @@ mod tests {
 
         let _ = fs::remove_dir_all(&target);
         let _ = fs::remove_dir_all(&no_index);
+    }
+
+    #[test]
+    fn withheld_annotations_are_not_missing_index_records() {
+        let (target, source) = conflict_cases("withheld");
+        fs::write(
+            source.join("db/videos.jsonl"),
+            row("vid_000001", "/ev/shared.mp4", 10, Some("bb")),
+        )
+        .unwrap();
+        for orphans in 0..=1 {
+            if orphans == 1 {
+                annotate(&source, "vid_000099", "important", None, None, &["lost"]);
+            }
+            let result = merge_cases(&target, std::slice::from_ref(&source)).unwrap();
+            assert_eq!(result.sources[0].not_merged.len(), 1);
+            assert_eq!(result.annotation_totals().annotations_unmapped, orphans);
+            assert_eq!(
+                audit_entries(&target).last().unwrap()["annotations_unmapped"],
+                orphans
+            );
+            assert_eq!(
+                mark_of(&target, "vid_000007").unwrap().note.as_deref(),
+                Some("keep")
+            );
+            assert_eq!(tags_of(&target, "vid_000007"), ["a"]);
+        }
+        fs::remove_dir_all(target).unwrap();
+        fs::remove_dir_all(source).unwrap();
     }
 
     #[test]
