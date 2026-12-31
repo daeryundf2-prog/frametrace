@@ -121,15 +121,35 @@ fn name_time(path: &str) -> Option<i64> {
         .map(|time| time.secs_naive)
 }
 
-/// The live recordings, and how many of them tell no time by their name.
-fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize, usize), String> {
-    let path = case_dir.join("db/videos.jsonl");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+/// As on rescan, a missing or empty compatibility file does not erase the
+/// primary index. Never combine two snapshots or mask a read/parse error.
+fn live_recordings(
+    case_dir: &Path,
+    unplaced: &mut Unplaced,
+) -> Result<(Vec<Recording>, usize), String> {
+    let mut path = case_dir.join("db/videos.jsonl");
+    let (text, stored) = match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => (text, Vec::new()),
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("failed to read {}: {err}", path.display()));
+        }
+        result => {
+            let rows = crate::case_db::load_video_record_lines(case_dir)?;
+            if rows.is_empty() {
+                if let Err(err) = result {
+                    return Err(format!("failed to read {}: {err}", path.display()));
+                }
+            } else {
+                path = crate::case_db::case_db_path(case_dir);
+                unplaced.from_db = true;
+            }
+            (String::new(), rows)
+        }
+    };
     let mut stale = 0;
-    let mut no_video = 0;
-    let (mut found, mut untimed) = (Vec::new(), 0);
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+    let mut found = Vec::new();
+    let lines = text.lines().filter(|line| !line.trim().is_empty());
+    for line in lines.chain(stored.iter().map(String::as_str)) {
         let row: serde_json::Value = serde_json::from_str(line)
             .map_err(|err| format!("invalid row in {}: {err}", path.display()))?;
         if row["index_status"] == "stale" {
@@ -137,7 +157,7 @@ fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize, usi
             continue;
         }
         if crate::validation::proven_without_video(&row) {
-            no_video += 1;
+            unplaced.no_video += 1;
             continue;
         }
         let Some(source) = row["listed_source"]["card_path"]
@@ -155,10 +175,10 @@ fn live_recordings(case_dir: &Path) -> Result<(Vec<Recording>, usize, usize, usi
                 replaced: Vec::new(),
             });
         } else {
-            untimed += 1;
+            unplaced.live += 1;
         }
     }
-    Ok((found, untimed, stale, no_video))
+    Ok((found, stale))
 }
 
 fn deleted_recording(row: &RecoveryCandidate) -> Option<Recording> {
@@ -284,24 +304,21 @@ pub fn render(case_dir: &Path, moment: &Moment) -> Result<String, String> {
         device_at + moment.minutes * 60,
     );
     let deleted = crate::recovery_scan::checked_candidates(case_dir)?;
-    let (mut found, untimed_live, stale, no_video) = live_recordings(case_dir)?;
+    let mut unplaced = Unplaced::default();
+    let (mut found, stale) = live_recordings(case_dir, &mut unplaced)?;
     let timed_live = found.len();
     found.extend(deleted.iter().filter_map(deleted_recording));
-    let untimed_deleted = deleted.len() - (found.len() - timed_live);
+    unplaced.deleted = deleted.len() - (found.len() - timed_live);
+    unplaced.not_searched = !crate::recovery_scan::scanned(case_dir);
     found.retain(|recording| (from..=to).contains(&recording.start));
     found.sort_by_key(|recording| recording.start);
-    let unplaced = Unplaced {
-        live: untimed_live,
-        no_video,
-        deleted: untimed_deleted,
-        not_searched: !crate::recovery_scan::scanned(case_dir),
-    };
     Ok(page_with_stale(moment, &found, &unplaced, stale))
 }
 
 /// What the summary cannot place in time, and says so.
 #[derive(Default)]
 struct Unplaced {
+    from_db: bool,
     no_video: usize,
     live: usize,
     deleted: usize,
@@ -326,6 +343,11 @@ fn page_with_stale(
     );
 
     let mut points = Vec::new();
+    if unplaced.from_db {
+        points.push(
+            "영상 색인 파일이 없거나 비어 있어 케이스 DB에 기록된 목록을 사용했습니다.".to_string(),
+        );
+    }
     points.push(if kept > 0 {
         format!("이 시간대에 시작된 녹화 중 <b>{kept}개가 남아 있습니다.</b>")
     } else {
@@ -565,6 +587,7 @@ mod tests {
             &moment,
             &[],
             &Unplaced {
+                from_db: false,
                 live: 2,
                 no_video: 0,
                 deleted: 0,

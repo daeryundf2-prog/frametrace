@@ -580,6 +580,46 @@ fn incremental_fixture(name: &str) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+fn client_summary_recovers_an_empty_or_missing_index_from_sqlite() {
+    let (case, source) = incremental_fixture("summary-sqlite");
+    let kept = source.join("20260304_100500.mp4");
+    let lost = source.join("20260304_100600.mp4");
+    fs::write(&kept, b"kept").unwrap();
+    fs::write(&lost, b"lost").unwrap();
+    let options = ScanOptions {
+        use_ffprobe: false,
+        ..Default::default()
+    };
+    super::scan_folder(&case, &source, &options, ResumeMode::Auto, None).unwrap();
+    fs::remove_file(lost).unwrap();
+    super::scan_folder(&case, &source, &options, ResumeMode::Auto, None).unwrap();
+
+    let moment = crate::client_summary::Moment::parse("2026-03-04 10:05", 0, 2).unwrap();
+    let report = || crate::client_summary::render(&case, &moment).unwrap();
+    let full = report();
+    assert!(full.contains("1개가 남아 있습니다"));
+    assert!(full.contains("이전 색인 1개는 잔존 집계에서 제외"));
+    let index = case.join("db/videos.jsonl");
+    fs::write(&index, "").unwrap();
+    let empty = report();
+    assert_eq!(fs::read(&index).unwrap(), b"");
+    fs::write(&index, " \n\t").unwrap();
+    assert_eq!(report(), empty);
+    fs::write(&index, "{").unwrap();
+    assert!(crate::client_summary::render(&case, &moment).is_err());
+    fs::remove_file(&index).unwrap();
+    let missing = crate::client_summary::render(&case, &moment);
+    assert!(!index.exists());
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
+    assert!(empty.contains("1개가 남아 있습니다"), "{empty}");
+    for html in [empty, missing.unwrap()] {
+        assert!(html.contains("이전 색인 1개는 잔존 집계에서 제외"));
+        assert!(html.contains("케이스 DB"));
+        assert_eq!(html.split("<tbody>").nth(1), full.split("<tbody>").nth(1));
+    }
+}
+
+#[test]
 fn missing_since_survives_other_scans_until_rediscovery() {
     let (case, source) = incremental_fixture("first-missing");
     let other = case.parent().unwrap().join("other");
