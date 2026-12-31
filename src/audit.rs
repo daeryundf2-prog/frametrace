@@ -3205,14 +3205,73 @@ fn recorded_entry_hash(line: &str) -> Option<String> {
 /// matched for a record whose display path is exact: two files whose names
 /// differ only in non-Unicode units share one lossy display string, and
 /// the old string match handed the first one's hash to the other.
+///
+/// `resolve_video_source` finds a file through `db/video_paths.tsv` when
+/// `db/videos.jsonl` is empty or lacks its row; the hash is then looked up
+/// there as well, and in the two other stores of the index.
 pub fn indexed_source_hash(case_dir: &Path, selector: &str, source_path: &Path) -> Option<String> {
-    let text = read_to_string(&case_dir.join("db/videos.jsonl")).ok()?;
+    let parse = |text: &str| -> Vec<serde_json::Value> {
+        text.lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    };
+    let rows = read_to_string(&case_dir.join("db/videos.jsonl"))
+        .map(|text| parse(&text))
+        .unwrap_or_default();
+    match hash_in_rows(&rows, selector, source_path) {
+        RecordedHash::NoRecord => {}
+        RecordedHash::Unknown => return None,
+        RecordedHash::Known(hash) => return Some(hash),
+    }
+    // A file that is only named by its path and is in no row of a readable
+    // index (a recovered file) was never indexed.
+    if !rows.is_empty() && selector.is_empty() {
+        return None;
+    }
+    let paths = || {
+        let text = read_to_string(&case_dir.join("db/video_paths.tsv")).unwrap_or_default();
+        text.lines()
+            .skip(1)
+            .filter_map(|line| {
+                let mut fields = line.split('\t').map(crate::video_export::tsv_unescape);
+                let (id, source, relative) = (fields.next()?, fields.next()?, fields.next()?);
+                let sha256 = fields.nth(2).filter(|hash| !hash.is_empty());
+                Some(serde_json::json!({"id": id, "source_path": source,
+                    "relative_path": relative, "sha256": sha256}))
+            })
+            .collect()
+    };
+    let database = || {
+        crate::case_db::load_video_record_lines(case_dir)
+            .map(|lines| parse(&lines.join("\n")))
+            .unwrap_or_default()
+    };
+    let index = || {
+        read_to_string(&case_dir.join("db/video_index.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|mut index| Some(std::mem::take(index["videos"].as_array_mut()?)))
+            .unwrap_or_default()
+    };
+    let stores: [&dyn Fn() -> Vec<serde_json::Value>; 3] = [&paths, &database, &index];
+    stores
+        .iter()
+        .find_map(|rows| match hash_in_rows(&rows(), selector, source_path) {
+            RecordedHash::Known(hash) => Some(hash),
+            _ => None,
+        })
+}
+
+enum RecordedHash {
+    NoRecord,
+    /// The record has no hash, or several records could be meant.
+    Unknown,
+    Known(String),
+}
+
+fn hash_in_rows(rows: &[serde_json::Value], selector: &str, source_path: &Path) -> RecordedHash {
     // Callers pass the resolved (canonical) path and the index records
     // canonical paths, so no filesystem call is made here.
-    let rows: Vec<serde_json::Value> = text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .collect();
     let field = |row: &serde_json::Value, key: &str| {
         row.get(key)
             .and_then(serde_json::Value::as_str)
@@ -3241,7 +3300,7 @@ pub fn indexed_source_hash(case_dir: &Path, selector: &str, source_path: &Path) 
         .find(|row| by_id(row))
         .or_else(|| rows.iter().find(|row| names_file(row)))
     {
-        return field(row, "sha256");
+        return field(row, "sha256").map_or(RecordedHash::Unknown, RecordedHash::Known);
     }
     // R7-I9: the display-string fallback is used only when it is
     // unambiguous — every record showing that string is an exact-display
@@ -3250,15 +3309,20 @@ pub fn indexed_source_hash(case_dir: &Path, selector: &str, source_path: &Path) 
     // hash unknown rather than handing over the first one's.
     let candidates: Vec<&serde_json::Value> =
         rows.iter().filter(|row| shows_selector(row)).collect();
-    let first = candidates.first()?;
-    if !candidates.iter().all(|row| exact_display(row)) {
-        return None;
+    let Some(first) = candidates.first() else {
+        return RecordedHash::NoRecord;
+    };
+    match field(first, "sha256") {
+        Some(sha)
+            if candidates.iter().all(|row| {
+                exact_display(row)
+                    && field(row, "sha256").is_some_and(|other| other.eq_ignore_ascii_case(&sha))
+            }) =>
+        {
+            RecordedHash::Known(sha)
+        }
+        _ => RecordedHash::Unknown,
     }
-    let sha = field(first, "sha256")?;
-    candidates
-        .iter()
-        .all(|row| field(row, "sha256").is_some_and(|other| other.eq_ignore_ascii_case(&sha)))
-        .then_some(sha)
 }
 
 pub fn json_string_array(values: &[String]) -> String {

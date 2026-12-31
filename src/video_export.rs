@@ -1301,7 +1301,7 @@ fn optional_f64(value: Option<f64>) -> String {
         .unwrap_or_else(|| "null".to_string())
 }
 
-fn tsv_unescape(value: &str) -> String {
+pub(crate) fn tsv_unescape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {

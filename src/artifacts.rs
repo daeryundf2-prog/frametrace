@@ -891,6 +891,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&case);
     }
 
+    /// The path of a video is still found when `db/videos.jsonl` has no row
+    /// for it, and so is its hash: a replaced file is refused, whichever
+    /// store is left.
+    #[test]
+    fn thumbnail_input_is_checked_against_any_store_that_has_its_hash() {
+        let case = crate::util::unique_dir(&std::env::temp_dir().join("ft-thumb-stores"));
+        let case = crate::util::canonicalize_display(&case).unwrap();
+        let db = case.join("db");
+        let media = case.join("media");
+        for dir in [&db, &media] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        for name in ["a.mp4", "b.mp4"] {
+            std::fs::write(media.join(name), name).unwrap();
+        }
+        crate::scan::scan_folder(
+            &case,
+            &media,
+            &crate::model::ScanOptions {
+                hash_files: true,
+                use_ffprobe: false,
+                ..Default::default()
+            },
+            crate::checkpoint::ResumeMode::Auto,
+            None,
+        )
+        .unwrap();
+        let other = std::fs::read_to_string(db.join("videos.jsonl")).unwrap();
+        let other = other.lines().nth(1).unwrap();
+        let hash = crate::sha256::digest_bytes(b"a.mp4");
+        let paths = std::fs::read_to_string(db.join("video_paths.tsv")).unwrap();
+        std::fs::write(media.join("a.mp4"), b"replaced").unwrap();
+        let check = |store: &str| {
+            for rows in ["", other] {
+                std::fs::write(db.join("videos.jsonl"), rows).unwrap();
+                let err =
+                    super::generate_thumbnail(&case, "vid_000001", &ThumbnailOptions::default())
+                        .unwrap_err();
+                assert!(err.contains("differs from index"), "{store}: {err}");
+            }
+        };
+        check("path index");
+        std::fs::write(db.join("video_paths.tsv"), paths.replace(&hash, "")).unwrap();
+        check("database");
+        std::fs::remove_file(db.join("case.db")).unwrap();
+        check("video_index.json");
+        std::fs::remove_dir_all(case).unwrap();
+    }
+
     /// A proxy that was never written (no ffmpeg, a timeout) must leave no
     /// file behind: the next click would play it as the finished proxy.
     #[test]
