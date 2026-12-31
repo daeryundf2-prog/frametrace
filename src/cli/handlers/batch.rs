@@ -215,35 +215,31 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
         audit::append_chained_jsonl(&case_dir.join("artifacts/logs/batch-log.jsonl"), &line)?;
     }
 
-    // A batch whose every item failed is NOT a success: the job row must
-    // reflect that, or `inspect` summarizes a fully-failed batch as complete.
-    if ok == 0 && failed > 0 && failed == outcomes.len() {
-        let _ = case_db::fail_job(
+    // Skipped actions belong to other commands. They are neither failed
+    // attempts nor successful exports; a skipped-only selection is valid.
+    let result = if ok == 0 && failed > 0 {
+        let message = format!(
+            "export batch failed: all {failed} attempted item(s) failed, {skipped} skipped"
+        );
+        case_db::fail_job(case_dir, &job.job_id, &message)?;
+        Err(message)
+    } else {
+        case_db::complete_job(
             case_dir,
             &job.job_id,
-            &format!("all {failed} item(s) failed"),
+            outcomes.len() as u64,
+            if dry_run {
+                "export-batch dry run"
+            } else {
+                "export-batch completed"
+            },
+        )?;
+        println!(
+            "export batch {}",
+            if dry_run { "dry run" } else { "complete" }
         );
-        return Err(format!(
-            "export batch failed: {failed} of {} item(s) failed",
-            outcomes.len()
-        ));
-    }
-
-    case_db::complete_job(
-        case_dir,
-        &job.job_id,
-        outcomes.len() as u64,
-        if dry_run {
-            "export-batch dry run"
-        } else {
-            "export-batch completed"
-        },
-    )?;
-
-    println!(
-        "export batch {}",
-        if dry_run { "dry run" } else { "complete" }
-    );
+        Ok(())
+    };
     println!("requested: {}", outcomes.len());
     println!("ok: {ok}");
     println!("failed: {failed}");
@@ -254,7 +250,7 @@ pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Re
             outcome.status, outcome.selector, outcome.action, outcome.detail
         );
     }
-    Ok(())
+    result
 }
 
 pub fn validate_batch(
