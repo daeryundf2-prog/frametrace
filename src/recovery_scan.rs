@@ -1687,7 +1687,9 @@ fn native_note(
     }
     if let Some(ext) = sniffed {
         let ext = ext.to_uppercase();
-        notes.push(if missing_start {
+        notes.push(if entry.written_bytes() == 0 {
+            format!("이 자리에 {ext} 영상 구조가 보이지만 이 파일이 기록한 것인지는 알 수 없습니다")
+        } else if missing_start {
             format!("남은 부분에서 {ext} 영상 구조가 보입니다")
         } else {
             format!("확장자가 없지만 첫 부분이 {ext} 영상 구조입니다 (녹화 중 임시 파일일 수 있음)")
@@ -1786,6 +1788,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
     let mut entry_units = Vec::new();
     let mut history = crate::place_history::PlaceHistory::new(unit);
     let mut places = Vec::new();
+    let heap = volume.cluster_count() * unit;
     for entry in &scan.entries {
         let extension = extension_of(&entry.name);
         let video = crate::tsk::path_has_video_extension(&entry.name);
@@ -1795,8 +1798,17 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         let layout = volume
             .layout(entry, &|head| header_matches(&extension, head))
             .map_err(|err| format!("{}: {err}", entry.name))?;
+        // Space set aside with no byte recorded as written: nothing is read
+        // as this file, but footage at its place may be linked to its name.
+        let reserved = entry.size > 0 && entry.written_bytes() == 0;
         let sniffed = if video {
             None
+        } else if reserved {
+            volume
+                .free_head(layout.first_cluster)
+                .map_err(|err| format!("{}: {err}", entry.name))?
+                .as_deref()
+                .and_then(sniff_video)
         } else {
             sniff_video(&layout.head)
         };
@@ -1883,17 +1895,14 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         let place = image_offset
             .filter(|_| matches!(layout.alias, None | Some((_, 1))))
             // A damaged 64-bit size claims no more than the volume holds.
-            .map(|start| {
-                let heap = volume.cluster_count() * volume.cluster_bytes();
-                (start, entry.written_bytes().min(heap), layout.exact)
-            });
+            .map(|start| (start, entry.written_bytes().min(heap), layout.exact));
         if let Some((start, bytes, _)) = place {
-            history.add(
-                &card_path,
-                entry.times.modified.as_deref(),
-                false,
-                &[(start, bytes)],
-            );
+            let modified = entry.times.modified.as_deref();
+            if reserved {
+                history.add_reserved(&card_path, modified, (start, entry.size.min(heap)));
+            } else {
+                history.add(&card_path, modified, false, &[(start, bytes)]);
+            }
         }
         places.push(place);
         candidates.push(RecoveryCandidate {

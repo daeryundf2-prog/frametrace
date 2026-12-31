@@ -22,6 +22,9 @@ pub struct Occupant {
     pub units: u64,
     /// It is on the volume now; otherwise it was deleted, too.
     pub live: bool,
+    /// The place was set aside for it, but its entry records no byte written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reserved: bool,
 }
 
 struct Extent {
@@ -34,6 +37,7 @@ struct File {
     card_path: String,
     modified: Option<String>,
     live: bool,
+    reserved: bool,
 }
 
 /// The recorded extents of a volume's files (reader byte offsets).
@@ -68,11 +72,30 @@ impl PlaceHistory {
 
     /// Adds a file by the runs it occupies.
     pub fn add(&mut self, path: &str, modified: Option<&str>, live: bool, runs: &[(u64, u64)]) {
+        self.push(path, modified, live, false, runs);
+    }
+
+    /// Adds a deleted file by the place set aside for it although its entry
+    /// records nothing written: it may own footage found there, but is no
+    /// evidence that it replaced another file.
+    pub fn add_reserved(&mut self, path: &str, modified: Option<&str>, run: (u64, u64)) {
+        self.push(path, modified, false, true, &[run]);
+    }
+
+    fn push(
+        &mut self,
+        path: &str,
+        modified: Option<&str>,
+        live: bool,
+        reserved: bool,
+        runs: &[(u64, u64)],
+    ) {
         let file = self.files.len();
         self.files.push(File {
             card_path: path.to_string(),
             modified: modified.map(str::to_string),
             live,
+            reserved,
         });
         self.extents.extend(
             runs.iter()
@@ -129,6 +152,7 @@ impl PlaceHistory {
             modified: file.modified.clone(),
             units: bytes.div_ceil(self.cluster),
             live: file.live,
+            reserved: file.reserved,
         }
     }
 
@@ -141,6 +165,9 @@ impl PlaceHistory {
         };
         for (file, shared) in self.overlapping(&[(start, bytes)]) {
             let occupant = self.occupant(file, shared);
+            if occupant.reserved {
+                continue;
+            }
             let later = occupant
                 .modified
                 .as_deref()
@@ -161,7 +188,8 @@ impl PlaceHistory {
     }
 
     /// The deleted files recorded where a piece of old footage lies (its
-    /// runs of reader bytes, which skip what other files hold), newest first.
+    /// runs of reader bytes, which skip what other files hold), newest first;
+    /// those that only had the place set aside come last.
     pub fn former(&self, runs: &[(u64, u64)]) -> Vec<Occupant> {
         let mut found: Vec<Occupant> = self
             .overlapping(runs)
@@ -169,7 +197,7 @@ impl PlaceHistory {
             .map(|(file, shared)| self.occupant(file, shared))
             .filter(|occupant| !occupant.live)
             .collect();
-        found.sort_by(|a, b| b.modified.cmp(&a.modified));
+        found.sort_by(|a, b| (a.reserved, &b.modified).cmp(&(b.reserved, &a.modified)));
         found.truncate(MAX_OCCUPANTS);
         found
     }
@@ -192,6 +220,8 @@ pub fn names(occupants: &[Occupant]) -> String {
                 .unwrap_or(&occupant.card_path);
             if occupant.live {
                 format!("{name}(현재 있음)")
+            } else if occupant.reserved {
+                format!("{name}(기록된 길이 0)")
             } else {
                 name.to_string()
             }
@@ -256,6 +286,23 @@ mod tests {
         let replaced = history.finish().replaced(0, 5 * C, Some(&at(1)));
         assert!(replaced.by.is_empty(), "{replaced:?}");
         assert_eq!(replaced.unordered_units, 5);
+    }
+
+    #[test]
+    fn a_file_with_nothing_written_may_own_footage_but_replaced_nothing() {
+        let mut history = PlaceHistory::new(C);
+        history.add("old.avi", Some(&at(1)), false, &[(0, 5 * C)]);
+        history.add_reserved("new.tmp", Some(&at(9)), (0, 10 * C));
+        let history = history.finish();
+        assert_eq!(
+            history.replaced(0, 5 * C, Some(&at(1))),
+            Replaced::default()
+        );
+        assert_eq!(
+            names(&history.former(&[(0, C)])),
+            "old.avi → new.tmp(기록된 길이 0)"
+        );
+        assert_eq!(history.former(&[(7 * C, C)])[0].card_path, "new.tmp");
     }
 
     #[test]

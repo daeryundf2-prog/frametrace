@@ -1890,6 +1890,14 @@ impl<R: Read + Seek> Volume<R> {
         end.saturating_sub(first.max(self.image_clusters + 2))
     }
 
+    /// The first bytes of `cluster` while no file holds it.
+    pub(crate) fn free_head(&mut self, cluster: u32) -> Res<Option<Vec<u8>>> {
+        if self.is_allocated(cluster) != Some(false) {
+            return Ok(None);
+        }
+        self.read_head(cluster).map(Some)
+    }
+
     fn read_head(&mut self, cluster: u32) -> Res<Vec<u8>> {
         let offset = self.cluster_offset(cluster).expect("data cluster") - self.base;
         let take = self.cluster_bytes.min(HEAD_BYTES) as usize;

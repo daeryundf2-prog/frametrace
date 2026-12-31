@@ -824,6 +824,42 @@ fn exfat_grades_and_checks_only_written_video_bytes() {
     );
 }
 
+/// A recording whose valid length was never updated: its row reads nothing
+/// and claims nothing, but the footage at its place keeps the name and time.
+#[test]
+fn footage_at_the_place_of_a_file_with_valid_length_zero_keeps_its_name() {
+    for name in ["20260304_100500.MP4", "20260304_100500.tmp"] {
+        let mut fs = ExfatBuilder::new(400);
+        // A whole MP4: ftyp, then an mdat to the end.
+        let mut data = mp4_bytes(7, 256 * 1024);
+        let mut head = vec![0, 0, 0, 0x18];
+        head.extend(b"ftypisom\0\0\x02\0isomiso2");
+        head.extend(((256 * 1024 - 0x18) as u32).to_be_bytes());
+        head.extend(b"mdat");
+        data[..head.len()].copy_from_slice(&head);
+        let file = fs.add_file(3, name, &data, true);
+        let stream = &mut fs.entries_mut(3)[file.index + 1];
+        stream[8..16].copy_from_slice(&0u64.to_le_bytes());
+        fs.modified_later(&file, 0);
+        fs.delete(&file);
+        let case = case_with_image("vdl-zero", &fs.build(), 0, true);
+        let summary = scan_deleted_with(&case, None, Backend::Native).unwrap();
+        let rows = latest_candidates(&case);
+        fs::remove_dir_all(case).unwrap();
+        assert_eq!((summary.intact, summary.unknown), (0, 1));
+        let row = candidate(&rows, name);
+        assert_eq!((row.grade.as_str(), row.header_ok), ("unknown", None));
+        assert!(row.byte_runs.is_empty());
+        let piece = rows
+            .iter()
+            .find(|row| row.source == STREAM_UNALLOCATED)
+            .expect("the footage itself");
+        assert_eq!(piece.former_files[0].card_path, name);
+        assert!(piece.former_files[0].modified.is_some());
+        assert!(piece.note.contains(name), "{}", piece.note);
+    }
+}
+
 /// exFAT valid length counts file positions: with an overwritten cluster
 /// skipped by the exact extents, nothing past the valid length is read.
 /// A deleted entry whose first cluster is off the volume has no offset
