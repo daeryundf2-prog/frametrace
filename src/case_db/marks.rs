@@ -561,6 +561,42 @@ pub(crate) fn patch_review_annotations_with_inferred_times(
     Ok(outcome)
 }
 
+/// Every record id the case holds annotations or their history for, also
+/// when no video has that id (marks restored before the videos).
+pub(crate) fn annotated_record_ids(
+    case_dir: &Path,
+) -> Result<std::collections::HashSet<String>, String> {
+    let mut ids = std::collections::HashSet::new();
+    let path = case_db_path(case_dir);
+    if !path.is_file() {
+        return Ok(ids);
+    }
+    let conn = open_readonly_case_db(&path)?;
+    ids.extend(
+        load_review_tags_from(&conn)?
+            .into_iter()
+            .map(|entry| entry.id),
+    );
+    for table in [
+        "review_marks",
+        "review_mark_history",
+        "review_annotation_rev",
+    ] {
+        if !table_exists(&conn, table)? {
+            continue;
+        }
+        let failed = |err| format!("failed to read annotated ids from {table}: {err}");
+        let mut stmt = conn
+            .prepare(&format!("SELECT DISTINCT record_id FROM {table}"))
+            .map_err(failed)?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(failed)?;
+        for id in rows {
+            ids.insert(id.map_err(failed)?);
+        }
+    }
+    Ok(ids)
+}
+
 /// Current `{record_id: revision}` map (empty when the case has no db).
 pub fn load_review_revisions(case_dir: &Path) -> Result<BTreeMap<String, u64>, String> {
     let path = case_db_path(case_dir);

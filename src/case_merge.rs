@@ -177,6 +177,10 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
         }
     }
 
+    // Marks restored before their videos keep their ids: a merged recording
+    // must not take one over and be shown with another one's marks.
+    let annotated = crate::case_db::annotated_record_ids(case_dir)?;
+
     // Validate every source before mutating anything: a failure here must
     // leave the target index and its audit log untouched.
     let mut sources: Vec<(PathBuf, Vec<String>, SourceAnnotations)> = Vec::new();
@@ -292,8 +296,13 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 existing_lines[position] = kept.to_string();
                 continue;
             }
-            let new_id = format!("vid_{next_number:06}");
-            next_number += 1;
+            let new_id = loop {
+                let id = format!("vid_{next_number:06}");
+                next_number += 1;
+                if !annotated.contains(&id) {
+                    break id;
+                }
+            };
             // A source-local link is meaningless after renumbering. Only a
             // digest already seen in this destination can establish one.
             let mut record = value;
@@ -1629,6 +1638,51 @@ mod tests {
             Some("lee"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn merged_records_never_take_an_id_that_only_has_annotations() {
+        let target = temp_case("annotated-t", None);
+        annotate(&target, "vid_000001", "important", Some("other"), None, &[]);
+        crate::case_db::patch_review_annotations_by(
+            &target,
+            &[],
+            &[crate::selection::TagEntry {
+                id: "vid_000002".into(),
+                tags: vec!["other".into()],
+            }],
+            &[],
+            None,
+        )
+        .unwrap();
+        // Withdrawn, but its history still names the id.
+        annotate(&target, "vid_000004", "important", None, None, &[]);
+        crate::case_db::patch_review_annotations_by(
+            &target,
+            &[],
+            &[],
+            &["vid_000004".into()],
+            None,
+        )
+        .unwrap();
+        let source = temp_case(
+            "annotated-s",
+            Some(&format!(
+                "{}{}",
+                row("vid_000001", "/ev/a.mp4", 1, Some("aa")),
+                row("vid_000002", "/ev/b.mp4", 2, Some("bb"))
+            )),
+        );
+        annotate(&source, "vid_000002", "important", Some("b"), None, &[]);
+        merge_cases(&target, std::slice::from_ref(&source)).unwrap();
+        let rows = jsonl_ids(&target);
+        assert_eq!(rows[0]["id"], "vid_000003");
+        assert_eq!(rows[1]["id"], "vid_000005");
+        let note = |id| mark_of(&target, id).unwrap().note;
+        assert_eq!(note("vid_000001").as_deref(), Some("other"));
+        assert_eq!(note("vid_000005").as_deref(), Some("b"));
+        fs::remove_dir_all(target).unwrap();
+        fs::remove_dir_all(source).unwrap();
     }
 
     fn tags_of(case_dir: &Path, id: &str) -> Vec<String> {
