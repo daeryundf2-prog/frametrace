@@ -204,8 +204,9 @@ await test('5. enrichment finishing waits for the examiner (no reload behind the
   assert.equal(env.$('jobTitle').textContent, '보강 완료');
   assert.equal(env.$('btnJobReload').hidden, false);
   assert.equal(env.$('btnJobReload').textContent, '새 데이터 반영');
+  assert.equal(env.$('hBtnChipReload').hidden, false, 'the way on is on screen without opening the sheet');
   env.viewer.reloadResult = 'refused';
-  env.$('btnJobReload').click();
+  env.$('hBtnChipReload').click();
   await env.advance(50);
   assert.equal(env.viewer.reloadCalls.length, 1);
   assert.equal(env.$('btnJobReload').hidden, false, 'refused: still offered');
@@ -216,6 +217,7 @@ await test('5. enrichment finishing waits for the examiner (no reload behind the
   assert.equal(env.viewer.reloadCalls.length, 2);
   assert.equal(env.$('btnJobReload').hidden, true);
   assert.match(env.$('jobPanel').className, /\bidle\b/);
+  assert.equal(env.$('hBtnChipReload').hidden, true);
 });
 
 await test('5c. live index moved under the mounted viewer (FTViewer live-state): one source of truth, reload offered in the sheet', async () => {
