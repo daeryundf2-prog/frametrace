@@ -48,6 +48,15 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<(), 
     let totals = result.annotation_totals();
     println!("merged records: {}", result.merged_records);
     println!("duplicates marked: {}", result.duplicate_records);
+    let not_merged = || result.sources.iter().flat_map(|source| &source.not_merged);
+    let different = not_merged().filter(|record| record.differs()).count();
+    let not_compared = not_merged().count() - different;
+    if different > 0 {
+        println!("different content, not merged: {different}");
+    }
+    if not_compared > 0 {
+        println!("could not compare, not merged: {not_compared}");
+    }
     println!("total index records: {}", result.total_records);
     println!("marks merged: {}", totals.marks_merged);
     println!("tags merged: {}", totals.tags_merged);

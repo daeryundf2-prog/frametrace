@@ -425,6 +425,21 @@ fn render_hash_verify(case_dir: &Path, redactor: Option<&crate::redact::Redactor
         .any(|entry| entry.get("trust").and_then(|t| t.as_str()) != Some("auth"));
     // Error text quotes the log's absolute path: escaped (and redacted).
     let chain = esc(&chain);
+    let files = if entries.iter().any(|entry| entry["origin"] == "carve") {
+        "indexed or carved file"
+    } else {
+        "indexed file"
+    };
+    let carved_left = crate::anomaly::carved_not_in_run(case_dir, entries);
+    let carved_html = carved_left
+        .as_ref()
+        .map(|note| {
+            format!(
+                "<p class=\"note warn\">NOT re-verified: {}</p>\n",
+                esc(note)
+            )
+        })
+        .unwrap_or_default();
     let mut rows = String::new();
     let (mut matched, mut mismatched, mut other) = (0usize, 0usize, 0usize);
     for entry in entries {
@@ -474,7 +489,7 @@ fn render_hash_verify(case_dir: &Path, redactor: Option<&crate::redact::Redactor
             esc(&assessment.not_verified.join("; "))
         )
     } else if !assessment.not_verified.is_empty() {
-        hash_verify_banner(matched, mismatched, other).replacen(
+        hash_verify_banner(files, matched, mismatched, other, carved_left.is_none()).replacen(
             "</p>",
             &format!(
                 " This run is also NOT VERIFIED on this PC: {}.</p>",
@@ -483,7 +498,7 @@ fn render_hash_verify(case_dir: &Path, redactor: Option<&crate::redact::Redactor
             1,
         )
     } else if let audit::LaneTrust::SelfConsistentOnly(_) = &lane.lane {
-        hash_verify_banner(matched, mismatched, other).replacen(
+        hash_verify_banner(files, matched, mismatched, other, carved_left.is_none()).replacen(
             "</p>",
             " (Self-consistency only, not authentication: the re-hash log is not HMAC-authenticated on this PC.)</p>",
             1,
@@ -492,16 +507,16 @@ fn render_hash_verify(case_dir: &Path, redactor: Option<&crate::redact::Redactor
         // R9 P3: the run shown is built from usable entries only; when
         // some of them are only self-consistent (the pre-key prefix) the
         // banner says so.
-        hash_verify_banner(matched, mismatched, other).replacen(
+        hash_verify_banner(files, matched, mismatched, other, carved_left.is_none()).replacen(
             "</p>",
             " (Self-consistency only for entries written before audit keying was introduced — not authentication.)</p>",
             1,
         )
     } else {
-        hash_verify_banner(matched, mismatched, other)
+        hash_verify_banner(files, matched, mismatched, other, carved_left.is_none())
     };
     format!(
-        "{broken_html}{head_html}{interrupted_html}{unauth_html}<p class=note>Latest completed live re-hash run at {} (run {}, newest completed run in {}); {chain}.</p>\n{banner}\n<table><tr><th>Record</th><th>Path</th><th>Recorded SHA-256</th><th>Observed SHA-256 (live)</th><th>Result</th></tr>\n{rows}</table>",
+        "{broken_html}{head_html}{interrupted_html}{unauth_html}<p class=note>Latest completed live re-hash run at {} (run {}, newest completed run in {}); {chain}.</p>\n{banner}\n{carved_html}<table><tr><th>Record</th><th>Path</th><th>Recorded SHA-256</th><th>Observed SHA-256 (live)</th><th>Result</th></tr>\n{rows}</table>",
         ts(latest),
         esc(&latest_run.run_id),
         crate::anomaly::HASH_VERIFY_REL_PATH,
@@ -513,22 +528,34 @@ fn render_hash_verify(case_dir: &Path, redactor: Option<&crate::redact::Redactor
 /// nothing matched — or some files could not be compared — must never read
 /// as a clean re-verification. R11 P9: the caller never uses it unchanged
 /// for a run that is not verified here.
-fn hash_verify_banner(matched: usize, mismatched: usize, other: usize) -> String {
+///
+/// `complete` is false when carved files of the case are not in the run.
+fn hash_verify_banner(
+    files: &str,
+    matched: usize,
+    mismatched: usize,
+    other: usize,
+    complete: bool,
+) -> String {
     if mismatched > 0 {
         format!(
-            "<p class=\"banner bad\">{mismatched} indexed file(s) have a live SHA-256 that differs from the recorded one. This is an observation of a difference, not a finding of who or what changed the file.</p>"
+            "<p class=\"banner bad\">{mismatched} {files}(s) have a live SHA-256 that differs from the recorded one. This is an observation of a difference, not a finding of who or what changed the file.</p>"
         )
     } else if matched == 0 {
         format!(
-            "<p class=\"banner warn\">No indexed file was re-verified: 0 files were compared against a recorded SHA-256 ({other} not comparable — not reachable, unreadable, or no recorded hash). This run does not confirm that any source is unchanged.</p>"
+            "<p class=\"banner warn\">No {files} was re-verified: 0 files were compared against a recorded SHA-256 ({other} not comparable — not reachable, unreadable, or no recorded hash). This run does not confirm that any source is unchanged.</p>"
         )
     } else if other > 0 {
         format!(
-            "<p class=\"banner warn\">{matched} indexed file(s) re-hashed live and equal to the recorded SHA-256, but {other} file(s) could not be compared (not reachable, unreadable, or no recorded hash) and are NOT re-verified.</p>"
+            "<p class=\"banner warn\">{matched} {files}(s) re-hashed live and equal to the recorded SHA-256, but {other} file(s) could not be compared (not reachable, unreadable, or no recorded hash) and are NOT re-verified.</p>"
+        )
+    } else if !complete {
+        format!(
+            "<p class=\"banner warn\">{matched} {files}(s) re-hashed live and equal to the recorded SHA-256, but carved file(s) of this case were NOT re-verified (see below).</p>"
         )
     } else {
         format!(
-            "<p class=\"banner ok\">All {matched} indexed file(s) re-hashed live and equal to the recorded SHA-256.</p>"
+            "<p class=\"banner ok\">All {matched} {files}(s) re-hashed live and equal to the recorded SHA-256.</p>"
         )
     }
 }
@@ -1189,16 +1216,16 @@ mod tests {
     /// SHOULD-FIX 4: nothing compared (or some not comparable) is never green.
     #[test]
     fn hash_verify_banner_is_ok_only_when_everything_was_compared() {
-        let none = hash_verify_banner(0, 0, 5);
+        let none = hash_verify_banner("indexed file", 0, 0, 5, true);
         assert!(none.contains("banner warn"), "{none}");
         assert!(none.contains("No indexed file was re-verified"), "{none}");
-        let empty = hash_verify_banner(0, 0, 0);
+        let empty = hash_verify_banner("indexed file", 0, 0, 0, true);
         assert!(empty.contains("banner warn"), "{empty}");
-        let partial = hash_verify_banner(3, 0, 2);
+        let partial = hash_verify_banner("indexed file", 3, 0, 2, true);
         assert!(partial.contains("banner warn"), "{partial}");
         assert!(partial.contains("NOT re-verified"), "{partial}");
-        assert!(hash_verify_banner(3, 0, 0).contains("banner ok"));
-        assert!(hash_verify_banner(3, 1, 0).contains("banner bad"));
+        assert!(hash_verify_banner("indexed file", 3, 0, 0, true).contains("banner ok"));
+        assert!(hash_verify_banner("indexed file", 3, 1, 0, true).contains("banner bad"));
     }
 
     /// Writes `evidence/logs/hash-verify.jsonl` lines (unchained is fine

@@ -827,7 +827,10 @@ pub fn make_report(
     // R6-S1: embedded into the report's script — JSON values only.
     let index_json = page_index(case_dir, &index_json, true);
     let manifest_json = page_json_input("case.json", &manifest_json);
-    let index_json = with_image_warnings(case_dir, index_json);
+    let mut index_warnings = crate::card_volume::not_compared(case_dir);
+    index_warnings.extend(anomaly_scan.index.carve_note());
+    index_warnings.extend(crate::case_merge::latest_not_merged_note(case_dir));
+    let index_json = with_index_warnings(index_json, index_warnings);
     // D11: a log that exists but cannot be read is named in the report
     // (and on stderr) — never rendered as an empty "none" section.
     let mut read_errors: std::collections::BTreeMap<String, String> = Default::default();
@@ -989,6 +992,8 @@ pub fn make_report(
                 let reuse: std::collections::BTreeMap<String, report::LiveHash> = anomaly_scan
                     .checks
                     .iter()
+                    // (An old carve id can name several files.)
+                    .filter(|check| !check.carved)
                     .map(|check| {
                         let live = match (check.status, &check.observed) {
                             ("match" | "mismatch", Some(observed)) => {
@@ -1655,9 +1660,8 @@ fn page_index(case_dir: &Path, text: &str, report: bool) -> String {
     index.to_string()
 }
 
-/// Adds images taken for one card without comparing them to the warnings.
-fn with_image_warnings(case_dir: &Path, index_json: String) -> String {
-    let lines = crate::card_volume::not_compared(case_dir);
+/// Adds `lines` to the warnings of the index a report shows.
+fn with_index_warnings(index_json: String, lines: Vec<String>) -> String {
     let Ok(mut index) = serde_json::from_str::<serde_json::Value>(&index_json) else {
         return index_json;
     };

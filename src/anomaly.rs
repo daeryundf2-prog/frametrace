@@ -99,28 +99,70 @@ pub fn printed_hash_verify_run_id(output: &str) -> Option<String> {
 /// Index lines and records an anomaly scan did not examine (E8): lines
 /// that are not JSON objects, records without an id, and records a rescan
 /// marked `stale` (the file was absent then — their facts are not current
-/// and must not yield current findings). Disclosed in the run record.
+/// and must not yield current findings) — and entries of the carve log it
+/// could not use, whose files were not checked. Disclosed in the run record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexCoverage {
     pub unparseable_lines: usize,
     pub rows_without_id: usize,
     pub stale_rows: usize,
+    pub unusable_carve_entries: usize,
+    /// Carved files recorded outside this case folder: the case was moved
+    /// or copied, and what is there now is not this case's.
+    pub moved_carved: usize,
+    /// Why the carve log could not be read at all.
+    pub carve_log_error: Option<String>,
 }
 
 impl IndexCoverage {
     pub fn limited(&self) -> bool {
+        self.index_limited() || self.carve_limited()
+    }
+
+    fn index_limited(&self) -> bool {
         self.unparseable_lines != 0 || self.rows_without_id != 0 || self.stale_rows != 0
     }
 
-    /// One disclosure sentence, empty when everything was covered.
-    pub fn note(&self) -> String {
-        if !self.limited() {
-            return String::new();
+    fn carve_limited(&self) -> bool {
+        self.unusable_carve_entries != 0 || self.moved_carved != 0 || self.carve_log_error.is_some()
+    }
+
+    /// What of the carved files was not checked, empty when nothing.
+    pub fn carve_note(&self) -> Option<String> {
+        if let Some(err) = &self.carve_log_error {
+            return Some(format!(
+                "카빙한 파일 확인 안 함(카빙 기록을 읽지 못함): {err}"
+            ));
         }
-        format!(
-            "; index coverage: {} unparseable line(s) and {} record(s) without id were not examined, {} stale record(s) (file absent at the last scan) were excluded",
-            self.unparseable_lines, self.rows_without_id, self.stale_rows
-        )
+        let mut parts = Vec::new();
+        if self.moved_carved != 0 {
+            parts.push(format!(
+                "카빙한 파일 {}개 확인 안 함(케이스가 옮겨짐)",
+                self.moved_carved
+            ));
+        }
+        if self.unusable_carve_entries != 0 {
+            parts.push(format!(
+                "카빙 기록 {}줄은 이 PC에서 믿을 수 없어 그 파일을 확인 안 함",
+                self.unusable_carve_entries
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// The disclosure sentences, empty when everything was covered.
+    pub fn note(&self) -> String {
+        let mut note = String::new();
+        if self.index_limited() {
+            note.push_str(&format!(
+                "; index coverage: {} unparseable line(s) and {} record(s) without id were not examined, {} stale record(s) (file absent at the last scan) were excluded",
+                self.unparseable_lines, self.rows_without_id, self.stale_rows
+            ));
+        }
+        if let Some(carve) = self.carve_note() {
+            note.push_str(&format!("; {carve}"));
+        }
+        note
     }
 }
 
@@ -147,8 +189,86 @@ pub fn read_indexed_rows_checked(
             unparseable_lines: index.unparseable_lines,
             rows_without_id: index.rows_without_id,
             stale_rows: stale.len(),
+            ..Default::default()
         },
     ))
+}
+
+/// The carved files of this case that the re-hash run with `entries` does
+/// not vouch for, `None` when there are none.
+pub(crate) fn carved_not_in_run(case_dir: &Path, entries: &[serde_json::Value]) -> Option<String> {
+    let mut coverage = IndexCoverage::default();
+    let rows = carved_rows(case_dir, &mut coverage).unwrap_or_else(|err| {
+        coverage.carve_log_error = Some(err);
+        Vec::new()
+    });
+    let checked: std::collections::HashSet<_> = entries
+        .iter()
+        .filter(|entry| entry["origin"] == "carve")
+        .map(|entry| (entry["id"].as_str(), entry["source_path"].as_str()))
+        .collect();
+    let left = rows
+        .iter()
+        .filter(|row| !checked.contains(&(Some(&row.id), Some(&row.source_path))))
+        .count();
+    let left = (left != 0).then(|| {
+        format!("카빙한 파일 {left}개 확인 안 함(이 재해시 뒤에 카빙했거나, 카빙한 파일을 안 보던 버전의 재해시)")
+    });
+    let parts: Vec<String> = coverage.carve_note().into_iter().chain(left).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// The files the carve log records, as rows the hash checks take: one per
+/// (id, output file), the newest entry's facts. `modified_unix` is when the
+/// file was carved. Only a file recorded in this very case folder is one:
+/// in a moved or copied case the recorded place is gone, or another case's.
+/// Also counts those, and the entries that are not usable here.
+fn carved_rows(case_dir: &Path, coverage: &mut IndexCoverage) -> Result<Vec<IndexedRow>, String> {
+    let lane = audit::read_lane_rows(&case_dir.join("artifacts/carved/carve-log.jsonl"))?;
+    coverage.unusable_carve_entries = lane.unusable().count();
+    if lane.rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = crate::util::canonicalize_display(case_dir)
+        .map_err(|err| format!("{}: {err}", case_dir.display()))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for value in lane.usable().rev().map(|row| &row.value) {
+        let (Some(id), Some(output)) = (value["id"].as_str(), value["output_path"].as_str()) else {
+            continue; // not about a file (carve-resume)
+        };
+        let recorded = crate::util::strip_windows_extended_prefix(Path::new(output));
+        // (Old entries can be relative to the folder the case is in.)
+        let recorded = root.parent().unwrap_or(&root).join(recorded);
+        // A missing file is placed by its folder.
+        let path = crate::util::canonicalize_display(&recorded)
+            .or_else(|err| match (recorded.parent(), recorded.file_name()) {
+                (Some(dir), Some(name)) => Ok(crate::util::canonicalize_display(dir)?.join(name)),
+                _ => Err(err),
+            })
+            .unwrap_or(recorded);
+        if !seen.insert((id, path.clone())) {
+            continue;
+        }
+        if !path.starts_with(&root) {
+            coverage.moved_carved += 1;
+            continue;
+        }
+        rows.push(IndexedRow {
+            id: id.to_string(),
+            source_path: path.to_string_lossy().into_owned(),
+            sha256: value["sha256"].as_str().map(str::to_string),
+            size_bytes: value["size_bytes"].as_u64(),
+            modified_unix: value["carved_unix"].as_u64(),
+            duration_seconds: None,
+            format_name: None,
+            video_codec: None,
+            ffprobe_ok: None,
+            raw_path: None,
+        });
+    }
+    rows.reverse();
+    Ok(rows)
 }
 
 /// Scan the case index for candidate anomalies and append a chained log.
@@ -161,19 +281,28 @@ pub fn scan_case(case_dir: &Path, rehash: bool) -> Result<AnomalyScanResult, Str
     // fail on its head (a result without its anchor). Refused before any
     // result lane is touched.
     preflight_scan_lanes(case_dir, rehash)?;
-    let (rows, index_coverage) = read_indexed_rows_checked(case_dir)?;
+    let (rows, mut index_coverage) = read_indexed_rows_checked(case_dir)?;
+    let carved = carved_rows(case_dir, &mut index_coverage).unwrap_or_else(|err| {
+        index_coverage.carve_log_error = Some(err);
+        Vec::new()
+    });
     let mut findings = Vec::new();
     let mut coverage = RehashCoverage::default();
     let mut checks: Vec<HashCheck> = Vec::new();
     if rehash {
-        findings.extend(hash_revalidation_findings(
-            &rows,
-            &crate::read_out::ReadOuts::load(case_dir),
-            &mut coverage,
-            &mut checks,
-        ));
+        let read_outs = crate::read_out::ReadOuts::load(case_dir);
+        for (origin, rows) in [(Origin::Index, &rows), (Origin::Carve, &carved)] {
+            findings.extend(hash_revalidation_findings(
+                rows,
+                origin,
+                &read_outs,
+                &mut coverage,
+                &mut checks,
+            ));
+        }
     } else {
-        findings.extend(index_staleness_findings(&rows));
+        findings.extend(staleness_findings(&rows, Origin::Index));
+        findings.extend(staleness_findings(&carved, Origin::Carve));
     }
     findings.extend(timestamp_findings(&rows));
     findings.extend(container_stream_findings(&rows));
@@ -239,23 +368,23 @@ pub fn scan_case(case_dir: &Path, rehash: bool) -> Result<AnomalyScanResult, Str
     } else {
         String::new()
     } + &index_coverage.note();
+    let checked = rows.len() + carved.len();
     let detail = if !rehash {
         format!("stored index hashes only; pass --rehash for full revalidation{mtime_note}")
     } else {
         format!(
             "live re-hashing; coverage: {} of {} records rehashed, {} no stored hash, {} missing on disk, {} unreadable or unhashable{}",
-            rows.len()
-                - coverage.skipped_no_hash
-                - coverage.skipped_missing
-                - coverage.skipped_error,
-            rows.len(),
+            checked - coverage.skipped_no_hash - coverage.skipped_missing - coverage.skipped_error,
+            checked,
             coverage.skipped_no_hash,
             coverage.skipped_missing,
             coverage.skipped_error,
-            if coverage.limited() {
+            if !coverage.limited() {
+                ""
+            } else if carved.is_empty() {
                 "; coverage limitation: not every indexed file was revalidated"
             } else {
-                ""
+                "; coverage limitation: not every indexed or carved file was revalidated"
             },
         ) + &mtime_note
     };
@@ -398,14 +527,27 @@ impl Drop for ScanLock {
     }
 }
 
-/// Load the video index into an id-keyed map so batch paths pay one read of
-/// `db/videos.jsonl` instead of one per item.
+/// Load the video index and the carved files into an id-keyed map so batch
+/// paths pay one read of `db/videos.jsonl` instead of one per item. An id
+/// several carve runs reused names no one file and is left out.
 pub fn index_by_id(
     case_dir: &Path,
 ) -> Result<std::collections::HashMap<String, IndexedRow>, String> {
-    Ok(read_indexed_rows(case_dir)?
+    let mut carved = std::collections::HashMap::new();
+    for row in carved_rows(case_dir, &mut IndexCoverage::default()).unwrap_or_default() {
+        carved
+            .entry(row.id.clone())
+            .and_modify(|kept| *kept = None)
+            .or_insert(Some(row));
+    }
+    Ok(carved
         .into_iter()
-        .map(|row| (row.id.clone(), row))
+        .filter_map(|(id, row)| Some((id, row?)))
+        .chain(
+            read_indexed_rows(case_dir)?
+                .into_iter()
+                .map(|row| (row.id.clone(), row)),
+        )
         .collect())
 }
 
@@ -435,6 +577,8 @@ pub fn hash_mismatch_finding(
 #[derive(Debug, Clone)]
 pub struct HashCheck {
     pub id: String,
+    /// A carved file (`false`: an indexed video).
+    pub carved: bool,
     pub source_path: String,
     pub recorded: Option<String>,
     pub observed: Option<String>,
@@ -1068,12 +1212,17 @@ fn write_hash_verify_log(
     let run_id = json_escape(run_id);
     for check in checks {
         let line = format!(
-            "{{\"schema_version\":1,\"event\":\"hash-verify\",\"run_unix\":{run_unix},\"run_id\":\"{run_id}\",\"id\":\"{}\",\"source_path\":\"{}\",\"recorded_sha256\":{},\"observed_sha256\":{},\"status\":\"{}\"}}",
+            "{{\"schema_version\":1,\"event\":\"hash-verify\",\"run_unix\":{run_unix},\"run_id\":\"{run_id}\",\"id\":\"{}\",\"source_path\":\"{}\",\"recorded_sha256\":{},\"observed_sha256\":{},\"status\":\"{}\"{}}}",
             json_escape(&check.id),
             json_escape(&check.source_path),
             opt(&check.recorded),
             opt(&check.observed),
             check.status,
+            if check.carved {
+                ",\"origin\":\"carve\""
+            } else {
+                ""
+            },
         );
         audit::append_chained_jsonl(&log_path, &line)?;
     }
@@ -1089,8 +1238,35 @@ fn write_hash_verify_log(
     audit::append_chained_jsonl(&log_path, &summary)
 }
 
+/// Which record a row's stored facts come from.
+#[derive(Clone, Copy)]
+enum Origin {
+    Index,
+    Carve,
+}
+
+impl Origin {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Index => "indexed",
+            Self::Carve => "carved",
+        }
+    }
+
+    /// An index row records the file's own mtime. A carve entry records
+    /// when the finished file was logged: only a later mtime says it was
+    /// written again (FAT rounds mtimes up to 2 seconds).
+    fn mtime_drifted(self, live: u64, recorded: u64) -> bool {
+        match self {
+            Self::Index => live != recorded,
+            Self::Carve => live > recorded + 2,
+        }
+    }
+}
+
 fn hash_revalidation_findings(
     rows: &[IndexedRow],
+    origin: Origin,
     read_outs: &crate::read_out::ReadOuts,
     coverage: &mut RehashCoverage,
     checks: &mut Vec<HashCheck>,
@@ -1099,6 +1275,7 @@ fn hash_revalidation_findings(
     for row in rows {
         let mut check = HashCheck {
             id: row.id.clone(),
+            carved: matches!(origin, Origin::Carve),
             source_path: row.source_path.clone(),
             recorded: row.sha256.clone(),
             observed: None,
@@ -1151,7 +1328,7 @@ fn hash_revalidation_findings(
                 kind: "hash-revalidation-mismatch",
                 selector: row.id.clone(),
                 source_path: row.source_path.clone(),
-                detail: format!("indexed sha256 {indexed} != live sha256 {live}"),
+                detail: format!("{} sha256 {indexed} != live sha256 {live}", origin.word()),
             });
         }
     }
@@ -1163,7 +1340,8 @@ fn hash_revalidation_findings(
 /// live filesystem: a missing or drifted file means the stored sha256 may no
 /// longer describe the bytes on disk — reported as candidate staleness, never
 /// as a verified mismatch.
-fn index_staleness_findings(rows: &[IndexedRow]) -> Vec<Finding> {
+fn staleness_findings(rows: &[IndexedRow], origin: Origin) -> Vec<Finding> {
+    let word = origin.word();
     let mut out = Vec::new();
     for row in rows {
         let Some(indexed) = row.sha256.as_deref() else {
@@ -1177,7 +1355,11 @@ fn index_staleness_findings(rows: &[IndexedRow]) -> Vec<Finding> {
                 selector: row.id.clone(),
                 source_path: row.source_path.clone(),
                 detail: format!(
-                    "indexed sha256 {indexed} on record but the source file is no longer readable; stored hash is the last verified state (rerun with --rehash for full revalidation)"
+                    "{word} sha256 {indexed} on record but the {} is no longer readable; stored hash is the last verified state (rerun with --rehash for full revalidation)",
+                    match origin {
+                        Origin::Index => "source file",
+                        Origin::Carve => "carved file",
+                    }
                 ),
             });
             continue;
@@ -1187,7 +1369,7 @@ fn index_staleness_findings(rows: &[IndexedRow]) -> Vec<Finding> {
             && metadata.len() != indexed_size
         {
             drift.push(format!(
-                "size {} != indexed {}",
+                "size {} != {word} {}",
                 metadata.len(),
                 indexed_size
             ));
@@ -1195,10 +1377,10 @@ fn index_staleness_findings(rows: &[IndexedRow]) -> Vec<Finding> {
         if let Some(indexed_mtime) = row.modified_unix
             && let Ok(live_mtime) = metadata.modified()
             && let Ok(live) = live_mtime.duration_since(std::time::UNIX_EPOCH)
-            && live.as_secs() != indexed_mtime
+            && origin.mtime_drifted(live.as_secs(), indexed_mtime)
         {
             drift.push(format!(
-                "mtime {} != indexed {}",
+                "mtime {} != {word} {}",
                 live.as_secs(),
                 indexed_mtime
             ));
@@ -2061,8 +2243,13 @@ mod tests {
         let rows = read_indexed_rows(&dir).unwrap();
         let mut coverage = RehashCoverage::default();
         let mut checks = Vec::new();
-        let findings =
-            hash_revalidation_findings(&rows, &Default::default(), &mut coverage, &mut checks);
+        let findings = hash_revalidation_findings(
+            &rows,
+            Origin::Index,
+            &Default::default(),
+            &mut coverage,
+            &mut checks,
+        );
         assert!(findings.is_empty(), "{findings:?}");
         assert_eq!(checks[0].status, "match", "{checks:?}");
         assert_eq!(checks[0].observed.as_deref(), Some(sha.as_str()));
@@ -2100,30 +2287,38 @@ mod tests {
 
         // Recorded metadata still matches: stored hash is treated as current.
         assert!(
-            index_staleness_findings(&[row(Some(metadata.len()), Some(live_mtime), &media)])
-                .is_empty()
+            staleness_findings(
+                &[row(Some(metadata.len()), Some(live_mtime), &media)],
+                Origin::Index
+            )
+            .is_empty()
         );
 
         // Size drift means the stored hash may no longer describe the file.
-        let drifted =
-            index_staleness_findings(&[row(Some(metadata.len() + 1), Some(live_mtime), &media)]);
+        let drifted = staleness_findings(
+            &[row(Some(metadata.len() + 1), Some(live_mtime), &media)],
+            Origin::Index,
+        );
         assert_eq!(drifted.len(), 1);
         assert_eq!(drifted[0].kind, "index-record-stale");
         assert!(drifted[0].detail.contains("size"), "{drifted:?}");
 
         // A vanished source is reported from the record, not silently skipped.
-        let missing = index_staleness_findings(&[row(
-            Some(metadata.len()),
-            Some(live_mtime),
-            &dir.join("gone.mp4"),
-        )]);
+        let missing = staleness_findings(
+            &[row(
+                Some(metadata.len()),
+                Some(live_mtime),
+                &dir.join("gone.mp4"),
+            )],
+            Origin::Index,
+        );
         assert_eq!(missing.len(), 1);
         assert!(missing[0].detail.contains("no longer readable"));
 
         // Rows without a stored hash stay out of the staleness lane.
         let mut unhashed = row(Some(metadata.len()), Some(live_mtime), &media);
         unhashed.sha256 = None;
-        assert!(index_staleness_findings(&[unhashed]).is_empty());
+        assert!(staleness_findings(&[unhashed], Origin::Index).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2179,7 +2374,8 @@ mod tests {
             IndexCoverage {
                 unparseable_lines: 1,
                 rows_without_id: 1,
-                stale_rows: 1
+                stale_rows: 1,
+                ..Default::default()
             }
         );
         assert!(
@@ -2199,5 +2395,123 @@ mod tests {
         assert_eq!(marker["coverage_limited"], true);
         assert!(marker["detail"].as_str().unwrap().contains("stale record"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A carved file is held to the hash its carve entry recorded, by the
+    /// same checks and under the same findings as an indexed video.
+    #[test]
+    fn a_changed_carved_file_is_reported_like_an_indexed_one() {
+        let dir = std::env::temp_dir().join(format!("frametrace-carved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let carved = dir.join("artifacts/carved");
+        std::fs::create_dir_all(&carved).unwrap();
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        let log = carved.join("carve-log.jsonl");
+        for id in ["carve_1", "carve_2", "carve_3", "carve_4"] {
+            let file = carved.join(format!("{id}.mp4"));
+            std::fs::write(&file, id).unwrap();
+            let entry = serde_json::json!({
+                "schema_version": 3, "event": "carve-file", "id": id, "output_path": file,
+                "size_bytes": id.len(), "sha256": audit::digest_file(&file).unwrap(),
+                "carved_unix": now_unix().unwrap(),
+            });
+            audit::append_chained_jsonl(&log, &entry.to_string()).unwrap();
+        }
+        audit::append_chained_jsonl(&log, r#"{"event":"carve-resume","run_id":"1"}"#).unwrap();
+        let flagged = |rehash| {
+            let scan = scan_case(&dir, rehash).unwrap();
+            let mut found: Vec<_> = scan
+                .findings
+                .iter()
+                .map(|f| (f.selector.clone(), f.kind))
+                .collect();
+            found.sort();
+            let checks: Vec<_> = scan
+                .checks
+                .iter()
+                .map(|c| (c.id.clone(), c.status))
+                .collect();
+            (found, checks)
+        };
+        let before = std::fs::read(&log).unwrap();
+        assert_eq!(flagged(false).0, []);
+        let (found, checks) = flagged(true);
+        assert_eq!(found, []);
+        assert_eq!(checks.len(), 4);
+        assert!(checks.iter().all(|(_, s)| *s == "match"), "{checks:?}");
+
+        // Another size; the same size, written later; gone.
+        std::fs::write(carved.join("carve_1.mp4"), b"another recording").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::write(carved.join("carve_2.mp4"), b"CARVE_2").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(carved.join("carve_2.mp4"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        std::fs::remove_file(carved.join("carve_3.mp4")).unwrap();
+        let stale = |id: &str| (id.to_string(), "index-record-stale");
+        assert_eq!(
+            flagged(false).0,
+            [stale("carve_1"), stale("carve_2"), stale("carve_3")]
+        );
+        let (found, checks) = flagged(true);
+        let differs = |id: &str| (id.to_string(), "hash-revalidation-mismatch");
+        assert_eq!(found, [differs("carve_1"), differs("carve_2")]);
+        let statuses: Vec<_> = checks.iter().map(|(_, status)| *status).collect();
+        assert_eq!(statuses, ["mismatch", "mismatch", "missing", "match"]);
+        let summary = latest_hash_verify_summary(&dir).unwrap();
+        assert_eq!((summary.matched, summary.mismatched), (1, 2));
+        let mut run = latest_hash_verify_run(&dir).unwrap().1;
+        assert_eq!(carved_not_in_run(&dir, &run), None);
+        run.pop();
+        let note = carved_not_in_run(&dir, &run).unwrap();
+        assert!(note.starts_with("카빙한 파일 1개 확인 안 함"), "{note}");
+
+        let validated = crate::validation::validate_artifact(
+            &dir,
+            "carve_1",
+            &crate::validation::ValidationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(validated.anomaly_flags, ["hash-revalidation-mismatch"]);
+        assert_eq!(
+            std::fs::read(&log).unwrap(),
+            before,
+            "the carve log changed"
+        );
+
+        // An entry that cannot be relied on is counted, never passed over.
+        let torn = [before.as_slice(), b"{\"event\":\"carve-file\""].concat();
+        std::fs::write(&log, torn).unwrap();
+        let index = scan_case(&dir, true).unwrap().index;
+        assert!(index.limited());
+        assert_eq!(index.unusable_carve_entries, 6, "a broken chain");
+        std::fs::write(&log, &before).unwrap();
+
+        // Moved or copied, the case no longer owns the recorded places.
+        let moved = dir.with_extension("moved");
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::rename(&dir, &moved).unwrap();
+        for original_is_back in [false, true] {
+            if original_is_back {
+                std::fs::create_dir_all(&carved).unwrap();
+                std::fs::write(carved.join("carve_4.mp4"), b"another case's").unwrap();
+            }
+            for rehash in [false, true] {
+                let scan = scan_case(&moved, rehash).unwrap();
+                assert!(scan.findings.is_empty(), "{:?}", scan.findings);
+                assert!(scan.checks.is_empty(), "{:?}", scan.checks);
+                assert_eq!(scan.index.moved_carved, 4);
+                assert!(scan.index.note().contains("케이스가 옮겨짐"));
+            }
+            assert!(index_by_id(&moved).unwrap().is_empty());
+            let run = latest_hash_verify_run(&moved).unwrap().1;
+            let note = carved_not_in_run(&moved, &run).unwrap();
+            assert_eq!(note, "카빙한 파일 4개 확인 안 함(케이스가 옮겨짐)");
+        }
+        std::fs::remove_dir_all(&moved).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

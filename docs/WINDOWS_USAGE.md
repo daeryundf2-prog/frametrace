@@ -299,7 +299,7 @@ Generate the current HTML report:
 .\target\release\frametrace.exe make-report C:\Cases\case-001
 ```
 
-By default `make-report` trusts the SHA-256 hashes stored in the index and only flags index records whose files went missing or whose size/mtime drifted (`index-record-stale` candidate findings). Pass `--rehash` to re-hash every indexed file for full revalidation:
+By default `make-report` trusts the SHA-256 hashes stored in the index and only flags index records whose files went missing or whose size/mtime drifted (`index-record-stale` candidate findings); files carved in this case folder are held to their carve log entry the same way (not in a moved or copied case). Pass `--rehash` to re-hash every indexed and carved file for full revalidation:
 
 ```powershell
 .\target\release\frametrace.exe make-report C:\Cases\case-001 --rehash
