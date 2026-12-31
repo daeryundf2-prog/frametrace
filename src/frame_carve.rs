@@ -314,8 +314,8 @@ impl FootageScanner {
     }
 }
 
-/// Non-picture units (parameter sets, SEI) a run may begin with before
-/// its first picture: an in-band SPS/PPS pair precedes each key frame.
+/// Non-picture units allowed before the first picture. A validated HEVC
+/// VPS/SPS/PPS sequence counts as one, leaving room for prefix SEIs.
 const LEAD_UNITS: usize = 4;
 
 /// Follows AVI-chunk and AVCC-NAL chains (one tracker per codec
@@ -393,11 +393,26 @@ impl FrameScanner {
             .min(self.end())
     }
 
-    /// Whether the units from `at` reach a strictly checked picture start
-    /// within LEAD_UNITS (`None`: more bytes are needed to tell).
-    fn leads_to_picture(&self, check: &dyn UnitCheck, mut at: u64, eof: bool) -> Option<bool> {
+    /// `at` follows the first non-picture unit at `start`. Require a
+    /// strictly checked picture start (`None`: more bytes needed).
+    fn leads_to_picture(
+        &self,
+        check: &dyn UnitCheck,
+        start: u64,
+        mut at: u64,
+        eof: bool,
+    ) -> Option<bool> {
         let peek = check.peek();
-        for _ in 0..LEAD_UNITS {
+        for i in 0..LEAD_UNITS + 2 {
+            // Only look past the usual limit for a complete parameter-set
+            // sequence, not arbitrary chains of plausible non-picture NALs.
+            if i == LEAD_UNITS
+                && !(check.hevc()
+                    && inband_config(&self.buffer[(start - self.base) as usize..])
+                        .is_some_and(|config| config.hevc))
+            {
+                return Some(false);
+            }
             if at + peek as u64 > self.end() {
                 return if eof { Some(false) } else { None };
             }
@@ -555,7 +570,7 @@ impl FrameScanner {
                                         started = Some((pos, len, video));
                                         break;
                                     }
-                                    match self.leads_to_picture(check.as_ref(), next, eof) {
+                                    match self.leads_to_picture(check.as_ref(), pos, next, eof) {
                                         Some(true) => {
                                             started = Some((pos, len, video));
                                             break;
@@ -725,6 +740,30 @@ mod tests {
             data.extend([0x55; 24]);
         }
         data
+    }
+
+    #[test]
+    fn hevc_metadata_before_the_first_picture_keeps_the_parameter_sets() {
+        let mut bytes = hevc_run(0);
+        let sets = bytes.len();
+        // Content light level, mastering display, user data: three prefix SEIs.
+        for (kind, len) in [(144, 4), (137, 24), (5, 64)] {
+            bytes.extend([0, 0, 0, len + 5, 0x4E, 1, kind, len]);
+            bytes.extend(std::iter::repeat_n(0x55, len as usize));
+            bytes.push(0x80);
+        }
+        bytes.extend_from_slice(&hevc_run(45)[sets..]);
+        for chunk in [17, bytes.len()] {
+            let mut scanner = FootageScanner::new(None, 0);
+            for part in bytes.chunks(chunk) {
+                scanner.feed(part);
+            }
+            let runs = scanner.finish();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].start, 0, "the rebuilt stream needs the VPS");
+            assert_eq!(runs[0].end, bytes.len() as u64);
+            assert_eq!(runs[0].video_frames, 45);
+        }
     }
 
     #[test]

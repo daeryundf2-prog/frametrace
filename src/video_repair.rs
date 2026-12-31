@@ -832,7 +832,7 @@ fn child(data: &[u8], parent: (usize, usize), kind: &[u8; 4]) -> Option<(usize, 
 /// The video codec configuration of a moov.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct VideoConfig {
-    hevc: bool,
+    pub(crate) hevc: bool,
     length_size: usize,
     /// Parameter-set NAL units (SPS/PPS, VPS) in decoding order.
     parameter_sets: Vec<Vec<u8>>,
