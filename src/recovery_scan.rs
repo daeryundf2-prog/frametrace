@@ -1017,7 +1017,7 @@ fn add_region_candidates(
             card_path: region.owner(run.start).map(str::to_string),
             name: name.clone(),
             extension: extension.to_string(),
-            signature: Some(run.kind.signature().to_string()),
+            signature: Some(run.signature().to_string()),
             size_bytes: size,
             size_exact: true,
             image_offset: Some(image_offset),
@@ -3335,7 +3335,7 @@ pub(crate) type CopyRuns<'a> =
 pub(crate) fn frame_kind(candidate: &RecoveryCandidate) -> Option<crate::frame_carve::RunKind> {
     match candidate.signature.as_deref() {
         Some("avi-frames") => Some(crate::frame_carve::RunKind::AviChunks),
-        Some("h264-frames") => Some(crate::frame_carve::RunKind::AvccNals),
+        Some("h264-frames" | "h265-frames") => Some(crate::frame_carve::RunKind::AvccNals),
         _ => None,
     }
 }

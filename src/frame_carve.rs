@@ -37,15 +37,6 @@ pub enum RunKind {
     AvccNals,
 }
 
-impl RunKind {
-    pub fn signature(self) -> &'static str {
-        match self {
-            RunKind::AviChunks => "avi-frames",
-            RunKind::AvccNals => "h264-frames",
-        }
-    }
-}
-
 /// A chain of frames found in the stream: `[start, end)` stream offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameRun {

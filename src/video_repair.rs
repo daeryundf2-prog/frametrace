@@ -226,7 +226,11 @@ pub(crate) fn rebuild_frames(
                 target,
                 false,
             )?;
-            report.method = "h264-frames-rebuild";
+            report.method = if report.codec.as_deref() == Some("hevc") {
+                "h265-frames-rebuild"
+            } else {
+                "h264-frames-rebuild"
+            };
             report.notes.insert(
                 0,
                 "헤더(ftyp·moov) 없이 남은 H.264/H.265 프레임을 다시 묶었습니다".to_string(),

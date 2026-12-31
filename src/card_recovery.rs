@@ -686,6 +686,49 @@ mod tests {
         let _ = fs::remove_dir_all(case);
     }
 
+    #[test]
+    #[ignore = "requires FRAMETRACE_IT=1 and ffmpeg with libx265 / ffprobe"]
+    fn headerless_hevc_keeps_its_codec_in_candidates_and_repair_log() {
+        use crate::fatfs::tests::Fat32Builder;
+        assert_eq!(std::env::var("FRAMETRACE_IT").as_deref(), Ok("1"));
+        let case = new_case("hevc");
+        let source = case.join("source.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=s=160x120:r=15:d=3")
+            .args(["-c:v", "libx265", "-x265-params"])
+            .arg("repeat-headers=1:pools=none:frame-threads=1:log-level=error")
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let data = fs::read(source).unwrap();
+        let at = data.windows(4).position(|b| b == b"mdat").unwrap();
+        let size = u32::from_be_bytes(data[at - 4..at].try_into().unwrap()) as usize;
+        let nals = &data[at + 4..at - 4 + size];
+        let mut fat = Fat32Builder::new(1, 66_000);
+        let folder = fat.mkdir(2, "DCIM").0;
+        let lost = fat.add_file(folder, "REC001.MP4", nals);
+        fat.delete(&lost, false);
+        fat.clear_dir(folder);
+        let done = run_on(&case, &fat.build()).unwrap();
+        let rows = crate::recovery_scan::latest_candidates(&case);
+        let row = rows.iter().find(|row| row.grade == "frames").unwrap();
+        let preview = case.join(&row.preview_path);
+        let lane =
+            crate::audit::read_lane_rows(&case.join("evidence/logs/tsk-audit.jsonl")).unwrap();
+        let repair = &lane
+            .usable()
+            .find(|r| r.value["event"] == "repair-video")
+            .unwrap_or_else(|| panic!("{:?}", done.scan.warnings))
+            .value;
+        assert!(fs::read(preview.with_extension("raw")).unwrap() == nals);
+        assert_eq!(row.signature.as_deref(), Some("h265-frames"));
+        assert_eq!(repair["method"], "h265-frames-rebuild");
+        assert_eq!(repair["codec"], "hevc");
+        fs::remove_dir_all(case).unwrap();
+    }
+
     /// A complete MP4 box chain around `len` bytes of footage.
     fn boxed_mp4(seed: u32, len: usize) -> Vec<u8> {
         let mut mp4 = b"\0\0\0\x18ftypisom\0\0\x02\0isommp42".to_vec();
