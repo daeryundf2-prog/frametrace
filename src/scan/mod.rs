@@ -21,6 +21,7 @@ mod json_line;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use candidates::observed_file;
 use candidates::*;
 pub(crate) use index_merge::source_key;
 use index_merge::*;
@@ -91,6 +92,7 @@ pub fn scan_folder(
     let mut processed_files = 0u64;
     let mut total_bytes = 0u64;
     let mut warnings = collection.warnings;
+    let mut read_again = 0usize;
     let mut lossy_display_owner: HashMap<String, String> = HashMap::new();
     if checkpoint.reset_stale() {
         warnings.push(
@@ -154,25 +156,33 @@ pub fn scan_folder(
                 }
             }
         }
+        // Before any byte is read, so a file replaced while it is read does
+        // not match what the checkpoint says of it.
+        let observed = observed_file(&path);
+        let still_describes = |saved: &CheckpointRecord| {
+            saved.describes(observed.as_deref())
+                && same_file_state(&saved.record, metadata.len(), modified_unix, modified_nanos)
+        };
         // A merge may have claimed the checkpoint's provisional id. Allocate
         // in scan order from the live registry. If the path itself was
         // indexed in the meantime, use the normal replacement checks below.
-        if let Some(mut existing) = resumed_records.remove(&source_key)
-            && same_file_state(&existing, metadata.len(), modified_unix, modified_nanos)
-            && existing_index.get(&source_key).is_none_or(|line| {
-                line.id == existing.id
-                    && line.record.size_bytes == existing.size_bytes
-                    && line.record.sha256 == existing.sha256
-            })
-        {
-            existing.id = id_registry.id_for(&path);
-            resumed_from_checkpoint += 1;
-            records.push(existing);
-            continue;
+        if let Some(saved) = resumed_records.remove(&source_key) {
+            if !still_describes(&saved) {
+                read_again += 1;
+            } else if existing_index.get(&source_key).is_none_or(|line| {
+                line.id == saved.record.id && same_observation(&line.record, &saved.record)
+            }) {
+                let mut existing = saved.record;
+                existing.id = id_registry.id_for(&path);
+                resumed_from_checkpoint += 1;
+                records.push(existing);
+                continue;
+            }
         }
-        let salvaged = salvaged_records.get(&source_key).filter(|record| {
-            same_file_state(record, metadata.len(), modified_unix, modified_nanos)
-        });
+        let salvaged = salvaged_records
+            .get(&source_key)
+            .filter(|saved| still_describes(saved))
+            .map(|saved| &saved.record);
         // E2: a record marked stale (e.g. its drive was unplugged during an
         // earlier rescan) still donates its facts once the file is back
         // with the same size+mtime — the stale marker says "was absent",
@@ -309,8 +319,13 @@ pub fn scan_folder(
         // Checkpoint BEFORE the record goes into the in-memory list: a
         // crash after this line replays the record, a crash before it
         // simply reprocesses the file.
-        checkpoint.append_line(&record.to_json())?;
+        checkpoint.append_line(&CheckpointRecord::line(&record, observed.as_deref())?)?;
         records.push(record);
+    }
+    if read_again > 0 {
+        warnings.push(format!(
+            "{read_again} file(s) of the interrupted scan were read again: changed since, or recorded by a version that did not keep enough to tell"
+        ));
     }
 
     let result = ScanResult {

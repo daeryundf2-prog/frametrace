@@ -930,7 +930,11 @@ fn leave_checkpoint(
     )
     .unwrap();
     for line in record_lines {
-        checkpoint.append_line(line).unwrap();
+        let record: VideoRecord = serde_json::from_str(line).unwrap();
+        let observed = super::observed_file(&record.source_path);
+        checkpoint
+            .append_line(&super::CheckpointRecord::line(&record, observed.as_deref()).unwrap())
+            .unwrap();
     }
     // Drop without finish: the interrupted run's state stays on disk.
 }
@@ -1704,4 +1708,72 @@ fn interrupted_replacement_keeps_history_and_marks_on_resume_or_rescan() {
         assert!(!case.join("db/scan-progress.jsonl").exists());
         fs::remove_dir_all(case.parent().unwrap()).unwrap();
     }
+}
+
+/// The path of an interrupted scan can hold another recording when it is
+/// resumed, down to the same size and mtime.
+#[test]
+fn resume_reads_a_replaced_file_again() {
+    let at = |path: &Path, bytes: &[u8], secs| {
+        fs::write(path, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    };
+    let interrupt = |case: &Path, scan: &dyn Fn() -> Result<ScanResult, String>| {
+        let blocked = case.join("db/scan_runs");
+        fs::write(&blocked, b"blocked").unwrap();
+        assert!(scan().unwrap_err().contains("scan run snapshot"));
+        fs::remove_file(blocked).unwrap();
+    };
+    for hash_files in [true, false] {
+        let (case, source) = incremental_fixture("resume-replaced");
+        let (path, kept) = (source.join("a.mp4"), source.join("b.mp4"));
+        let options = ScanOptions {
+            hash_files,
+            use_ffprobe: false,
+            ..Default::default()
+        };
+        let scan = || super::scan_folder(&case, &source, &options, ResumeMode::Auto, None);
+        at(&path, b"blue", 100);
+        at(&kept, b"kept", 100);
+        interrupt(&case, &scan);
+        // Moved into place, which leaves the bytes and times of the other
+        // file as they are on every platform.
+        let other = source.join("red.tmp");
+        at(&other, b"red!", 100);
+        fs::rename(&other, &path).unwrap();
+        let result = scan().unwrap();
+        assert_eq!(result.resumed_from_checkpoint, 1, "only the untouched file");
+        assert!(result.warnings.iter().any(|w| w.contains("read again")));
+        if hash_files {
+            assert_eq!(
+                result.records[0].sha256.as_deref(),
+                Some(crate::sha256::digest_bytes(b"red!").as_str())
+            );
+        }
+        fs::remove_dir_all(case.parent().unwrap()).unwrap();
+    }
+
+    // Unhashed, with another recording of the path indexed in between.
+    let (case, source) = incremental_fixture("resume-other-indexed");
+    let path = source.join("a.mp4");
+    let options = ScanOptions {
+        use_ffprobe: false,
+        ..Default::default()
+    };
+    let scan = || super::scan_folder(&case, &source, &options, ResumeMode::Auto, None);
+    at(&path, b"blue", 101);
+    interrupt(&case, &scan);
+    let line = fs::read_to_string(case.join("db/scan-progress.jsonl")).unwrap();
+    let mut other: VideoRecord = serde_json::from_str(line.lines().last().unwrap()).unwrap();
+    other.modified_unix = Some(100);
+    fs::write(case.join("db/videos.jsonl"), other.to_json()).unwrap();
+    let result = scan().unwrap();
+    assert_eq!(result.resumed_from_checkpoint, 0);
+    assert_ne!(result.records[0].id, other.id, "its marks stay with it");
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
 }
