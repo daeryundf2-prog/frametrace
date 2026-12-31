@@ -1588,6 +1588,7 @@ fn native_note(
     layout: &crate::fatfs::Layout,
     grade: &str,
     header: Option<bool>,
+    missing_start: bool,
     sniffed: Option<&str>,
     kind: crate::fatfs::FsKind,
 ) -> String {
@@ -1636,14 +1637,18 @@ fn native_note(
         )),
         None => {}
     }
-    if header == Some(false) {
+    if missing_start {
+        notes.push("첫 클러스터가 없어 원래 파일의 헤더를 확인할 수 없습니다".to_string());
+    } else if header == Some(false) {
         notes.push("첫 단위가 확장자의 컨테이너 시그니처와 맞지 않습니다".to_string());
     }
     if let Some(ext) = sniffed {
-        notes.push(format!(
-            "확장자가 없지만 첫 부분이 {} 영상 구조입니다 (녹화 중 임시 파일일 수 있음)",
-            ext.to_uppercase()
-        ));
+        let ext = ext.to_uppercase();
+        notes.push(if missing_start {
+            format!("남은 부분에서 {ext} 영상 구조가 보입니다")
+        } else {
+            format!("확장자가 없지만 첫 부분이 {ext} 영상 구조입니다 (녹화 중 임시 파일일 수 있음)")
+        });
     }
     if let Some(valid) = entry.valid_data_length
         && valid < entry.size
@@ -1770,7 +1775,14 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             "overwritten" => summary.overwritten += 1,
             _ => summary.unknown += 1,
         }
-        let header = if layout.head.is_empty() {
+        // The first surviving run may start in the middle of an exFAT file.
+        // Keep sniffed footage, but don't test it as the original header.
+        let image_offset = volume.cluster_offset(layout.first_cluster);
+        let missing_start = layout
+            .runs
+            .first()
+            .is_some_and(|run| Some(run.0) != image_offset);
+        let header = if layout.head.is_empty() || missing_start {
             None
         } else if video {
             header_matches(&extension, &layout.head)
@@ -1809,9 +1821,9 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             ),
             None => (extension, entry_preview_path(&key, &card_path)),
         };
-        let note = native_note(entry, &layout, grade, header, sniffed, kind);
+        let note = native_note(entry, &layout, grade, header, missing_start, sniffed, kind);
         let byte_runs = layout.runs;
-        if let Some((start, _)) = byte_runs.first() {
+        if !missing_start && let Some((start, _)) = byte_runs.first() {
             entry_by_first.insert((start - base) / SECTOR, candidates.len());
         }
         if layout.exact {
@@ -1821,8 +1833,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             }));
         }
         // A place the zeroed cluster word leaves open is not lined up.
-        let place = volume
-            .cluster_offset(layout.first_cluster)
+        let place = image_offset
             .filter(|_| match layout.alias {
                 None | Some((_, 1)) => true,
                 Some((_, matched)) => matched == 0 && keeps_high_word,
@@ -1853,7 +1864,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             signature: None,
             size_bytes: entry.size,
             size_exact: true,
-            image_offset: volume.cluster_offset(layout.first_cluster),
+            image_offset,
             stream_offset: None,
             total_units: layout.total_units,
             overwritten_units: layout.overwritten_units,
