@@ -33,6 +33,8 @@ impl Default for ProxyOptions {
 pub struct ThumbnailOptions {
     pub output_path: Option<PathBuf>,
     pub time_seconds: f64,
+    /// Playback clock as in export-video; otherwise seconds from file start.
+    pub playback_time: bool,
     /// Timeout in seconds for the ffmpeg run (None = hard default above).
     pub timeout_secs: Option<u64>,
 }
@@ -42,6 +44,7 @@ impl Default for ThumbnailOptions {
         Self {
             output_path: None,
             time_seconds: 0.0,
+            playback_time: false,
             timeout_secs: None,
         }
     }
@@ -171,7 +174,7 @@ pub fn generate_proxy(
         "artifacts/proxies/proxy-log.jsonl",
         &artifact,
         &args,
-        Some(&codecs),
+        &codecs.audit_fields(),
         &ffmpeg_version,
         Some(&input_sha),
     )?;
@@ -225,6 +228,20 @@ pub fn generate_thumbnail(
     crate::video_export::media_path(&source_path)?;
     let indexed = audit::indexed_source_hash(case_dir, selector, &source_path);
     let input_sha = crate::video_export::thumbnail_input_hash(&source_path, indexed.as_deref())?;
+    let (basis, relative, seek) = if options.playback_time {
+        let offset = crate::video_export::thumbnail_offset(&source_path, options.time_seconds)?;
+        (
+            "playback",
+            offset,
+            crate::video_export::picture_seek(offset),
+        )
+    } else {
+        (
+            "relative",
+            options.time_seconds,
+            format!("{:.3}", options.time_seconds),
+        )
+    };
     let created_unix = now_unix()?;
     let ffmpeg = resolve_tool_binary("ffmpeg", &["ffmpeg"])
         .map_err(|err| format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)"))?;
@@ -248,7 +265,7 @@ pub fn generate_thumbnail(
     };
     ensure_parent(&output_path)?;
 
-    let args = thumbnail_ffmpeg_args(&source_path, &output_path, options);
+    let args = thumbnail_ffmpeg_args(&source_path, &output_path, seek);
     // Fix round 12 L2: asked before running, from the resolved path.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let mut command = Command::new(&ffmpeg);
@@ -297,7 +314,10 @@ pub fn generate_thumbnail(
         "artifacts/thumbnails/thumbnail-log.jsonl",
         &artifact,
         &args,
-        None,
+        &format!(
+            ",\"time_basis\":\"{basis}\",\"requested_seconds\":{:?},\"relative_seconds\":{relative:?}",
+            options.time_seconds
+        ),
         &ffmpeg_version,
         Some(&input_sha),
     )
@@ -757,18 +777,14 @@ fn proxy_ffmpeg_args(
     args
 }
 
-fn thumbnail_ffmpeg_args(
-    source_path: &Path,
-    output_path: &Path,
-    options: &ThumbnailOptions,
-) -> Vec<String> {
+fn thumbnail_ffmpeg_args(source_path: &Path, output_path: &Path, seek: String) -> Vec<String> {
     vec![
         // Output path was exclusively claimed by unique_path's O_EXCL
         // reservation; -y overwrites our own placeholder by design.
         "-y".to_string(),
         "-hide_banner".to_string(),
         "-ss".to_string(),
-        format!("{:.3}", options.time_seconds),
+        seek,
         "-i".to_string(),
         audit::path_string(source_path),
         "-map".to_string(),
@@ -797,7 +813,7 @@ fn append_artifact_log(
     relative_log: &str,
     artifact: &DerivedArtifact,
     command_args: &[String],
-    codecs: Option<&crate::ffmpeg_encoders::CodecChoice>,
+    audit_fields: &str,
     ffmpeg_version: &str,
     measured: Option<&str>,
 ) -> Result<(), String> {
@@ -829,9 +845,7 @@ fn append_artifact_log(
         json_escape(&output_sha256),
         json_escape(ffmpeg_version),
         audit::json_string_array(command_args),
-        codecs
-            .map(|codecs| codecs.audit_fields())
-            .unwrap_or_default()
+        audit_fields
     );
     audit::append_chained_jsonl(&path, &line)
 }
@@ -863,7 +877,7 @@ mod tests {
             "artifacts/proxies/proxy-log.jsonl",
             &artifact,
             &["-i".to_string()],
-            None,
+            "",
             "ffmpeg version OLD-BUILD-before-install",
             None,
         )
@@ -1039,11 +1053,8 @@ mod tests {
         assert!(proxy_args.contains(&"libx264".to_string()));
         assert_eq!(proxy_args.last().map(String::as_str), Some("proxy.mp4"));
 
-        let thumb_args = thumbnail_ffmpeg_args(
-            Path::new("in.mp4"),
-            Path::new("thumb.jpg"),
-            &ThumbnailOptions::default(),
-        );
+        let thumb_args =
+            thumbnail_ffmpeg_args(Path::new("in.mp4"), Path::new("thumb.jpg"), "0.000".into());
         assert!(thumb_args.contains(&"-frames:v".to_string()));
         assert_eq!(thumb_args.last().map(String::as_str), Some("thumb.jpg"));
     }
@@ -1142,7 +1153,7 @@ fn redo_proxy_bytes() {
             "artifacts/proxies/proxy-log.jsonl",
             &artifact,
             &[],
-            None,
+            "",
             "synthetic",
             Some(&sha),
         )

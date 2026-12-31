@@ -305,8 +305,12 @@ pub enum Commands {
     MakeThumbnail {
         case_dir: PathBuf,
         selector: String,
+        /// Playback seconds, on the same clock as export-video --start
         #[arg(long)]
         time: Option<f64>,
+        /// Seconds from the beginning of the file (legacy --time)
+        #[arg(long, conflicts_with = "time")]
+        relative_time: Option<f64>,
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -1029,10 +1033,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             case_dir,
             selector,
             time,
+            relative_time,
             output,
         } => {
             let options = ThumbnailOptions {
-                time_seconds: time.unwrap_or(0.0),
+                time_seconds: time.or(relative_time).unwrap_or(0.0),
+                playback_time: time.is_some(),
                 output_path: output,
                 timeout_secs: None,
             };

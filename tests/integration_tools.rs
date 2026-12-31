@@ -340,6 +340,97 @@ fn thumbnail_tracks_match_export() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn thumbnail_time_matches_clip_with_positive_pts() {
+    if !integration_enabled() {
+        return;
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let dir = unique_dir("thumb-pts");
+    std::fs::create_dir(&dir).unwrap();
+    let video = dir.join("clip.mp4");
+    assert!(
+        Command::new(ffmpeg_binary().unwrap())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=160x120:r=5:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:s=160x120:r=5:d=2",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0,setpts=PTS+1/TB",
+                "-c:v",
+                "libx264",
+                "-fps_mode",
+                "passthrough"
+            ])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let case = thumbnail_case("thumb-clock", &video, true);
+    let c = case.to_str().unwrap();
+    let clip = case.join("artifacts/clips/out.mp4");
+    run_binary(
+        exe,
+        &[
+            "export-video",
+            c,
+            "vid_000001",
+            "--format",
+            "mp4",
+            "--start",
+            "2",
+            "--duration",
+            "0.2",
+            "--output",
+            clip.to_str().unwrap(),
+        ],
+    );
+    let photo = |name: &str, args: &[&str]| {
+        let out = case.join("artifacts/thumbnails").join(name);
+        let mut cmd = vec![
+            "make-thumbnail",
+            c,
+            "vid_000001",
+            "--output",
+            out.to_str().unwrap(),
+        ];
+        cmd.extend_from_slice(args);
+        run_binary(exe, &cmd);
+        pixel(&out)
+    };
+    let frame = photo("player.jpg", &["--time", "2"]);
+    let first = pixel(&clip);
+    println!("positive PTS: JPEG {frame:?} clip {first:?}");
+    assert!(first[0] > 240 && frame[0] > 240);
+    assert!(photo("relative.jpg", &["--relative-time", "2"])[2] > 240);
+    assert!(photo("default.jpg", &[])[0] > 240);
+    let log = case.join("artifacts/thumbnails/thumbnail-log.jsonl");
+    let selection = case.join("selection.json");
+    std::fs::write(&selection, r#"{"items":[{"selector":"vid_000001","kind":"video","action":"thumbnail","time_seconds":2}]}"#).unwrap();
+    run_binary(exe, &["export-batch", c, selection.to_str().unwrap()]);
+    let rows: Vec<serde_json::Value> = read_file(&log)
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows[0]["time_basis"], "playback");
+    assert_eq!(rows[0]["requested_seconds"], 2.0);
+    assert_eq!(rows[0]["relative_seconds"], 1.0);
+    assert_eq!(rows[1]["time_basis"], "relative");
+    assert_eq!(rows[3]["time_basis"], "relative");
+    assert!(pixel(Path::new(rows[3]["output_path"].as_str().unwrap()))[2] > 240);
+    std::fs::remove_dir_all(case).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn export_case(name: &str) -> (PathBuf, PathBuf) {
     let case = unique_dir(name);
     run_binary(
