@@ -1384,6 +1384,49 @@ mod tests {
     }
 
     #[test]
+    fn legacy_windows_path_conflicts_survive_merge_and_scan() {
+        for (plain, extended) in [
+            (r"C:\영상\a.mp4", r"\\?\C:\영상\a.mp4"),
+            (r"\\host\share\a.mp4", r"\\?\UNC\host\share\a.mp4"),
+        ] {
+            let a = row("vid_000001", &json_escape(plain), 3, Some("aa"));
+            let b = row("vid_000002", &json_escape(extended), 3, Some("bb"));
+            let target = temp_case("legacy-t", Some(&a));
+            let source = temp_case("legacy-s", Some(&b));
+            annotate(&source, "vid_000002", "important", Some("b"), None, &[]);
+            let result = merge_cases(&target, std::slice::from_ref(&source)).unwrap();
+            assert_eq!(result.merged_records, 0);
+            assert!(result.sources[0].not_merged[0].differs());
+            assert_eq!(jsonl_ids(&target)[0]["source_path"], plain);
+            assert!(
+                crate::case_db::load_review_marks(&target)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let empty = target.join("empty");
+            fs::create_dir(&empty).unwrap();
+            let scan = || {
+                crate::scan::scan_folder(
+                    &target,
+                    &empty,
+                    &Default::default(),
+                    crate::checkpoint::ResumeMode::Auto,
+                    None,
+                )
+            };
+            scan().unwrap();
+            assert_eq!(jsonl_ids(&target).len(), 1);
+            let index = target.join("db/videos.jsonl");
+            fs::write(&index, format!("{a}{b}")).unwrap();
+            assert!(scan().unwrap_err().contains("vid_000002"));
+            assert_eq!(fs::read_to_string(index).unwrap(), format!("{a}{b}"));
+            fs::remove_dir_all(source).unwrap();
+            fs::remove_dir_all(target).unwrap();
+        }
+    }
+
+    #[test]
     fn chained_merge_rebuilds_duplicate_links_in_destination() {
         let first = temp_case("chain-a", Some(&row("vid_000001", "/a.mp4", 3, Some("aa"))));
         let copy = temp_case("chain-b", Some(&row("vid_000001", "/b.mp4", 3, Some("aa"))));
