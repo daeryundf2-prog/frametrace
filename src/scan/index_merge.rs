@@ -124,6 +124,23 @@ pub(super) fn clone_or(value: &str, fallback: &str) -> String {
     }
 }
 
+/// Whether two records of one path describe the same bytes, as far as both
+/// tell: by hash, or by size and mtime when neither was hashed. Old indexes
+/// lack the nanoseconds.
+pub(super) fn same_observation(a: &VideoRecord, b: &VideoRecord) -> bool {
+    a.size_bytes == b.size_bytes
+        && match (&a.sha256, &b.sha256) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => {
+                a.modified_unix == b.modified_unix
+                    && (a.modified_nanos == b.modified_nanos
+                        || a.modified_nanos.is_none()
+                        || b.modified_nanos.is_none())
+            }
+            _ => false,
+        }
+}
+
 pub(super) fn load_existing_video_ids(case_dir: &Path) -> Result<IdRegistry, String> {
     let existing = load_existing_record_lines(case_dir)?;
     let mut ids_by_source = HashMap::new();
@@ -147,11 +164,25 @@ pub(super) fn load_existing_video_ids(case_dir: &Path) -> Result<IdRegistry, Str
     }
 
     let mut stored = None;
-    for record in existing {
+    let mut live: HashMap<String, &VideoRecord> = HashMap::new();
+    for record in &existing {
         if let Some(number) = record.id.strip_prefix("vid_").and_then(parse_usize) {
             max_number = max_number.max(number);
         }
         let key = record.key();
+        // One id under two spellings of a path converges to one row, which
+        // must not drop another recording.
+        if let Some(first) = live.insert(key.clone(), &record.record)
+            && first.id == record.id
+            && !same_observation(first, &record.record)
+        {
+            return Err(format!(
+                "conflicting scan id {}: {} and {} name one file, but their recorded contents differ or cannot be compared; index not replaced",
+                record.id,
+                first.source_path.display(),
+                record.source_path
+            ));
+        }
         if let Some(prior) = ids_by_source.get(&key)
             && prior != &record.id
         {
@@ -175,7 +206,7 @@ pub(super) fn load_existing_video_ids(case_dir: &Path) -> Result<IdRegistry, Str
                 ));
             }
         }
-        ids_by_source.insert(key, record.id);
+        ids_by_source.insert(key, record.id.clone());
     }
 
     Ok(IdRegistry {

@@ -441,6 +441,57 @@ fn stale_marking_dedupes_legacy_and_clean_spellings() {
     let _ = fs::remove_dir_all(case_dir);
 }
 
+/// One id under two spellings of a path used to lose the second row, and
+/// its mark was then shown on the first recording.
+#[test]
+fn one_id_with_two_contents_stops_the_scan() {
+    let (case_dir, source_dir) = incremental_fixture("one-id-two-contents");
+    let row = |path: &str, sha: Option<&str>, modified| {
+        VideoRecord {
+            id: "vid_000001".into(),
+            source_path: path.into(),
+            relative_path: "a.mp4".into(),
+            extension: "mp4".into(),
+            size_bytes: 4,
+            modified_unix: Some(modified),
+            modified_nanos: None,
+            sha256: sha.map(str::to_string),
+            hash_status: "complete".into(),
+            probe: ProbeSummary::skipped(),
+            confidence: "extension-candidate".into(),
+            source_profile: SourceProfile::generic_media("test"),
+        }
+        .to_json()
+    };
+    let (plain, extended) = (r"C:\cam\a.mp4", r"\\?\C:\cam\a.mp4");
+    let scan = || {
+        super::scan_folder(
+            &case_dir,
+            &source_dir,
+            &Default::default(),
+            ResumeMode::Auto,
+            None,
+        )
+    };
+    let index = case_dir.join("db/videos.jsonl");
+    let red = row(plain, Some("aa"), 1);
+    for other in [
+        row(extended, Some("bb"), 1),
+        row(extended, None, 1),
+        row(plain, Some("bb"), 1),
+    ] {
+        let before = format!("{red}\n{other}\n");
+        fs::write(&index, &before).unwrap();
+        let err = scan().unwrap_err();
+        assert!(err.contains("conflicting scan id vid_000001"), "{err}");
+        assert_eq!(fs::read_to_string(&index).unwrap(), before);
+    }
+    fs::write(&index, format!("{red}\n{}\n", row(extended, Some("AA"), 2))).unwrap();
+    scan().unwrap();
+    assert_eq!(fs::read_to_string(&index).unwrap().lines().count(), 1);
+    fs::remove_dir_all(case_dir.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn merges_scan_records_without_dropping_existing_case_index() {
     let case_dir =
