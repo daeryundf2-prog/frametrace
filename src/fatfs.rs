@@ -1722,7 +1722,9 @@ impl<R: Read + Seek> Volume<R> {
                 .filter_map(|k| k.checked_mul(0x1_0000)?.checked_add(low))
                 .filter(|c| self.cluster_offset(*c).is_some())
                 .collect();
-            if aliases.len() > 1 {
+            // Low words 0 and 1 are not data clusters. The only in-range
+            // alias can still be a different location worth checking.
+            if aliases.iter().any(|&alias| alias != first) {
                 let mut matched = Vec::new();
                 for alias in &aliases {
                     // A cluster in use now starts another, live file.
