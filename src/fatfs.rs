@@ -158,8 +158,8 @@ pub enum AliasRefusal {
     /// Another deleted entry still has its high word, so this recorder does
     /// not clear it: the recorded cluster is taken as it stands.
     HighWordKept,
-    /// More than one entry can claim the cluster found. Whose it is cannot
-    /// be told, and nothing is read for either.
+    /// Several clusters hold the header, or more than one entry can claim
+    /// the only one. Which is whose cannot be told, and nothing is read.
     Contested,
 }
 
@@ -1812,13 +1812,14 @@ impl<R: Read + Seek> Volume<R> {
                     }
                 }
                 layout.alias = Some((aliases.len(), matched.len()));
-                if let [only] = matched[..] {
-                    let claims = |key| self.start_claims.get(&key).copied().unwrap_or(0);
-                    if claims((low, true)) + claims((only, false)) > 1 {
+                let claims = |key| self.start_claims.get(&key).copied().unwrap_or(0);
+                match matched[..] {
+                    [] => {}
+                    [only] if claims((low, true)) + claims((only, false)) <= 1 => first = only,
+                    _ => {
                         layout.alias_refused = Some(AliasRefusal::Contested);
                         return Ok(layout);
                     }
-                    first = only;
                 }
             }
         }

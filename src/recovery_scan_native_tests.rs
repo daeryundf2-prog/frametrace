@@ -622,6 +622,32 @@ fn a_clip_two_deleted_names_can_claim_is_listed_as_unknown_under_both() {
 }
 
 #[test]
+fn a_deleted_name_with_two_possible_clips_is_not_given_either() {
+    let mut fs = Fat32Builder::new(1, 0x1_0000 + 64);
+    fs.skip_to(10);
+    let near = fs.add_file(2, "NEAR.MP4", &mp4_bytes(8, 3 * 512));
+    fs.skip_to(0x1_0000 + 10);
+    let far = fs.add_file(2, "FAR.MP4", &mp4_bytes(9, 3 * 512));
+    fs.delete(&near, true);
+    fs.delete(&far, true);
+    // Only FAR still claims a place; both clips are there.
+    fs.entries_mut(2)[near.index][28..32].fill(0);
+    let case = case_with_image("two-clips", &fs.build(), 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let row = candidate(&rows, "FAR.MP4");
+    let read = read_out(&case, row);
+    fs::remove_dir_all(case).unwrap();
+    assert_eq!((row.grade.as_str(), row.image_offset), ("unknown", None));
+    assert!(row.byte_runs.is_empty() && read.is_err());
+    assert!(
+        row.note.contains("후보 2개 중 2개에 컨테이너 헤더가 있어"),
+        "{}",
+        row.note
+    );
+}
+
+#[test]
 fn image_cut_is_not_evidence_of_overwriting() {
     let mut fs = ExfatBuilder::new(64);
     let cl = fs.cluster_bytes();
