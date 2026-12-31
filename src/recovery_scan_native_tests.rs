@@ -566,6 +566,47 @@ fn a_carved_piece_is_credited_only_to_files_where_its_bytes_lie() {
 }
 
 #[test]
+fn exfat_recovered_tail_is_not_the_missing_file_header() {
+    let mut fs = ExfatBuilder::new(400);
+    let cl = fs.cluster_bytes();
+    let tail = mp4_bytes(42, 256 * 1024);
+    let mut data = vec![0; cl];
+    data.extend_from_slice(&tail);
+    for name in ["MATCH.MP4", "OTHER.AVI", "TEMP.BIN"] {
+        let file = fs.add_file(3, name, &data, true);
+        fs.delete(&file);
+        fs.overwrite(file.first, 0xAA);
+    }
+    let image = fs.build();
+    let case = case_with_image("missing-head", &image, 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    assert_eq!(fs::read(case.join("card.img")).unwrap(), image);
+    fs::remove_dir_all(case).unwrap();
+    let mut source = std::io::Cursor::new(image);
+    let mut headers = Vec::new();
+    for name in ["MATCH.MP4", "OTHER.AVI", "TEMP.BIN"] {
+        let row = candidate(&rows, name);
+        let mut recovered = Vec::new();
+        crate::fatfs::copy_runs(&mut source, &row.byte_runs, &mut recovered).unwrap();
+        assert_eq!(recovered, tail);
+        assert_eq!(row.grade, "partial");
+        headers.push(row.header_ok);
+    }
+    assert_eq!(headers, [None; 3]);
+    assert!(
+        candidate(&rows, "TEMP.BIN")
+            .note
+            .contains("남은 부분에서 MP4")
+    );
+    for name in ["MATCH.MP4", "OTHER.AVI", "TEMP.BIN"] {
+        let note = &candidate(&rows, name).note;
+        assert!(note.contains("헤더를 확인할 수 없습니다"), "{note}");
+        assert!(!note.contains("첫 부분이"), "{note}");
+    }
+}
+
+#[test]
 fn exfat_grades_and_checks_only_written_video_bytes() {
     let mut fs = ExfatBuilder::new(64);
     let cl = fs.cluster_bytes();
