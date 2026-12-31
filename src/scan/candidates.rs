@@ -312,6 +312,11 @@ pub(super) fn record_is_unchanged(
     true
 }
 
+/// Whether the file is cut off and its record does not say so.
+pub(super) fn lacks_cut_off(probe: &ProbeSummary, path: &Path) -> bool {
+    probe.ok && probe.cut_off.is_none() && crate::cut_off::find(path).is_some()
+}
+
 /// Decodes the data lines of a checkpoint discarded for a fingerprint
 /// mismatch. Best effort: an undecodable line is skipped (it only costs a
 /// re-hash), never an error.
@@ -411,8 +416,11 @@ pub(super) fn carried_facts<'a>(
 }
 
 pub(super) fn classify_confidence(extension: &str, probe: &ProbeSummary) -> String {
-    if crate::validation::validation_status(probe).0 == "ffprobe-video-stream-confirmed" {
+    let status = crate::validation::validation_status(probe).0;
+    if status == "ffprobe-video-stream-confirmed" {
         "ffprobe-confirmed".to_string()
+    } else if status == crate::cut_off::STATUS {
+        status.to_string()
     } else if VIDEO_EXTENSIONS.contains(&extension) {
         "extension-candidate".to_string()
     } else {

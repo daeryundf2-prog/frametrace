@@ -671,6 +671,9 @@ impl ReadOuts {
                     for fact in &FACTS[..if all { FACTS.len() } else { 1 }] {
                         row[*fact] = serde_json::Value::Null;
                     }
+                    if all && let Some(row) = row.as_object_mut() {
+                        row.shift_remove("cut_off");
+                    }
                     row["hash_status"] = UNCONFIRMED.into();
                 }
                 None => {}

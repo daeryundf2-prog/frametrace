@@ -234,6 +234,8 @@ pub fn scan_folder(
                 options,
             )
             && !salvaged.is_some_and(|donor| adds_facts(donor, &existing.record))
+            // Indexed by a version that read the header alone.
+            && !lacks_cut_off(&existing.record.probe, &path)
         {
             unchanged_files += 1;
             continue;
@@ -320,7 +322,11 @@ pub fn scan_folder(
             ));
         }
         let probe = if let Some(donor) = carried.probe.or(prior_probe).filter(|_| !changed) {
-            donor.probe.clone()
+            let mut probe = donor.probe.clone();
+            if probe.ok && probe.cut_off.is_none() {
+                probe.cut_off = crate::cut_off::find(&path);
+            }
+            probe
         } else if options.use_ffprobe {
             ffprobe::probe(&path)
         } else {

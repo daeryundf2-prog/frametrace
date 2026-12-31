@@ -39,6 +39,7 @@ pub fn probe_with_binary(binary: &str, path: &Path) -> ProbeSummary {
                 width: None,
                 height: None,
                 fps: None,
+                cut_off: None,
             };
         }
     };
@@ -68,6 +69,7 @@ pub fn probe_with_binary(binary: &str, path: &Path) -> ProbeSummary {
                 width: None,
                 height: None,
                 fps: None,
+                cut_off: None,
             };
         }
     };
@@ -86,6 +88,7 @@ pub fn probe_with_binary(binary: &str, path: &Path) -> ProbeSummary {
             width: None,
             height: None,
             fps: None,
+            cut_off: None,
         };
     }
 
@@ -102,9 +105,15 @@ pub fn probe_with_binary(binary: &str, path: &Path) -> ProbeSummary {
             width: None,
             height: None,
             fps: None,
+            cut_off: None,
         };
     }
-    parse_probe_summary(raw)
+    let mut summary = parse_probe_summary(raw);
+    // The answer above is about the header alone.
+    if summary.ok {
+        summary.cut_off = crate::cut_off::find(path);
+    }
+    summary
 }
 
 /// Strips ffprobe's per-run log prefixes ("[module @ 0xADDR] ") which embed a
@@ -226,6 +235,7 @@ fn parse_probe_summary(raw: String) -> ProbeSummary {
                 width: None,
                 height: None,
                 fps: None,
+                cut_off: None,
             };
         }
     };
@@ -268,6 +278,7 @@ fn parse_probe_summary(raw: String) -> ProbeSummary {
                 .filter_map(|rate| rate.as_deref().and_then(parse_frame_rate))
                 .next()
         }),
+        cut_off: None,
         raw_json: Some(raw),
         error: None,
     }

@@ -55,6 +55,7 @@ const PRESET_CHIPS = [
   ["anomaly:pc", "chip.anomalyPc", true],
   ["warning", "chip.warning", true],
   ["status:validation-failed", "chip.failed", true],
+  ["status:video-cut-off", "chip.cutOff", true],
   ["status:duplicate-candidate", "chip.duplicate", true],
   ["mark:reviewed", "chip.markReviewed", true],
   ["mark:needs_verification", "chip.markNeedsVer", true],
@@ -909,13 +910,17 @@ function statusIcon(status) {
   if (status === "unauthenticated" || status === "auth-other-pc") return "lock";
   if (status === "ffprobe-video-stream-confirmed" || status === "ffprobe-confirmed") return "check";
   if (status === "validation-failed") return "x";
+  if (status === "video-cut-off") return "warning";
   if (status === "duplicate-candidate") return "copy";
   if (status === "derived") return "clip";
   return "question";
 }
 // R9 U1: `record` (optional) adds what the status rests on to the tooltip.
 function statusBadgeHtml(status, record) {
-  return `<span class="badge ${statusClass(status)}" title="${escapeHtml(record ? statusTitle(record) : status)}">${ftIcon(statusIcon(status))}${escapeHtml(statusLabel(status))}</span>`;
+  const cut = status === "video-cut-off" && record ? record.cutOff || record.validation?.cut_off : null;
+  const share = cutShareText(cut);
+  const title = [cutNote(cut), record ? statusTitle(record) : status].filter(Boolean).join("\n");
+  return `<span class="badge ${statusClass(status)}" title="${escapeHtml(title)}">${ftIcon(statusIcon(status))}${escapeHtml(statusLabel(status))}${share ? " · " + escapeHtml(tf("cut.left", { p: share })) : ""}</span>`;
 }
 
 // While the workstation is still scanning/enriching (live index), a record

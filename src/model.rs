@@ -87,6 +87,9 @@ pub struct ProbeSummary {
     /// reported none / `0/0`.
     #[serde(default)]
     pub fps: Option<f64>,
+    /// Set when the file ends before the media its header describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_off: Option<crate::cut_off::CutOff>,
 }
 
 impl ProbeSummary {
@@ -102,6 +105,7 @@ impl ProbeSummary {
             width: None,
             height: None,
             fps: None,
+            cut_off: None,
         }
     }
 }
@@ -413,6 +417,7 @@ impl VideoRecord {
             Some(value) => format!(",\"fps\":{value:.3}"),
             None => String::new(),
         };
+        let cut_off = crate::validation::cut_off_field(&self.probe);
         let ffprobe_json = match &self.probe.raw_json {
             Some(raw) => {
                 compact_json_value_if_well_formed(raw).unwrap_or_else(|| "null".to_string())
@@ -420,7 +425,7 @@ impl VideoRecord {
             None => "null".to_string(),
         };
         format!(
-            "{{\"id\":\"{}\",\"source_path\":\"{}\"{},\"file_url\":\"{}\",\"relative_path\":\"{}\",\"extension\":\"{}\",\"size_bytes\":{},\"modified_unix\":{}{nanos},\"sha256\":{},\"hash_status\":\"{}\",\"confidence\":\"{}\",\"source_profile\":{},\"duration_seconds\":{},\"format_name\":{},\"video_codec\":{},\"audio_codec\":{},\"width\":{},\"height\":{}{},\"ffprobe_ok\":{},\"ffprobe_error\":{},\"ffprobe\":{}}}",
+            "{{\"id\":\"{}\",\"source_path\":\"{}\"{},\"file_url\":\"{}\",\"relative_path\":\"{}\",\"extension\":\"{}\",\"size_bytes\":{},\"modified_unix\":{}{nanos},\"sha256\":{},\"hash_status\":\"{}\",\"confidence\":\"{}\",\"source_profile\":{},\"duration_seconds\":{},\"format_name\":{},\"video_codec\":{},\"audio_codec\":{},\"width\":{},\"height\":{}{},\"ffprobe_ok\":{},\"ffprobe_error\":{}{cut_off},\"ffprobe\":{}}}",
             json_escape(&self.id),
             json_escape(&source_path),
             raw_path,
@@ -603,6 +608,8 @@ mod probe_summary_flat {
         fps: Option<f64>,
         ffprobe_ok: bool,
         ffprobe_error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cut_off: Option<crate::cut_off::CutOff>,
         /// The published contract inlines the raw ffprobe JSON object here,
         /// but legacy writers may also emit a pre-escaped string or null, so
         /// both shapes are accepted on read.
@@ -635,6 +642,7 @@ mod probe_summary_flat {
             fps: probe.fps,
             ffprobe_ok: probe.ok,
             ffprobe_error: probe.error.clone(),
+            cut_off: probe.cut_off.clone(),
             ffprobe: probe.raw_json.clone(),
         }
         .serialize(serializer)
@@ -655,6 +663,7 @@ mod probe_summary_flat {
             width: flat.width,
             height: flat.height,
             fps: flat.fps,
+            cut_off: flat.cut_off,
         })
     }
 }
@@ -709,6 +718,7 @@ mod tests {
                 width: Some(1920),
                 height: Some(1080),
                 fps: None,
+                cut_off: None,
             },
             confidence: "ffprobe-confirmed".to_string(),
             source_profile: SourceProfile::generic_media("extension"),
