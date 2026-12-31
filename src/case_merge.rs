@@ -36,7 +36,7 @@ use crate::case_db::merge_annotations::{
     apply_merge_annotations, load_source_annotations,
 };
 use crate::case_db::{IndexedVideoRow, upsert_indexed_rows};
-use crate::scan::{set_json_field, tsv_escape};
+use crate::scan::tsv_escape;
 use crate::util::{json_escape, now_unix, read_to_string, write_text_atomic};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -294,40 +294,25 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
             }
             let new_id = format!("vid_{next_number:06}");
             next_number += 1;
-            let duplicate_of = value
-                .get("sha256")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|sha| id_by_sha256.get(&sha.to_ascii_lowercase()).cloned());
-            if duplicate_of.is_some() {
-                duplicates += 1;
+            // A source-local link is meaningless after renumbering. Only a
+            // digest already seen in this destination can establish one.
+            let mut record = value;
+            record.as_object_mut().unwrap().shift_remove("duplicate_of");
+            if let Some(sha) = recorded_digest(&record) {
+                match id_by_sha256.entry(sha.to_ascii_lowercase()) {
+                    std::collections::hash_map::Entry::Occupied(first) => {
+                        record["duplicate_of"] = first.get().as_str().into();
+                        duplicates += 1;
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(new_id.clone());
+                    }
+                }
             }
-            if let Some(sha) = value.get("sha256").and_then(serde_json::Value::as_str) {
-                id_by_sha256
-                    .entry(sha.to_ascii_lowercase())
-                    .or_insert_with(|| new_id.clone());
-            }
-
-            // Textual field edits keep the copied record's published field
-            // order/spelling; only provenance is added or replaced.
-            let mut merged_line =
-                set_json_field(line, "id", &format!("\"{}\"", json_escape(&new_id)));
-            merged_line = set_json_field(
-                &merged_line,
-                "merged_from",
-                &format!("\"{}\"", json_escape(&source_root.to_string_lossy())),
-            );
-            merged_line = set_json_field(
-                &merged_line,
-                "merged_from_id",
-                &format!("\"{}\"", json_escape(&original_id)),
-            );
-            if let Some(duplicate_of) = &duplicate_of {
-                merged_line = set_json_field(
-                    &merged_line,
-                    "duplicate_of",
-                    &format!("\"{}\"", json_escape(duplicate_of)),
-                );
-            }
+            record["id"] = new_id.as_str().into();
+            record["merged_from"] = source_root.to_string_lossy().as_ref().into();
+            record["merged_from_id"] = original_id.as_str().into();
+            let merged_line = record.to_string();
             mapping.push(MergedIdMapping {
                 original_id: original_id.clone(),
                 new_id: new_id.clone(),
@@ -1396,6 +1381,41 @@ mod tests {
         assert_eq!(result.merged_records, 0);
         let _ = fs::remove_dir_all(target);
         let _ = fs::remove_dir_all(source);
+    }
+
+    #[test]
+    fn chained_merge_rebuilds_duplicate_links_in_destination() {
+        let first = temp_case("chain-a", Some(&row("vid_000001", "/a.mp4", 3, Some("aa"))));
+        let copy = temp_case("chain-b", Some(&row("vid_000001", "/b.mp4", 3, Some("aa"))));
+        merge_cases(&first, std::slice::from_ref(&copy)).unwrap();
+        assert_eq!(jsonl_ids(&first)[1]["duplicate_of"], "vid_000001");
+        for matching in [false, true] {
+            let mut input = row("vid_000001", "/a.mp4", 3, Some("bb"));
+            if matching {
+                input.push_str(&row("vid_000009", "/c.mp4", 3, Some("AA")));
+            }
+            let target = temp_case("chain-t", Some(&input));
+            let result = merge_cases(&target, std::slice::from_ref(&first)).unwrap();
+            assert_eq!(result.duplicate_records, usize::from(matching));
+            let rows = jsonl_ids(&target);
+            let last = rows.last().unwrap();
+            assert_eq!(
+                last.get("duplicate_of"),
+                matching.then(|| serde_json::json!("vid_000009")).as_ref()
+            );
+            let index: serde_json::Value =
+                serde_json::from_str(&read_to_string(&target.join("db/video_index.json")).unwrap())
+                    .unwrap();
+            assert_eq!(index["videos"], serde_json::json!(rows));
+            let db = crate::case_db::load_video_record_lines(&target).unwrap();
+            assert_eq!(
+                &serde_json::from_str::<serde_json::Value>(db.last().unwrap()).unwrap(),
+                last
+            );
+            fs::remove_dir_all(target).unwrap();
+        }
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(copy).unwrap();
     }
 
     #[test]
