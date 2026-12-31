@@ -1637,7 +1637,6 @@ fn native_note(
     });
     let overwritten = layout.overwritten_units - layout.outside_units;
     let total = layout.total_units;
-    let contested = layout.alias_refused == Some(crate::fatfs::AliasRefusal::Contested);
     notes.push(match grade {
         "intact" if layout.exact => "데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다".to_string(),
         "intact" => "가정한 데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다 — 나뉘어 저장된 파일이었다면 뒷부분이 다른 내용일 수 있습니다".to_string(),
@@ -1651,10 +1650,11 @@ fn native_note(
             "데이터 영역 {overwritten}/{total} 클러스터는 현재 다른 파일이 쓰고 있거나 읽을 수 없어 그 앞까지만 읽습니다"
         ),
         "overwritten" => "데이터 영역 전체를 현재 다른 파일이 쓰고 있습니다 — 원래 내용은 남아 있지 않을 가능성이 큽니다".to_string(),
-        _ if contested => "데이터 위치를 정할 수 없어 읽지 않습니다".to_string(),
+        _ if layout.unplaced() => "데이터 위치를 정할 수 없어 읽지 않습니다".to_string(),
         _ if layout.outside_units > 0 => format!(
             "데이터 영역 {total} 클러스터 중 현재 다른 파일이 쓰는 것으로 확인된 수: {overwritten}"
         ),
+        _ if total > 0 => "읽는 자리를 현재 다른 파일이 쓰고 있지 않지만, 이 파일이 있던 자리인지는 확실하지 않습니다".to_string(),
         _ => "유효 길이가 0이라 읽을 데이터가 없습니다".to_string(),
     });
     // The image ends partway through the file.
@@ -1676,11 +1676,18 @@ fn native_note(
     } else if layout.truncated && cut == 0 {
         notes.push("기록된 파일 크기가 읽을 수 있는 볼륨 범위를 넘습니다".to_string());
     }
-    if layout.alias_refused == Some(crate::fatfs::AliasRefusal::HighWordKept) {
-        notes.push("첫 클러스터 상위 워드가 0이지만 다른 삭제 엔트리에는 상위 워드가 남아 있어 다른 위치를 추정하지 않고 기록된 값을 그대로 썼습니다 — 위치가 틀릴 수 있습니다".to_string());
-    }
+    use crate::fatfs::AliasRefusal;
     match layout.alias {
-        Some((tried, 1)) if contested => notes.push(format!(
+        Some(_) if layout.alias_refused == Some(AliasRefusal::Superseded) => notes.push(
+            "첫 클러스터 상위 워드가 0으로 지워져 있고, 컨테이너 헤더가 맞는 클러스터를 더 나중에 기록된 다른 파일도 가리킵니다 — 남은 영상은 그 파일의 것으로 보고 이 이름으로는 읽지 않습니다".to_string(),
+        ),
+        Some(_) if layout.alias_refused == Some(AliasRefusal::Owned) => notes.push(
+            "첫 클러스터 상위 워드가 0으로 지워져 있고, 컨테이너 헤더가 맞는 클러스터는 다른 엔트리가 자기 시작 위치로 기록한 곳이라 제외했습니다. 기록된 값을 그대로 썼습니다 — 위치가 틀릴 수 있습니다".to_string(),
+        ),
+        Some((tried, 1)) if layout.last_of_several => notes.push(format!(
+            "첫 클러스터 상위 워드가 0으로 지워져 있어 후보 {tried}개 중 컨테이너 헤더가 맞는 클러스터를 골랐습니다. 같은 위치를 가리킬 수 있는 다른 파일이 있어, 기록 시각이 가장 늦은 이 파일의 영상으로 보았습니다"
+        )),
+        Some((tried, 1)) if layout.unplaced() => notes.push(format!(
             "첫 클러스터 상위 워드가 0으로 지워져 있어 후보 {tried}개 중 컨테이너 헤더가 맞는 클러스터를 찾았지만, 둘 이상의 엔트리가 같은 위치를 가리킬 수 있어 어느 파일의 영상인지 알 수 없습니다"
         )),
         Some((tried, 1)) => notes.push(format!(
@@ -1803,6 +1810,13 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
     let mut history = crate::place_history::PlaceHistory::new(unit);
     let mut places = Vec::new();
     let heap = volume.cluster_count() * unit;
+    // A recorder that leaves the high cluster word of its deleted entries
+    // alone shows it on the entries of the higher clusters; a zero is then
+    // likely the recorded value and no trace of the deletion.
+    let keeps_high_word = scan
+        .entries
+        .iter()
+        .any(|entry| entry.deleted && !entry.hi_word_zero);
     for entry in &scan.entries {
         let extension = extension_of(&entry.name);
         let video = crate::tsk::path_has_video_extension(&entry.name);
@@ -1810,7 +1824,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             continue;
         }
         let layout = volume
-            .layout(entry, &|head| header_matches(&extension, head))
+            .layout(entry, &header_matches)
             .map_err(|err| format!("{}: {err}", entry.name))?;
         // Space set aside with no byte recorded as written: nothing is read
         // as this file, but footage at its place may be linked to its name.
@@ -1831,14 +1845,16 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         }
         summary.deleted_entries += 1;
         let overwritten = layout.overwritten_units - layout.outside_units;
-        let contested = layout.alias_refused == Some(crate::fatfs::AliasRefusal::Contested);
-        let grade = if contested || layout.outside_units > 0 && layout.runs.is_empty() {
+        let grade = if layout.unplaced() || layout.outside_units > 0 && layout.runs.is_empty() {
             "unknown"
         } else if layout.outside_units > 0 {
             // Some of it can be read, the rest cannot.
             "partial"
         } else {
-            grade(layout.total_units, overwritten)
+            match grade(layout.total_units, overwritten) {
+                "intact" if layout.doubtful() => "unknown",
+                grade => grade,
+            }
         };
         match grade {
             "intact" => summary.intact += 1,
@@ -1853,7 +1869,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         // Keep sniffed footage, but don't test it as the original header.
         let image_offset = volume
             .cluster_offset(layout.first_cluster)
-            .filter(|_| !contested);
+            .filter(|_| !layout.unplaced());
         let missing_start = layout
             .runs
             .first()
@@ -1898,6 +1914,8 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
             None => (extension, entry_preview_path(&key, &card_path)),
         };
         let note = native_note(entry, &layout, grade, header, missing_start, sniffed, kind);
+        // A place the zeroed cluster word leaves open is not lined up.
+        let lined_up = !layout.doubtful() || keeps_high_word && layout.alias_refused.is_none();
         let byte_runs = layout.runs;
         if !missing_start && let Some((start, _)) = byte_runs.first() {
             entry_by_first.insert((start - base) / SECTOR, candidates.len());
@@ -1908,9 +1926,8 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
                 first..first + bytes.div_ceil(SECTOR)
             }));
         }
-        // A place the zeroed cluster word leaves open is not lined up.
         let place = image_offset
-            .filter(|_| matches!(layout.alias, None | Some((_, 1))))
+            .filter(|_| lined_up)
             // A damaged 64-bit size claims no more than the volume holds.
             .map(|start| (start, entry.written_bytes().min(heap), layout.exact));
         if let Some((start, bytes, _)) = place {

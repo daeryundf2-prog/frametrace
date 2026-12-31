@@ -18,7 +18,7 @@
 //! Microsoft "exFAT file system specification" (2019).
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 /// Deepest folder nesting the walk follows.
@@ -155,12 +155,63 @@ pub struct Scan {
 /// Why a zero high cluster word was not resolved to another cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AliasRefusal {
-    /// Another deleted entry still has its high word, so this recorder does
-    /// not clear it: the recorded cluster is taken as it stands.
-    HighWordKept,
-    /// Several clusters hold the header, or more than one entry can claim
-    /// the only one. Which is whose cannot be told, and nothing is read.
+    /// Another file states the cluster found as its own start: the recorded
+    /// cluster is taken as it stands.
+    Owned,
+    /// Several clusters hold the header, or several files can claim the only
+    /// one and their times do not tell the last. Nothing is read.
     Contested,
+    /// A file written later claims the cluster found. Nothing is read.
+    Superseded,
+}
+
+/// What tells one file from another among entries that name the same start:
+/// a rename or a finished temporary file leaves a second entry with the same
+/// size and times. Entries without a time are never taken for one file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FileKey {
+    size: u64,
+    created: Option<String>,
+    modified: Option<String>,
+    /// The entry's own offset when it has no time.
+    undated: Option<u64>,
+}
+
+impl FileKey {
+    fn of(entry: &Entry) -> Self {
+        FileKey {
+            size: entry.size,
+            created: entry.times.created.clone(),
+            modified: entry.times.modified.clone(),
+            undated: entry.times.modified.is_none().then_some(entry.offset),
+        }
+    }
+
+    /// When it was last written on this volume: a copied file keeps an older
+    /// modification time than its creation here.
+    fn written(&self) -> Option<&String> {
+        self.modified.as_ref()?;
+        self.modified.as_ref().max(self.created.as_ref())
+    }
+}
+
+/// Whether bytes start like the container a file extension implies (`None` =
+/// no rule for the extension).
+pub type HeaderRule<'a> = dyn Fn(&str, &[u8]) -> Option<bool> + 'a;
+
+fn extension(name: &str) -> String {
+    std::path::Path::new(name)
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// [`HeaderRule`] for one file under all its names.
+fn starts_like(extensions: &[String], head: &[u8], header_ok: &HeaderRule<'_>) -> Option<bool> {
+    extensions
+        .iter()
+        .filter_map(|ext| header_ok(ext, head))
+        .max()
 }
 
 /// Where a deleted entry's bytes are, graded against the allocation now.
@@ -187,12 +238,30 @@ pub struct Layout {
     /// decides the location.
     pub alias: Option<(usize, usize)>,
     pub alias_refused: Option<AliasRefusal>,
+    /// Other files name the cluster too; this one was written last.
+    pub last_of_several: bool,
     /// The run stopped at a cluster allocated now (assumed layout).
     pub stopped_at_allocated: bool,
     /// The run reached the end of the volume or image.
     pub truncated: bool,
     /// First bytes of the first run (at most 512) for header checks.
     pub head: Vec<u8>,
+}
+
+impl Layout {
+    /// Nothing is read: whose the footage found is cannot be told, or it is
+    /// a later file's.
+    pub fn unplaced(&self) -> bool {
+        matches!(
+            self.alias_refused,
+            Some(AliasRefusal::Contested | AliasRefusal::Superseded)
+        )
+    }
+
+    /// The recorded cluster was taken although the high word may be missing.
+    pub fn doubtful(&self) -> bool {
+        matches!(self.alias, Some((_, 0)))
+    }
 }
 
 /// A FAT32 / exFAT volume open for reading at `base` bytes into a reader.
@@ -215,12 +284,12 @@ pub struct Volume<R> {
     /// Data clusters the image holds, whatever the volume states.
     image_clusters: u64,
     root_cluster: u32,
-    /// FAT32, from the last walk: a deleted entry still has a high cluster
-    /// word that names a cluster of the volume.
-    high_word_kept: bool,
-    /// FAT32, from the last walk: how many deleted or lost files start at a
-    /// cluster, keyed by it and whether its high word may have been zeroed.
-    start_claims: HashMap<(u32, bool), usize>,
+    /// FAT32, from the last walk: the files whose start cluster is stated in
+    /// full, by that cluster (deleted or lost ones).
+    stated_starts: BTreeMap<u32, BTreeSet<FileKey>>,
+    /// FAT32, from the last walk: the deleted files with a zero high word, by
+    /// the low word, with the extensions of their names.
+    zeroed_starts: BTreeMap<u32, BTreeMap<FileKey, Vec<String>>>,
     /// One bit per data cluster: allocated now.
     alloc: Vec<u64>,
     limits: Vec<String>,
@@ -995,8 +1064,8 @@ impl<R: Read + Seek> Volume<R> {
             declared_clusters: 0,
             image_clusters: 0,
             root_cluster: 0,
-            high_word_kept: false,
-            start_claims: HashMap::new(),
+            stated_starts: BTreeMap::new(),
+            zeroed_starts: BTreeMap::new(),
             alloc: Vec::new(),
             limits: Vec::new(),
             fat_cache: None,
@@ -1498,13 +1567,6 @@ impl<R: Read + Seek> Volume<R> {
                 if entry.dot {
                     continue;
                 }
-                if self.kind == FsKind::Fat32
-                    && entry.deleted
-                    && !entry.hi_word_zero
-                    && u64::from(entry.first_cluster) < self.declared_clusters + 2
-                {
-                    self.high_word_kept = true;
-                }
                 if entry.is_dir {
                     if depth + 1 > MAX_DEPTH {
                         state.depth_limited = true;
@@ -1561,15 +1623,7 @@ impl<R: Read + Seek> Volume<R> {
                     state.entry_limited = true;
                     return Ok(());
                 }
-                // An empty file names cluster 0 without claiming any.
-                if self.kind == FsKind::Fat32 && !live && entry.size > 0 {
-                    let zeroed = entry.deleted && entry.hi_word_zero;
-                    *self
-                        .start_claims
-                        .entry((entry.first_cluster, zeroed))
-                        .or_default() += 1;
-                }
-                list.push(Entry {
+                let entry = Entry {
                     name: entry.name,
                     folder: folder.clone(),
                     orphan_cluster: orphan,
@@ -1585,7 +1639,29 @@ impl<R: Read + Seek> Volume<R> {
                     times: entry.times,
                     offset: entry.offset,
                     checksum_ok: entry.checksum_ok,
-                });
+                };
+                // An empty file names cluster 0 without claiming any.
+                if self.kind == FsKind::Fat32 && !live && entry.size > 0 {
+                    let key = FileKey::of(&entry);
+                    if entry.deleted && entry.hi_word_zero {
+                        let extension = extension(&entry.name);
+                        let known = self
+                            .zeroed_starts
+                            .entry(entry.first_cluster)
+                            .or_default()
+                            .entry(key)
+                            .or_default();
+                        if !known.contains(&extension) {
+                            known.push(extension);
+                        }
+                    } else {
+                        self.stated_starts
+                            .entry(entry.first_cluster)
+                            .or_default()
+                            .insert(key);
+                    }
+                }
+                list.push(entry);
             }
             if state.parsed_entries >= MAX_ENTRIES {
                 state.entry_limited = true;
@@ -1598,8 +1674,8 @@ impl<R: Read + Seek> Volume<R> {
     fn walk_tree(&mut self) -> Res<(WalkState, Scan)> {
         let mut scan = Scan::default();
         let mut state = WalkState::default();
-        self.high_word_kept = false;
-        self.start_claims.clear();
+        self.stated_starts.clear();
+        self.zeroed_starts.clear();
         let root = self.root_cluster;
         let root_clusters = self.chain(root, MAX_DIR_CLUSTERS)?;
         state.starts.insert(root);
@@ -1758,14 +1834,9 @@ impl<R: Read + Seek> Volume<R> {
     /// skip clusters allocated now; otherwise one contiguous run from the
     /// first cluster is assumed, stopping at the first cluster allocated
     /// now. A FAT32 deleted entry whose high cluster word was zeroed has
-    /// its aliases tried against `header_ok` (the container signature the
-    /// entry's extension implies; `None` = no rule), unless the entries of
-    /// the last walk speak against it ([`AliasRefusal`]).
-    pub fn layout(
-        &mut self,
-        entry: &Entry,
-        header_ok: &dyn Fn(&[u8]) -> Option<bool>,
-    ) -> Res<Layout> {
+    /// its aliases tried against `header_ok`; the entries of the last walk
+    /// can speak against the one found ([`AliasRefusal`]).
+    pub fn layout(&mut self, entry: &Entry, header_ok: &HeaderRule<'_>) -> Res<Layout> {
         let mut layout = Layout {
             first_cluster: entry.first_cluster,
             exact: entry.no_fat_chain,
@@ -1798,28 +1869,56 @@ impl<R: Read + Seek> Volume<R> {
                 .collect();
             // Low words 0 and 1 are not data clusters. The only in-range
             // alias can still be a different location worth checking.
-            let ambiguous = aliases.iter().any(|&alias| alias != first);
-            if ambiguous && self.high_word_kept {
-                layout.alias_refused = Some(AliasRefusal::HighWordKept);
-            } else if ambiguous {
+            if aliases.iter().any(|&alias| alias != first) {
+                let key = FileKey::of(entry);
+                let extensions = self
+                    .zeroed_starts
+                    .get(&low)
+                    .and_then(|files| files.get(&key))
+                    .cloned()
+                    .unwrap_or_else(|| vec![extension(&entry.name)]);
                 let mut matched = Vec::new();
+                let mut owned = Vec::new();
                 for alias in &aliases {
                     // A cluster in use now starts another, live file.
-                    if self.is_allocated(*alias) == Some(false)
-                        && header_ok(&self.read_head(*alias)?) == Some(true)
-                    {
-                        matched.push(*alias);
+                    if self.is_allocated(*alias) != Some(false) {
+                        continue;
+                    }
+                    let head = self.read_head(*alias)?;
+                    if starts_like(&extensions, &head, header_ok) != Some(true) {
+                        continue;
+                    }
+                    let another = self
+                        .stated_starts
+                        .get(alias)
+                        .is_some_and(|files| files.iter().any(|file| *file != key));
+                    if another {
+                        owned.push(*alias);
+                    } else {
+                        matched.push((*alias, head));
                     }
                 }
                 layout.alias = Some((aliases.len(), matched.len()));
-                let claims = |key| self.start_claims.get(&key).copied().unwrap_or(0);
-                match matched[..] {
-                    [] => {}
-                    [only] if claims((low, true)) + claims((only, false)) <= 1 => first = only,
-                    _ => {
+                match &matched[..] {
+                    [] if owned.contains(&first) => {
+                        layout.alias = Some((aliases.len(), 1));
                         layout.alias_refused = Some(AliasRefusal::Contested);
-                        return Ok(layout);
                     }
+                    [] if !owned.is_empty() => {
+                        layout.alias_refused = Some(AliasRefusal::Owned);
+                    }
+                    [] => {}
+                    [(only, head)] => match self.last_claimant(low, &key, head, header_ok) {
+                        Ok(several) => {
+                            first = *only;
+                            layout.last_of_several = several;
+                        }
+                        Err(refusal) => layout.alias_refused = Some(refusal),
+                    },
+                    _ => layout.alias_refused = Some(AliasRefusal::Contested),
+                }
+                if layout.unplaced() {
+                    return Ok(layout);
                 }
             }
         }
@@ -1878,6 +1977,33 @@ impl<R: Read + Seek> Volume<R> {
             layout.head = head;
         }
         Ok(layout)
+    }
+
+    /// Whether `key` was written last of the deleted files that share its low
+    /// word and may start with `head`: `Ok(true)` when there are others.
+    fn last_claimant(
+        &self,
+        low: u32,
+        key: &FileKey,
+        head: &[u8],
+        header_ok: &HeaderRule<'_>,
+    ) -> Result<bool, AliasRefusal> {
+        let mut several = false;
+        let mut superseded = false;
+        for (other, extensions) in self.zeroed_starts.get(&low).into_iter().flatten() {
+            if other == key || starts_like(extensions, head, header_ok) == Some(false) {
+                continue;
+            }
+            several = true;
+            match (key.written(), other.written()) {
+                (Some(mine), Some(theirs)) if mine != theirs => superseded |= mine < theirs,
+                _ => return Err(AliasRefusal::Contested),
+            }
+        }
+        if superseded {
+            return Err(AliasRefusal::Superseded);
+        }
+        Ok(several)
     }
 
     /// Of the `total` clusters from `first`, those of the volume that lie

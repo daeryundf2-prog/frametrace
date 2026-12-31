@@ -621,6 +621,34 @@ fn a_clip_two_deleted_names_can_claim_is_listed_as_unknown_under_both() {
     assert!(rows.iter().all(|row| row.former_files.is_empty()));
 }
 
+/// A card deleted from by two devices: one cleared the high cluster word, the
+/// other kept it. Neither says anything about an unrelated file of the other.
+#[test]
+fn a_mixed_card_recovers_both_files_and_never_calls_a_doubtful_place_intact() {
+    let mut fs = Fat32Builder::new(1, 0x1_0000 + 64);
+    fs.skip_to(0x1_0000 + 10);
+    let clips = [("CLEARED.MP4", 8), ("KEPT.MP4", 9)].map(|(name, seed)| {
+        let data = mp4_bytes(seed, 3 * 512);
+        (name, fs.add_file(2, name, &data), data)
+    });
+    let headless = fs.add_file(2, "HEADLESS.MP4", &[0x5A; 3 * 512]);
+    fs.delete(&clips[0].1, true);
+    fs.delete(&clips[1].1, false);
+    fs.delete(&headless, true);
+    let case = case_with_image("mixed-card", &fs.build(), 0, true);
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    for (name, _, data) in &clips {
+        let row = candidate(&rows, name);
+        assert_eq!(row.grade, "intact", "{}", row.note);
+        assert_eq!(&read_out(&case, row).unwrap(), data);
+    }
+    fs::remove_dir_all(case).unwrap();
+    let row = candidate(&rows, "HEADLESS.MP4");
+    assert_eq!(row.grade, "unknown");
+    assert!(row.note.contains("위치가 틀릴 수 있습니다"), "{}", row.note);
+}
+
 #[test]
 fn a_deleted_name_with_two_possible_clips_is_not_given_either() {
     let mut fs = Fat32Builder::new(1, 0x1_0000 + 64);

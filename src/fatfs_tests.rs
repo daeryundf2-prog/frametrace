@@ -731,7 +731,7 @@ fn by_name<'a>(scan: &'a Scan, name: &str) -> &'a Entry {
         .unwrap_or_else(|| panic!("{name} missing from {:?}", scan.entries))
 }
 
-fn mp4_header(head: &[u8]) -> Option<bool> {
+fn mp4_header(_extension: &str, head: &[u8]) -> Option<bool> {
     Some(head.len() >= 8 && &head[4..8] == b"ftyp")
 }
 
@@ -855,15 +855,15 @@ fn fat32_zeroed_high_word_is_resolved_against_the_container_header() {
     assert_eq!(read_out(&mut volume, &layout), video);
     // No header rule for the extension: the literal cluster is kept and
     // the unresolved alias is reported.
-    let layout = volume.layout(entry, &|_| None).unwrap();
+    let layout = volume.layout(entry, &|_, _| None).unwrap();
     assert_eq!(layout.alias, Some((2, 0)));
     assert_eq!(layout.first_cluster, 10);
 }
 
-/// One clip on the card and two deleted names: the clip is never read under
-/// the other name, whether the low word is a data cluster (10) or not (0).
+/// One clip on the card and two deleted names, whether the low word is a data
+/// cluster (10) or not (0).
 #[test]
-fn fat32_alias_is_refused_when_another_entry_speaks_against_it() {
+fn fat32_alias_goes_only_to_the_file_the_entries_allow() {
     for low in [0u32, 10] {
         let start = 0x1_0000 + low;
         let mut fs = Fat32Builder::new(1, 0x1_0000 + 64);
@@ -875,42 +875,63 @@ fn fat32_alias_is_refused_when_another_entry_speaks_against_it() {
         fs.delete(&red, false);
         fs.delete(&green, true);
         put16(&mut fs.entries_mut(2)[green.index], 26, low as u16);
+        let layouts = |fs: &Fat32Builder| {
+            let mut volume = open(&fs.build());
+            let scan = scan_all(&mut volume);
+            ["RED.MP4", "GREEN.MP4"].map(|name| {
+                let layout = volume.layout(by_name(&scan, name), &mp4_header).unwrap();
+                let bytes = read_out(&mut volume, &layout);
+                (layout, bytes)
+            })
+        };
 
-        // RED still states its high word: GREEN's zero is no trace of the
-        // deletion.
-        let mut volume = open(&fs.build());
-        let scan = scan_all(&mut volume);
-        let layout = volume
-            .layout(by_name(&scan, "GREEN.MP4"), &mp4_header)
-            .unwrap();
-        assert_eq!(layout.alias_refused, Some(AliasRefusal::HighWordKept));
-        assert_eq!((layout.alias, layout.first_cluster), (None, low));
-        assert_eq!(layout.runs.is_empty(), low == 0);
-        assert_ne!(read_out(&mut volume, &layout), video[..2 * 512]);
-        let layout = volume
-            .layout(by_name(&scan, "RED.MP4"), &mp4_header)
-            .unwrap();
-        assert_eq!(read_out(&mut volume, &layout), video);
+        // RED states the clip's cluster in full: it is not GREEN's.
+        let [red_found, green_found] = layouts(&fs);
+        assert_eq!(green_found.0.alias_refused, Some(AliasRefusal::Owned));
+        assert_eq!(green_found.0.first_cluster, low);
+        assert!(green_found.0.doubtful());
+        assert_eq!(green_found.0.runs.is_empty(), low == 0);
+        assert_ne!(green_found.1, video[..2 * 512]);
+        assert_eq!(red_found.1, video);
 
-        // Both zeroed: the clip is either's.
+        // Both zeroed with one time: the clip is either's.
         put16(&mut fs.entries_mut(2)[red.index], 20, 0);
-        let mut volume = open(&fs.build());
-        let scan = scan_all(&mut volume);
-        for name in ["RED.MP4", "GREEN.MP4"] {
-            let layout = volume.layout(by_name(&scan, name), &mp4_header).unwrap();
+        for (layout, bytes) in layouts(&fs) {
             assert_eq!(layout.alias_refused, Some(AliasRefusal::Contested));
-            assert!(layout.runs.is_empty(), "{layout:?}");
+            assert!(bytes.is_empty(), "{layout:?}");
+        }
+
+        // RED was written a minute later, over GREEN.
+        let time = le16(&fs.entries_mut(2)[red.index], 22);
+        put16(&mut fs.entries_mut(2)[red.index], 22, time + (1 << 5));
+        let [red_found, green_found] = layouts(&fs);
+        assert!(red_found.0.last_of_several);
+        assert_eq!(red_found.1, video);
+        assert_eq!(green_found.0.alias_refused, Some(AliasRefusal::Superseded));
+        assert!(green_found.1.is_empty());
+
+        // No time to order them by.
+        let date = le16(&fs.entries_mut(2)[green.index], 24);
+        put16(&mut fs.entries_mut(2)[green.index], 24, 0);
+        for (layout, _) in layouts(&fs) {
+            assert_eq!(layout.alias_refused, Some(AliasRefusal::Contested));
+        }
+        put16(&mut fs.entries_mut(2)[green.index], 24, date);
+
+        // The same size and times: RED under its name before a move.
+        put16(&mut fs.entries_mut(2)[green.index], 22, time + (1 << 5));
+        put32(&mut fs.entries_mut(2)[green.index], 28, video.len() as u32);
+        for (layout, bytes) in layouts(&fs) {
+            assert_eq!((layout.alias_refused, layout.first_cluster), (None, start));
+            assert!(!layout.last_of_several);
+            assert_eq!(bytes, video);
         }
 
         // An empty file claims no cluster.
         put32(&mut fs.entries_mut(2)[green.index], 28, 0);
-        let mut volume = open(&fs.build());
-        let scan = scan_all(&mut volume);
-        let layout = volume
-            .layout(by_name(&scan, "RED.MP4"), &mp4_header)
-            .unwrap();
-        assert_eq!((layout.alias_refused, layout.first_cluster), (None, start));
-        assert_eq!(read_out(&mut volume, &layout), video);
+        let [red_found, _] = layouts(&fs);
+        assert_eq!(red_found.0.alias_refused, None);
+        assert_eq!(red_found.1, video);
     }
 }
 
@@ -962,7 +983,7 @@ fn fat32_deleted_low_words_zero_and_one_can_have_one_real_location() {
         let layout = volume.layout(entry, &mp4_header).unwrap();
         let mut bytes = Vec::new();
         volume.copy_runs(&layout.runs, &mut bytes).unwrap();
-        let unknown = volume.layout(entry, &|_| None).unwrap();
+        let unknown = volume.layout(entry, &|_, _| None).unwrap();
         results.push((layout, bytes, unknown));
     }
     drop(volume);
