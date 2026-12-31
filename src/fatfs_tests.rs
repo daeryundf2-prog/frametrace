@@ -861,6 +861,72 @@ fn fat32_zeroed_high_word_is_resolved_against_the_container_header() {
 }
 
 #[test]
+fn fat32_deleted_low_words_zero_and_one_can_have_one_real_location() {
+    // Keep only the boot sector, FATs, root and two tiny videos on disk.
+    // A seek over the gap makes a sparse image on Unix.
+    let spc = if cfg!(unix) { 128 } else { 1 };
+    let mut fs = Fat32Builder::new(spc, 4);
+    let videos = [mp4_bytes(1, 300), mp4_bytes(2, 400)];
+    for (i, video) in videos.iter().enumerate() {
+        let name = format!("C{i}.MP4");
+        let file = fs.add_file(2, &name, video);
+        fs.delete(&file, true);
+        put16(&mut fs.entries_mut(2)[file.index], 26, i as u16);
+    }
+    let mut image = fs.build();
+    let old_heap = (fs.reserved + 2 * fs.fat_sectors()) as usize * 512;
+    fs.clusters = 0x1_0000;
+    let heap = fs.reserved + 2 * fs.fat_sectors();
+    put32(&mut image, 32, heap + fs.clusters * spc);
+    put32(&mut image, 36, fs.fat_sectors());
+    let path = std::env::temp_dir().join(format!("ft-low-word-{}.img", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    file.write_all(&image[..fs.reserved as usize * 512])
+        .unwrap();
+    for copy in 0..2 {
+        file.seek(SeekFrom::Start(
+            u64::from(fs.reserved + copy * fs.fat_sectors()) * 512,
+        ))
+        .unwrap();
+        file.write_all(&image[fs.reserved as usize * 512..][..512])
+            .unwrap();
+    }
+    let offset = |cluster: u64| u64::from(heap) * 512 + (cluster - 2) * u64::from(spc) * 512;
+    file.seek(SeekFrom::Start(offset(2))).unwrap();
+    file.write_all(&image[old_heap..][..512]).unwrap();
+    for (i, video) in videos.iter().enumerate() {
+        file.seek(SeekFrom::Start(offset(0x1_0000 + i as u64)))
+            .unwrap();
+        file.write_all(video).unwrap();
+    }
+    file.set_len(offset(0x1_0002)).unwrap();
+    drop(file);
+    let mut volume = Volume::open(std::fs::File::open(&path).unwrap(), 0).unwrap();
+    let scan = volume.list().unwrap();
+    let mut results = Vec::new();
+    for entry in &scan.entries {
+        let layout = volume.layout(entry, &mp4_header).unwrap();
+        let mut bytes = Vec::new();
+        volume.copy_runs(&layout.runs, &mut bytes).unwrap();
+        let unknown = volume.layout(entry, &|_| None).unwrap();
+        results.push((layout, bytes, unknown));
+    }
+    drop(volume);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(results.len(), 2);
+    for (i, (layout, bytes, unknown)) in results.iter().enumerate() {
+        assert_eq!(layout.first_cluster, 0x1_0000 + i as u32);
+        assert_eq!(layout.alias, Some((1, 1)));
+        assert_eq!(
+            layout.runs,
+            [(offset(0x1_0000 + i as u64), bytes.len() as u64)]
+        );
+        assert_eq!(bytes, &videos[i]);
+        assert!(unknown.runs.is_empty());
+    }
+}
+
+#[test]
 fn fat32_assumed_run_stops_at_the_first_cluster_taken_since() {
     let mut fs = Fat32Builder::new(1, 64);
     let video = mp4_bytes(80, 5 * 512);
