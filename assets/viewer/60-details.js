@@ -142,6 +142,14 @@ function renderDetails() {
       }, { once: true });
     });
     mediaRenderedFor = mediaKey;
+        // The player does not say why: a card that was taken out is not a
+        // video that needs a review copy.
+        if (/^https?:/.test(v.currentSrc)) {
+          fetch(v.currentSrc, { headers: { Range: "bytes=0-0" } }).then(r => {
+            const why = { 403: "media.notSameFile", 404: "media.notThere" }[r.status];
+            if (why) note.textContent = t(why);
+          }).catch(() => {});
+        }
     // The other pane follows. With the popup player open this stage is
     // hidden and the popup plays the record.
     if (playNextStage && !FTViewer.isPoppedOut()) playableVideo()?.play().catch(() => {});

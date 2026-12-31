@@ -201,6 +201,37 @@ fn whatever_is_at_the_recorded_place_comes_first() {
     }
 }
 
+/// Opened again from the list, made on the command line or merged: the case
+/// folder is then the only approved one.
+#[test]
+fn an_indexed_original_plays_while_it_is_the_recorded_file() {
+    let (server, _) = Server::new("original");
+    let card = server.root.join("카드");
+    let video = write(&card, "DCIM/REC 1.mp4", "original");
+    let other = write(&card, "DCIM/REC 2.mp4", "not in the index");
+    let text = write(&card, "private.txt", "original");
+    let row = |path: &Path| {
+        let meta = path.metadata().unwrap();
+        let since = meta.modified().unwrap().duration_since(UNIX_EPOCH);
+        let since = since.unwrap();
+        serde_json::json!({"id": "vid_000002", "source_path": path, "size_bytes": meta.len(),
+            "modified_unix": since.as_secs(), "modified_nanos": since.subsec_nanos()})
+    };
+    let index = serde_json::json!({"video_count": 2, "videos": [row(&video), row(&text)]});
+    write(&server.case, "db/video_index.json", &index.to_string());
+    assert_eq!(server.shows(&video).as_deref(), Some("original"));
+    assert_eq!(server.get(other.to_str().unwrap(), "").0, "403");
+    assert_eq!(server.get(text.to_str().unwrap(), "").0, "403");
+
+    // Another card at the same place: same name and size, another time.
+    let time = video.metadata().unwrap().modified().unwrap();
+    std::fs::write(&video, "ORIGINAL").unwrap();
+    let file = std::fs::File::options().write(true).open(&video).unwrap();
+    file.set_modified(time + std::time::Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(server.get(video.to_str().unwrap(), "").0, "403");
+}
+
 #[test]
 fn only_what_the_case_wrote_itself_is_looked_for() {
     let (server, _) = Server::new("own");

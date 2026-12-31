@@ -1663,6 +1663,7 @@ pub(crate) fn api_repair_video(request: &Request, state: &SharedState) -> String
     if let Err(err) = crate::lazy_extract::ensure_materialized(&case_dir, &candidate) {
         return api_err(&format!("이미지에서 영상을 읽지 못했습니다: {err}"));
     }
+    let roots = super::http::roots_for(state, &case_dir, roots, alt.trim());
     let canonical = match candidate.canonicalize() {
         Ok(canonical)
             if roots
@@ -1925,7 +1926,15 @@ pub(crate) fn api_export_selected_with(
                                 skip_reason: format!("image-read-failed: {err}"),
                                 ..ExportOutcome::default()
                             },
-                            Ok(_) => export_one(item, roots, export_dir, field),
+                            Ok(_) => {
+                                let roots = super::http::roots_for(
+                                    state,
+                                    case_dir,
+                                    roots.clone(),
+                                    &path_text,
+                                );
+                                export_one(item, &roots, export_dir, field)
+                            }
                         };
                         outcomes.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(outcome);
                     }

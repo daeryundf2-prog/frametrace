@@ -2305,6 +2305,52 @@ pub(crate) fn content_safety_headers(path: &Path, trusted_page: bool, download: 
     headers
 }
 
+/// `roots` plus the original `recorded` itself when the open case indexes it.
+/// A case reopened later, made on the command line or filled by a merge knows
+/// its originals only by its index. Memory cards reuse names, so the file has
+/// to be of the recorded size and time. A path on another computer still
+/// needs an approved root; what the case read out itself is found by
+/// [`super::moved`].
+pub(crate) fn roots_for(
+    state: &SharedState,
+    case_dir: &Path,
+    mut roots: Vec<PathBuf>,
+    recorded: &str,
+) -> Vec<PathBuf> {
+    let indexed = |meta: &std::fs::Metadata| {
+        let Some(since) = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        else {
+            return false;
+        };
+        let same = |row: &serde_json::Value| {
+            row["source_path"] == recorded
+                && row["listed_source"].is_null()
+                && row["size_bytes"] == meta.len()
+                && row["modified_unix"] == since.as_secs()
+                && (row["modified_nanos"].is_null()
+                    || row["modified_nanos"] == since.subsec_nanos())
+        };
+        super::records::cached_index(state, case_dir).is_ok_and(|index| {
+            index["videos"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(same))
+        })
+    };
+    if reject_remote_path(recorded, &roots).is_ok()
+        && let Ok(file) = Path::new(recorded).canonicalize()
+        && crate::tsk::path_has_video_extension(&file.to_string_lossy())
+        && file
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && indexed(&meta))
+    {
+        roots.push(file);
+    }
+    roots
+}
+
 /// Streams a media file with HTTP Range support so <video> can seek.
 pub(crate) fn serve_media(
     stream: &mut TcpStream,
@@ -2348,6 +2394,10 @@ pub(crate) fn serve_media(
     let canonical = match candidate.canonicalize() {
         Ok(path) => path,
         Err(_) => return write_simple(stream, 404, b"media not found"),
+    };
+    let roots = match case_dir.as_deref() {
+        Some(case_dir) => roots_for(state, case_dir, roots, &raw_path),
+        None => roots,
     };
     let allowed = roots
         .iter()
@@ -2460,6 +2510,7 @@ pub(crate) fn serve_thumb(
     if let Err(reason) = reject_remote_path(&raw_path, &roots) {
         return write_simple(stream, 400, reason.as_bytes());
     }
+    let roots = roots_for(state, &case_dir, roots, &raw_path);
     let candidate = PathBuf::from(&raw_path);
     let key = crate::lazy_extract::path_key(&candidate);
     let digest = crate::sha256::digest_bytes(key.as_bytes());
