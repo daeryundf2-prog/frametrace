@@ -2322,8 +2322,20 @@ fn sample_rate(data: &[u8], stbl: (usize, usize), timescale: Option<u32>) -> Opt
         samples = samples.checked_add(n)?;
         ticks = ticks.checked_add(n * delta)?;
     }
-    Some(f64::from(scale) * samples as f64 / ticks as f64)
+    // A broken clock need not invalidate the codec configuration or pictures.
+    let fps = f64::from(scale) * samples as f64 / ticks as f64;
+    crate::es_remux::SUPPORTED_FPS.contains(&fps).then_some(fps)
 }
+#[test]
+fn unusable_mp4_clock_is_unknown_before_remux() {
+    let mut table = b"\0\0\0\x18stts\0\0\0\0\0\0\0\x01\0\0\0\x0f\0\0\x08\0".to_vec();
+    let stbl = (0, table.len());
+    assert_eq!(sample_rate(&table, stbl, Some(u32::MAX)), None);
+    assert_eq!(sample_rate(&table, stbl, Some(10_240)), Some(5.0));
+    table[20..].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(sample_rate(&table, stbl, Some(10_240)), None);
+}
+
 #[test]
 fn redo_unknown_rate() {
     assert!(sample_rate(&[], (0, 0), Some(90000)).is_none());

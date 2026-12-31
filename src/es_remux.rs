@@ -100,9 +100,11 @@ fn checked(output: Output, what: &str) -> Result<Vec<u8>, String> {
     ))
 }
 
+pub(crate) const SUPPORTED_FPS: std::ops::RangeInclusive<f64> = 0.01..=1000.0;
+
 /// `(timescale, ticks per frame)`; NTSC rates (29.97…) exactly n·1000/1001.
 fn frame_rate_fraction(fps: f64) -> Result<(u32, u32), String> {
-    if !(0.01..=1000.0).contains(&fps) {
+    if !SUPPORTED_FPS.contains(&fps) {
         return Err(format!("implausible frame rate {fps}"));
     }
     let ntsc = (fps * 1.001).round() * 1000.0;
