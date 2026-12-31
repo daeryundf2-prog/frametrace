@@ -1440,6 +1440,57 @@ mod tests {
     }
 
     #[test]
+    fn rescan_retires_links_to_replaced_originals() {
+        let target = temp_case("dup-scan-t", None);
+        let source = temp_case("dup-scan-s", None);
+        let scan = |dir: &Path| {
+            crate::scan::scan_folder(
+                dir,
+                &dir.join("media"),
+                &crate::model::ScanOptions {
+                    hash_files: true,
+                    use_ffprobe: false,
+                    ..Default::default()
+                },
+                crate::checkpoint::ResumeMode::Auto,
+                None,
+            )
+            .unwrap();
+        };
+        for dir in [&target, &source] {
+            fs::create_dir(dir.join("media")).unwrap();
+            fs::write(dir.join("media/clip.mp4"), b"red").unwrap();
+            scan(dir);
+        }
+        annotate(&source, "vid_000001", "important", Some("copy"), None, &[]);
+        merge_cases(&target, std::slice::from_ref(&source)).unwrap();
+        scan(&target);
+        assert_eq!(jsonl_ids(&target)[1]["duplicate_of"], "vid_000001");
+        fs::write(target.join("media/clip.mp4"), b"new").unwrap();
+        scan(&target);
+        let rows = jsonl_ids(&target);
+        assert_eq!(rows[0]["id"], "vid_000002");
+        assert_eq!(rows[1]["previous_versions"][0]["id"], "vid_000001");
+        assert_ne!(rows[0]["sha256"], rows[1]["sha256"]);
+        assert!(
+            rows[0].get("duplicate_of").is_none(),
+            "stale link: {}",
+            rows[0]["duplicate_of"]
+        );
+        assert_eq!(
+            mark_of(&target, "vid_000002").unwrap().note.as_deref(),
+            Some("copy")
+        );
+        let stored = crate::case_db::load_video_record_lines(&target).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored[0]).unwrap(),
+            rows[0]
+        );
+        fs::remove_dir_all(target).unwrap();
+        fs::remove_dir_all(source).unwrap();
+    }
+
+    #[test]
     fn chained_merge_rebuilds_duplicate_links_in_destination() {
         let first = temp_case("chain-a", Some(&row("vid_000001", "/a.mp4", 3, Some("aa"))));
         let copy = temp_case("chain-b", Some(&row("vid_000001", "/b.mp4", 3, Some("aa"))));

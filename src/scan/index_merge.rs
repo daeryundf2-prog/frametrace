@@ -237,6 +237,34 @@ pub(super) fn merge_existing_with_scan(
             pair[0].id
         ));
     }
+    // A rescan can retire an original id into previous_versions even
+    // when the copy belongs to a different, untouched source folder.
+    for i in 0..merged.len() {
+        let line = &merged[i];
+        if !line.json_line.contains("\"duplicate_of\"") {
+            continue;
+        }
+        let mut row: serde_json::Value =
+            serde_json::from_str(&line.json_line).map_err(|e| e.to_string())?;
+        let Some(original) = row["duplicate_of"].as_str() else {
+            continue;
+        };
+        let valid = merged
+            .binary_search_by(|candidate| candidate.id.as_str().cmp(original))
+            .is_ok_and(|j| {
+                i != j
+                    && line
+                        .record
+                        .sha256
+                        .as_deref()
+                        .zip(merged[j].record.sha256.as_deref())
+                        .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+            });
+        if !valid {
+            row.as_object_mut().unwrap().shift_remove("duplicate_of");
+            merged[i].json_line = row.to_string();
+        }
+    }
     Ok(merged)
 }
 
