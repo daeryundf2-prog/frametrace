@@ -102,6 +102,143 @@ fn read_file(path: &Path) -> String {
     String::from_utf8_lossy(&std::fs::read(path).expect("read file")).to_string()
 }
 
+fn thumbnail_case(name: &str, video: &Path, hashed: bool) -> PathBuf {
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let case = unique_dir(name);
+    run_binary(exe, &["init-case", &case.to_string_lossy()]);
+    let mut args = vec![
+        "scan-folder",
+        case.to_str().unwrap(),
+        video.parent().unwrap().to_str().unwrap(),
+    ];
+    if hashed {
+        args.push("--hash");
+    }
+    run_binary(exe, &args);
+    case
+}
+
+fn pixel(path: &Path) -> Vec<u8> {
+    let frame = Command::new(ffmpeg_binary().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=1:1",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        frame.status.success() && frame.stdout.len() == 3,
+        "{frame:?}"
+    );
+    frame.stdout
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn thumbnail_single_track_controls() {
+    if !integration_enabled() {
+        return;
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let dir = unique_dir("thumb-input");
+    std::fs::create_dir(&dir).unwrap();
+    let video = dir.join("clip.mp4");
+    for (color, hashed) in [
+        ("red", true),
+        ("blue", false),
+        ("green", true),
+        ("white", false),
+        ("yellow", true),
+    ] {
+        make_video(&ffmpeg_binary().unwrap(), &video, color, 1);
+        let case = thumbnail_case("thumb-control", &video, hashed);
+        let c = case.to_str().unwrap();
+        let out = case.join("artifacts/thumbnails/test.jpg");
+        run_binary(
+            exe,
+            &[
+                "make-thumbnail",
+                c,
+                "vid_000001",
+                "--time",
+                "0.25",
+                "--output",
+                out.to_str().unwrap(),
+            ],
+        );
+        run_binary(exe, &["make-review", c]);
+        let a = pixel(&out);
+        let b = pixel(&case.join("review/thumbs/vid_000001.jpg"));
+        let input = pixel(&video);
+        println!("control {color}: {a:?} {b:?}");
+        for frame in [&a, &b] {
+            assert!(frame.iter().zip(&input).all(|(x, y)| x.abs_diff(*y) < 8));
+        }
+        std::fs::remove_dir_all(case).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn thumbnail_replaced_source_preserves_review() {
+    if !integration_enabled() {
+        return;
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let dir = unique_dir("thumb-switch");
+    std::fs::create_dir(&dir).unwrap();
+    let video = dir.join("clip.mp4");
+    make_video(&ffmpeg_binary().unwrap(), &video, "red", 2);
+    let case = thumbnail_case("thumb-case", &video, true);
+    let c = case.to_str().unwrap();
+    run_binary(exe, &["make-review", c]);
+    run_binary(exe, &["make-thumbnail", c, "vid_000001"]);
+    let jpg = case.join("review/thumbs/vid_000001.jpg");
+    let receipt = jpg.with_extension("jpg.sha256");
+    let original = std::fs::read(&jpg).unwrap();
+    let stamp = read_file(&receipt);
+    let log = case.join("artifacts/thumbnails/thumbnail-log.jsonl");
+    let entry: serde_json::Value = serde_json::from_str(&read_file(&log)).unwrap();
+    make_video(&ffmpeg_binary().unwrap(), &video, "blue", 2);
+    let review = Command::new(exe)
+        .args(["make-review", c])
+        .isolated()
+        .output()
+        .unwrap();
+    let single = Command::new(exe)
+        .args(["make-thumbnail", c, "vid_000001"])
+        .isolated()
+        .output()
+        .unwrap();
+    println!(
+        "replacement: pixel={:?}, single={}, measured={}",
+        pixel(&jpg),
+        single.status.success(),
+        entry["source_sha256"]
+    );
+    assert!(review.status.success());
+    assert!(String::from_utf8_lossy(&review.stderr).contains("rescan"));
+    assert!(!single.status.success() && String::from_utf8_lossy(&single.stderr).contains("rescan"));
+    assert!(std::fs::read(&jpg).unwrap() == original);
+    assert_eq!(read_file(&receipt), stamp);
+    assert!(!read_file(&case.join("review/data-bundle.js")).contains("thumbs/vid_000001.jpg"));
+    assert!(entry["source_sha256"].is_string());
+    assert_eq!(entry["source_sha256"], entry["source_index_sha256"]);
+    assert_eq!(read_file(&log).lines().count(), 1);
+    std::fs::remove_dir_all(case).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn export_case(name: &str) -> (PathBuf, PathBuf) {
     let case = unique_dir(name);
     run_binary(

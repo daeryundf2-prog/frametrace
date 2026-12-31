@@ -2520,7 +2520,8 @@ fn make_thumb(
     if !allowed {
         return Err("path outside approved roots".to_string());
     }
-    let fresh = crate::video_export::thumbnail_matches(&canonical, thumb, None);
+    let indexed = crate::audit::indexed_source_hash(case_dir, "", source);
+    let fresh = crate::video_export::thumbnail_matches(&canonical, thumb, indexed.as_deref());
     if fresh {
         return Ok(());
     }
@@ -2536,18 +2537,10 @@ fn make_thumb(
         Path::new(&ffmpeg),
         &source_text,
         thumb,
+        indexed.as_deref(),
         "3",
         crate::video_export::REVIEW_THUMB_TIMEOUT_SECS,
     )
-    .or_else(|_| {
-        crate::video_export::extract_review_thumbnail(
-            Path::new(&ffmpeg),
-            &source_text,
-            thumb,
-            "0",
-            crate::video_export::REVIEW_THUMB_TIMEOUT_SECS,
-        )
-    })
 }
 
 pub(crate) fn write_range_unsatisfiable(stream: &mut TcpStream, total: u64) -> Result<(), String> {

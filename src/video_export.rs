@@ -972,6 +972,16 @@ fn escape_drawtext(text: &str) -> String {
 /// whole pipeline) forever.
 pub const REVIEW_THUMB_TIMEOUT_SECS: u64 = 60;
 
+pub(crate) fn thumbnail_input_hash(source: &Path, indexed: Option<&str>) -> Result<String, String> {
+    let measured = audit::digest_file(source)?;
+    if indexed.is_some_and(|hash| !hash.eq_ignore_ascii_case(&measured)) {
+        return Err(
+            "thumbnail input differs from index, rescan before generating a thumbnail".into(),
+        );
+    }
+    Ok(measured)
+}
+
 /// C6: grabs one review thumbnail (`seek` seconds in, 288 px wide) from
 /// `source` into `output` through a pid-tagged `.part`, bounded by
 /// `timeout_secs`. Only a complete, non-empty JPEG ever gets the final
@@ -981,10 +991,23 @@ pub fn extract_review_thumbnail(
     ffmpeg: &Path,
     source: &str,
     output: &Path,
+    indexed: Option<&str>,
     seek: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
-    let input_sha = crate::media_receipt::review_digest(Path::new(source))?;
+    let input_sha = thumbnail_input_hash(Path::new(source), indexed)?;
+    extract_frame(ffmpeg, source, output, &input_sha, seek, timeout_secs)
+        .or_else(|_| extract_frame(ffmpeg, source, output, &input_sha, "0", timeout_secs))
+}
+
+fn extract_frame(
+    ffmpeg: &Path,
+    source: &str,
+    output: &Path,
+    input_sha: &str,
+    seek: &str,
+    timeout_secs: u64,
+) -> Result<(), String> {
     let mut part = crate::join::pid_part_path(output, std::process::id()).into_os_string();
     // Keep a `.jpg` suffix so ffmpeg's image2 muxer accepts the name.
     part.push(".jpg");
@@ -1015,7 +1038,7 @@ pub fn extract_review_thumbnail(
             } else {
                 // Replacing an older thumbnail is intended here (make-review
                 // regenerates stale ones): rename over it atomically.
-                publish_thumbnail(Path::new(source), &input_sha, &part, output)
+                publish_thumbnail(Path::new(source), input_sha, &part, output)
             }
         }
         Ok(out) => Err(format!(
@@ -1576,7 +1599,7 @@ mod tests {
         };
         let output = dir.join("vid_000001.jpg");
         let started = std::time::Instant::now();
-        let result = extract_review_thumbnail(&fake, "in.mp4", &output, "5", 1);
+        let result = extract_review_thumbnail(&fake, "in.mp4", &output, None, "5", 1);
         assert!(result.is_err());
         assert!(
             started.elapsed() < std::time::Duration::from_secs(30),
@@ -1712,7 +1735,7 @@ fn publish_thumbnail(
     output: &Path,
 ) -> Result<(), String> {
     let input_stamp = crate::media_receipt::stamp(source).unwrap_or_default();
-    if crate::media_receipt::review_digest(source)? != input_sha {
+    if audit::digest_file(source)? != input_sha {
         return Err("thumbnail source changed during extraction".into());
     }
     let output_sha = audit::digest_file(part)?;

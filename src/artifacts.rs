@@ -223,6 +223,8 @@ pub fn generate_thumbnail(
     }
     let source_path = resolve_video_source(case_dir, selector)?;
     crate::video_export::media_path(&source_path)?;
+    let indexed = audit::indexed_source_hash(case_dir, selector, &source_path);
+    let input_sha = crate::video_export::thumbnail_input_hash(&source_path, indexed.as_deref())?;
     let created_unix = now_unix()?;
     let ffmpeg = resolve_tool_binary("ffmpeg", &["ffmpeg"])
         .map_err(|err| format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)"))?;
@@ -297,8 +299,11 @@ pub fn generate_thumbnail(
         &args,
         None,
         &ffmpeg_version,
-        None,
-    )?;
+        Some(&input_sha),
+    )
+    .inspect_err(|_| {
+        let _ = std::fs::remove_file(&artifact.output_path);
+    })?;
     Ok(artifact)
 }
 
