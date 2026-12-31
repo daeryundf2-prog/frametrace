@@ -1861,3 +1861,102 @@ fn a_new_version_retires_the_row_of_another_spelling() {
     assert_eq!(row["previous_versions"][0]["id"], "vid_000001");
     fs::remove_dir_all(case.parent().unwrap()).unwrap();
 }
+
+/// Of two ids an older version gave one path, a scan updates the one whose
+/// recording is there, and neither when that is not one.
+#[test]
+fn a_file_stored_under_two_ids_keeps_the_matching_one() {
+    let (case, source) = incremental_fixture("two-ids");
+    let file = source.join("a.mp4");
+    fs::write(&file, b"blue").unwrap();
+    let metadata = fs::metadata(&file).unwrap();
+    let blue = crate::sha256::digest_bytes(b"blue");
+    let modified = super::modified_unix(&metadata);
+    let line = |id: &str, sha: Option<&str>, modified_unix| {
+        super::IndexedRecordLine::from_record(&VideoRecord {
+            sha256: sha.map(str::to_string),
+            modified_unix,
+            modified_nanos: None,
+            ..windows_record(id, r"C:\cam\a.mp4", "")
+        })
+    };
+    let found = |first, second| {
+        super::matching_record(&[first, second], &file, &metadata).map(|line| line.id.clone())
+    };
+    let hashed = |id, sha: &str| line(id, Some(sha), modified);
+    assert_eq!(
+        found(hashed("1", "aa"), hashed("2", &blue)).as_deref(),
+        Some("2")
+    );
+    assert_eq!(found(hashed("1", &blue), hashed("2", &blue)), None);
+    assert_eq!(found(hashed("1", "aa"), hashed("2", "bb")), None);
+    assert_eq!(
+        found(line("1", None, modified), hashed("2", "bb")).as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        found(line("1", None, modified), line("2", None, Some(1))).as_deref(),
+        Some("1")
+    );
+
+    // Published, the other record and both spellings stay.
+    let result = |records| ScanResult {
+        source_path: source.clone(),
+        scanned_unix: 5,
+        video_count: 1,
+        total_bytes: 4,
+        unchanged_files: 0,
+        resumed_from_checkpoint: 0,
+        warnings: Vec::new(),
+        options: ScanOptions::default(),
+        records,
+    };
+    let red = windows_record("vid_000001", r"C:\cam\a.mp4", "aa");
+    let other = windows_record("vid_000002", "C:/cam/a.mp4", "bb");
+    let index = case.join("db/videos.jsonl");
+    fs::write(&index, format!("{}\n{}\n", red.to_json(), other.to_json())).unwrap();
+    let updated = VideoRecord {
+        modified_unix: Some(9),
+        ..other
+    };
+    super::write_scan_outputs(&case, &result(vec![updated])).unwrap();
+    let rows = super::load_existing_record_lines(&case).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].record.sha256.as_deref(), Some("aa"));
+    assert_eq!(rows[1].record.modified_unix, Some(9));
+    assert_eq!(rows[1].source_path, "C:/cam/a.mp4");
+    super::load_existing_video_ids(&case).unwrap();
+
+    // Only Windows can scan a file such records name.
+    if cfg!(windows) {
+        let path = crate::util::canonicalize_display(&file).unwrap();
+        let plain = path.to_string_lossy().to_string();
+        let slashes = plain.replace('\\', "/");
+        for (first, expected) in [("aa", 1), (blue.as_str(), 0)] {
+            let rows = [
+                windows_record("vid_000001", &plain, first).to_json(),
+                windows_record("vid_000002", &slashes, &blue).to_json(),
+            ];
+            fs::write(&index, rows.join("\n")).unwrap();
+            let _ = fs::remove_file(case.join("db/case.db"));
+            for mode in [ResumeMode::Auto, ResumeMode::Disabled] {
+                let scanned = super::scan_folder(
+                    &case,
+                    &source,
+                    &ScanOptions {
+                        hash_files: true,
+                        use_ffprobe: false,
+                        ..Default::default()
+                    },
+                    mode,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(scanned.records.len(), expected, "{:?}", scanned.warnings);
+                assert!(scanned.records.iter().all(|r| r.id == "vid_000002"));
+                assert_eq!(super::load_existing_record_lines(&case).unwrap().len(), 2);
+            }
+        }
+    }
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
+}

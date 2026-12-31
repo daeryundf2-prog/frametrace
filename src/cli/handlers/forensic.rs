@@ -527,6 +527,9 @@ pub fn index_image_files(case_dir: &Path) -> Result<(), String> {
         })
         .collect();
     let result = crate::scan::index_listed_videos(case_dir, &root, &listed)?;
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
     println!(
         "indexed {} live video(s) from the image listing; each is read out of the image when first played or exported",
         result.video_count

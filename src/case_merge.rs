@@ -66,20 +66,26 @@ pub struct NotMerged {
     pub sha256: Option<String>,
     pub kept_id: String,
     pub kept_sha256: Option<String>,
+    /// Every record of this case it could be, when that is more than one.
+    pub candidates: Vec<String>,
 }
 
 impl NotMerged {
     /// Both contents were known here, and they differ.
     pub fn differs(&self) -> bool {
-        self.sha256.is_some() && self.kept_sha256.is_some()
+        self.candidates.is_empty() && self.sha256.is_some() && self.kept_sha256.is_some()
     }
 
     fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut row = serde_json::json!({
             "id": self.id, "source_path": self.source_path, "sha256": self.sha256,
             "kept_id": self.kept_id, "kept_sha256": self.kept_sha256,
             "content": if self.differs() { "different" } else { "not-compared" },
-        })
+        });
+        if !self.candidates.is_empty() {
+            row["candidates"] = self.candidates.clone().into();
+        }
+        row
     }
 }
 
@@ -144,16 +150,18 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
         .canonicalize()
         .map_err(|err| format!("failed to canonicalize case directory: {err}"))?;
     let mut existing_lines = load_target_lines(case_dir)?;
-    let mut positions_by_path: HashMap<String, usize> = existing_lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            let value: serde_json::Value =
-                serde_json::from_str(line).expect("validated target record");
-            // R5-P3: lossless file identity (raw form of a non-Unicode name).
-            (crate::model::record_path_key(&value), i)
-        })
-        .collect();
+    // Several only where an older version stored one Windows path under
+    // several ids. A merge never adds another.
+    let mut positions_by_path: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, line) in existing_lines.iter().enumerate() {
+        let value: serde_json::Value = serde_json::from_str(line).expect("validated target record");
+        // R5-P3: lossless file identity (raw form of a non-Unicode name).
+        positions_by_path
+            .entry(crate::model::record_path_key(&value))
+            .or_default()
+            .push(i);
+    }
+    warn_respelled(case_dir, &existing_lines);
 
     // sha256 -> first record id, for duplicate marking. Unhashed records
     // never deduplicate (nothing trustworthy to compare on).
@@ -199,6 +207,7 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
         }
         let source_lines = checked_index_lines(&source_root, true)
             .map_err(|e| format!("source {}: {e}", source_dir.display()))?;
+        warn_respelled(source_dir, &source_lines);
         // Read annotations up front too: an unreadable source database must
         // fail the merge before anything is written, never drop its marks.
         let annotations = load_source_annotations(&source_root)?;
@@ -235,27 +244,48 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
             // R5-P3: two distinct non-Unicode names share one lossy display
             // spelling; only the lossless key tells them apart.
             let path_key = crate::model::record_path_key(&value);
-            if let Some(&position) = positions_by_path.get(&path_key) {
+            if let Some(positions) = positions_by_path.get(&path_key) {
+                let digest = recorded_digest(&value);
+                let records: Vec<serde_json::Value> = positions
+                    .iter()
+                    .map(|&position| serde_json::from_str(&existing_lines[position]))
+                    .collect::<Result<_, _>>()
+                    .map_err(|err| format!("invalid merged record: {err}"))?;
+                let mut matching = (0..records.len()).filter(|&i| {
+                    recorded_digest(&records[i])
+                        .zip(digest.as_ref())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                });
+                let first = matching.next();
+                // Equal to several: its marks belong to one of them, and
+                // nothing tells which.
+                let candidates: Vec<String> = match (first, matching.next()) {
+                    (Some(_), Some(_)) => records.iter().map(|r| string_field(r, "id")).collect(),
+                    _ => Vec::new(),
+                };
+                let position = positions[first.unwrap_or(0)];
                 let mut kept: serde_json::Value =
                     serde_json::from_str(&existing_lines[position])
                         .map_err(|err| format!("invalid merged record: {err}"))?;
                 // Both observations name the same location. Reading it now
                 // cannot recover either card's missing historical digest.
-                let (kept_sha256, sha256) = (recorded_digest(&kept), recorded_digest(&value));
-                let same = kept_sha256
-                    .as_ref()
-                    .zip(sha256.as_ref())
-                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+                let (kept_sha256, sha256) = (recorded_digest(&kept), digest);
+                let same = first.is_some() && candidates.is_empty();
                 let mut provenance =
                     serde_json::json!({"source_case": &*source_root, "record": value});
                 if !same {
-                    provenance["identity_conflict"] = true.into();
+                    if candidates.is_empty() {
+                        provenance["identity_conflict"] = true.into();
+                    } else {
+                        provenance["candidates"] = candidates.clone().into();
+                    }
                     let record = NotMerged {
                         id: original_id.clone(),
                         source_path: source_path.clone(),
                         sha256,
                         kept_id: string_field(&kept, "id"),
                         kept_sha256,
+                        candidates,
                     };
                     let hash = |sha: &Option<String>| match sha {
                         Some(sha) => format!("sha256 {sha}"),
@@ -270,7 +300,11 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                         },
                         source_root.display(),
                         hash(&record.sha256),
-                        record.kept_id,
+                        if record.candidates.is_empty() {
+                            record.kept_id.clone()
+                        } else {
+                            record.candidates.join(" or ")
+                        },
                         hash(&record.kept_sha256),
                     );
                     not_merged.push(record);
@@ -327,7 +361,7 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
                 new_id: new_id.clone(),
                 source_path: source_path.clone(),
             });
-            positions_by_path.insert(path_key, existing_lines.len());
+            positions_by_path.insert(path_key, vec![existing_lines.len()]);
             existing_lines.push(merged_line);
             merged += 1;
         }
@@ -539,6 +573,21 @@ pub(crate) fn load_target_lines(case_dir: &Path) -> Result<Vec<String>, String> 
     checked_index_lines(case_dir, false)
 }
 
+fn warn_respelled(case_dir: &Path, lines: &[String]) {
+    let paths = lines
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|row| {
+            (
+                crate::model::record_path_key(&row),
+                string_field(&row, "id"),
+            )
+        });
+    if let Some(warning) = crate::scan::respelled_warning(paths) {
+        eprintln!("warning: {}: {warning}", case_dir.display());
+    }
+}
+
 fn checked_index_lines(case_dir: &Path, source: bool) -> Result<Vec<String>, String> {
     let role = if source { "source" } else { "target" };
     let jsonl = read_index_lines(case_dir, source)?;
@@ -567,7 +616,9 @@ fn checked_index_lines(case_dir: &Path, source: bool) -> Result<Vec<String>, Str
             ));
         }
         // R5-P3: records are told apart by their lossless file identity.
-        let key = crate::model::record_path_key(&value);
+        // Rows an older version stored apart for one Windows path pass, each
+        // under its own id.
+        let key = crate::model::record_stored_key(&value);
         if let Some(prior) = paths_by_id.insert(id.clone(), key.clone())
             && prior != key
         {
@@ -617,6 +668,29 @@ fn checked_index_lines(case_dir: &Path, source: bool) -> Result<Vec<String>, Str
             }
             records_by_path.insert(key, (value, lines.len()));
             lines.push(line);
+        }
+    }
+    // A replacement cut short before SQLite: the old version is live there
+    // and history in JSONL. The next scan finishes it; it is no second record.
+    for (current, _) in records_by_path.values() {
+        for old in current["previous_versions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let live = records_by_path.get(&crate::model::record_stored_key(old));
+            if live.is_some_and(|(row, _)| {
+                row["id"] == old["id"]
+                    && row["sha256"] == old["sha256"]
+                    && row["size_bytes"] == old["size_bytes"]
+                    && row["modified_unix"] == old["modified_unix"]
+            }) {
+                return Err(format!(
+                    "merge refuses conflicting {role} path {} for {}; repair stores and marks first",
+                    string_field(old, "source_path"),
+                    string_field(current, "id")
+                ));
+            }
         }
     }
     Ok(lines)
@@ -1457,10 +1531,99 @@ mod tests {
             assert_eq!(jsonl_ids(&target).len(), 1);
             let index = target.join("db/videos.jsonl");
             fs::write(&index, format!("{a}{b}")).unwrap();
-            assert!(scan().unwrap_err().contains("vid_000002"));
+            // Versions that told the other spellings apart left such cases.
+            if [r"\\?\C:", r"\\?\UNC"]
+                .iter()
+                .any(|old| extended.starts_with(old))
+            {
+                assert!(scan().unwrap_err().contains("vid_000002"));
+            } else {
+                scan().unwrap();
+                fs::remove_dir_all(source).unwrap();
+                fs::remove_dir_all(target).unwrap();
+                continue;
+            }
             assert_eq!(fs::read_to_string(index).unwrap(), format!("{a}{b}"));
             fs::remove_dir_all(source).unwrap();
             fs::remove_dir_all(target).unwrap();
+        }
+    }
+
+    /// Older versions told `C:\` and `C:/` apart and stored one path twice.
+    /// Such a case stays usable, and nothing chooses between equal records.
+    #[test]
+    fn a_path_stored_twice_by_an_older_version_does_not_lock_the_case() {
+        let (plain, other) = (r"C:\영상\a.mp4", "C:/영상/a.mp4");
+        for same in [true, false] {
+            let second = if same { "aa" } else { "bb" };
+            let a = row("vid_000001", &json_escape(plain), 3, Some("aa"));
+            let b = row("vid_000002", other, 3, Some(second));
+            let old = temp_case("twice-old", Some(&format!("{a}{b}")));
+            let rows = [&a, &b]
+                .map(|line| row_from_value(&serde_json::from_str(line).unwrap(), line.trim()));
+            upsert_indexed_rows(&old, &rows, 1).unwrap();
+            annotate(&old, "vid_000001", "important", Some("one"), None, &[]);
+            annotate(&old, "vid_000002", "important", Some("two"), None, &[]);
+            let check = || {
+                let ids = |rows: Vec<serde_json::Value>| -> Vec<_> {
+                    rows.iter()
+                        .map(|r| (string_field(r, "id"), string_field(r, "source_path")))
+                        .collect()
+                };
+                let stored = crate::case_db::load_video_record_lines(&old).unwrap();
+                let stored = stored.iter().map(|l| serde_json::from_str(l).unwrap());
+                let expected = [
+                    ("vid_000001".to_string(), plain.to_string()),
+                    ("vid_000002".to_string(), other.to_string()),
+                ];
+                assert_eq!(ids(jsonl_ids(&old)), expected);
+                assert_eq!(ids(stored.collect()), expected);
+            };
+
+            let empty = old.join("empty");
+            fs::create_dir(&empty).unwrap();
+            for mode in [
+                crate::checkpoint::ResumeMode::Auto,
+                crate::checkpoint::ResumeMode::Disabled,
+            ] {
+                let result =
+                    crate::scan::scan_folder(&old, &empty, &Default::default(), mode, None)
+                        .unwrap();
+                assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+                assert!(result.warnings[0].contains("vid_000001·vid_000002"));
+                check();
+            }
+
+            // As the source: one record arrives, never both.
+            let target = temp_case("twice-target", None);
+            let result = merge_cases(&target, std::slice::from_ref(&old)).unwrap();
+            assert_eq!(jsonl_ids(&target).len(), 1);
+            assert_eq!(result.sources[0].not_merged.len(), usize::from(!same));
+            let note = mark_of(&target, "vid_000001").unwrap().note.unwrap();
+            assert!(note.starts_with("one"), "{note}");
+            assert_eq!(note.contains("two"), same, "{note}");
+
+            // As the destination of a third spelling.
+            let third = row("vid_000001", "c:/영상/a.mp4", 3, Some(second));
+            let source = temp_case("twice-source", Some(&third));
+            annotate(&source, "vid_000001", "important", Some("three"), None, &[]);
+            let result = merge_cases(&old, std::slice::from_ref(&source)).unwrap();
+            check();
+            let notes =
+                ["vid_000001", "vid_000002"].map(|id| mark_of(&old, id).unwrap().note.unwrap());
+            assert_eq!(notes[0], "one");
+            let held = &result.sources[0].not_merged;
+            if same {
+                assert_eq!(notes[1], "two");
+                assert_eq!(held[0].candidates, ["vid_000001", "vid_000002"]);
+                assert!(!held[0].differs());
+            } else {
+                assert!(notes[1].contains("three"), "{}", notes[1]);
+                assert!(held.is_empty());
+            }
+            for dir in [old, target, source] {
+                fs::remove_dir_all(dir).unwrap();
+            }
         }
     }
 

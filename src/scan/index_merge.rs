@@ -4,6 +4,9 @@ use super::*;
 pub(super) struct IdRegistry {
     pub(super) ids_by_source: HashMap<String, String>,
     pub(super) next_number: usize,
+    /// Paths that several SQLite rows and no JSONL row name, by spellings
+    /// older versions told apart: nothing says which id is the file's.
+    pub(super) undecided: HashSet<String>,
 }
 
 impl IdRegistry {
@@ -25,11 +28,116 @@ impl IdRegistry {
 /// form keeps video ids stable across binary upgrades, and finds one file
 /// under every spelling of its drive or share.
 pub(super) fn normalize_source_key(source_path: &str) -> String {
-    crate::util::windows_path_spelling(source_path).unwrap_or_else(|| {
-        crate::util::strip_windows_extended_prefix(Path::new(source_path))
-            .to_string_lossy()
-            .to_string()
-    })
+    crate::util::windows_path_spelling(source_path).unwrap_or_else(|| stored_spelling(source_path))
+}
+
+/// The key of versions that told `C:\`, `c:\` and `C:/` apart. Their indexes
+/// can hold a file under several ids, which stay usable; two ids under one
+/// such key never were.
+pub(crate) fn stored_spelling(source_path: &str) -> String {
+    crate::util::strip_windows_extended_prefix(Path::new(source_path))
+        .to_string_lossy()
+        .to_string()
+}
+
+/// Records that older versions stored for one Windows path under several
+/// ids, by the path's key.
+pub(super) fn respelled_records(
+    records: &[IndexedRecordLine],
+) -> HashMap<String, Vec<IndexedRecordLine>> {
+    let mut by_key: HashMap<String, Vec<&IndexedRecordLine>> = HashMap::new();
+    for record in records {
+        // Only Windows paths have more than one spelling.
+        if crate::util::windows_path_spelling(&record.source_path).is_some() {
+            by_key.entry(record.key()).or_default().push(record);
+        }
+    }
+    by_key.retain(|_, records| {
+        records
+            .iter()
+            .any(|record| record.id != records[0].id && record.spelling() != records[0].spelling())
+    });
+    by_key
+        .into_iter()
+        .map(|(key, records)| (key, records.into_iter().cloned().collect()))
+        .collect()
+}
+
+/// One warning for all paths (`(source key, id)`) stored under several ids.
+pub(crate) fn respelled_warning(paths: impl Iterator<Item = (String, String)>) -> Option<String> {
+    let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
+    for (key, id) in paths {
+        if crate::util::windows_path_spelling(&key).is_some() {
+            by_key.entry(key).or_default().push(id);
+        }
+    }
+    let mut groups: Vec<String> = by_key
+        .into_values()
+        .filter_map(|mut ids| {
+            ids.sort();
+            ids.dedup();
+            (ids.len() > 1).then(|| ids.join("·"))
+        })
+        .collect();
+    if groups.is_empty() {
+        return None;
+    }
+    groups.sort();
+    Some(format!(
+        "이전 판의 색인에 드라이브 문자의 대소문자나 구분자만 다르게 적힌 같은 경로가 여러 번호로 들어 있습니다: {}. 기록과 메모는 모두 그대로 둡니다.",
+        groups.join(", ")
+    ))
+}
+
+/// The one of several records of a path that describes the file there now:
+/// by hash, or by size and mtime where none was recorded. `None` when none
+/// or more than one does.
+pub(super) fn matching_record<'a>(
+    records: &'a [IndexedRecordLine],
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Option<&'a IndexedRecordLine> {
+    let mut same_size = records
+        .iter()
+        .filter(|line| line.record.size_bytes == metadata.len());
+    let digest = same_size
+        .clone()
+        .any(|line| line.record.sha256.is_some())
+        .then(|| hash_with_restat(path, metadata).0)
+        .flatten();
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    let describes = |line: &&IndexedRecordLine| match &line.record.sha256 {
+        Some(hash) => digest
+            .as_ref()
+            .is_some_and(|now| now.eq_ignore_ascii_case(hash)),
+        None => modified.is_some_and(|now| {
+            line.record.modified_unix == Some(now.as_secs())
+                && line
+                    .record
+                    .modified_nanos
+                    .is_none_or(|nanos| nanos == now.subsec_nanos())
+        }),
+    };
+    let found = same_size.find(describes)?;
+    same_size.find(describes).is_none().then_some(found)
+}
+
+pub(super) fn undecided_warning(path: &Path, records: &[IndexedRecordLine]) -> String {
+    if records.is_empty() {
+        return format!(
+            "{}: 케이스 DB에만 여러 번호로 남아 있는 경로여서 이 파일은 갱신하지 않았습니다. 기록과 메모는 그대로 둡니다.",
+            path.display()
+        );
+    }
+    let ids: Vec<_> = records.iter().map(|line| line.id.as_str()).collect();
+    format!(
+        "{}: 같은 경로의 기록 {} 가운데 지금 파일과 맞는 하나를 정할 수 없어 이 파일은 갱신하지 않았습니다. 기록과 메모는 그대로 둡니다.",
+        path.display(),
+        ids.join("·")
+    )
 }
 
 /// Warns of Windows paths (`(source key, id)`) that differ only in letter
@@ -86,6 +194,15 @@ impl IndexedRecordLine {
     /// Lossless id key of this record's source (see [`source_key`]).
     pub(super) fn key(&self) -> String {
         source_key(&self.record.source_path)
+    }
+
+    /// [`stored_spelling`] of the source, as lossless as [`Self::key`].
+    pub(super) fn spelling(&self) -> String {
+        let display = stored_spelling(&self.source_path);
+        match crate::model::path_raw_hex(&self.record.source_path) {
+            None => display,
+            Some(raw) => format!("{display}\0{raw}"),
+        }
     }
 
     pub(super) fn from_record(record: &VideoRecord) -> Self {
@@ -177,66 +294,76 @@ pub(super) fn load_existing_video_ids(case_dir: &Path) -> Result<IdRegistry, Str
     let jsonl_ids = existing
         .iter()
         .map(|record| record.id.clone())
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<HashSet<_>>();
 
+    let mut unpublished = HashMap::new();
+    let mut undecided = HashSet::new();
     for record in case_db::load_video_ids(case_dir)? {
         if let Some(number) = record.id.strip_prefix("vid_").and_then(parse_usize) {
             max_number = max_number.max(number);
         }
         if !jsonl_ids.contains(&record.id) {
-            ids_by_source.insert(normalize_source_key(&record.source_path), record.id);
+            let key = normalize_source_key(&record.source_path);
+            let known = unpublished
+                .insert(stored_spelling(&record.source_path), record.id.clone())
+                .is_some();
+            if ids_by_source.insert(key.clone(), record.id).is_some() && !known {
+                undecided.insert(key);
+            }
         }
     }
 
     let mut stored = None;
-    let mut live: HashMap<String, &VideoRecord> = HashMap::new();
+    let mut live: HashMap<String, Vec<&IndexedRecordLine>> = HashMap::new();
     for record in &existing {
         if let Some(number) = record.id.strip_prefix("vid_").and_then(parse_usize) {
             max_number = max_number.max(number);
         }
         let key = record.key();
-        // One id under two spellings of a path converges to one row, which
-        // must not drop another recording.
-        if let Some(first) = live.insert(key.clone(), &record.record)
-            && first.id == record.id
-            && !same_observation(first, &record.record)
-        {
-            return Err(format!(
-                "conflicting scan id {}: {} and {} name one file, but their recorded contents differ or cannot be compared; index not replaced",
-                record.id,
-                first.source_path.display(),
-                record.source_path
-            ));
-        }
-        if let Some(prior) = ids_by_source.get(&key)
-            && prior != &record.id
-        {
-            // Two live JSONL ids always conflict. Only SQLite can lag
-            // behind publication, and only a preserved version can retire.
-            let retired = if jsonl_ids.contains(prior) {
-                false
-            } else {
-                let db = match &stored {
-                    Some(db) => db,
-                    None => stored.insert(case_db::open_readonly_case_db(&case_db::case_db_path(
-                        case_dir,
-                    ))?),
-                };
-                record.preserves_version(db, prior)?
-            };
-            if !retired {
-                return Err(format!(
-                    "conflicting scan ids {prior} and {} for {}; index not replaced",
-                    record.id, record.source_path
-                ));
+        let spelling = record.spelling();
+        let conflict = |prior: &str| {
+            format!(
+                "conflicting scan ids {prior} and {} for {}; index not replaced",
+                record.id, record.source_path
+            )
+        };
+        let same_path = live.entry(key.clone()).or_default();
+        for first in same_path.iter() {
+            // One id under two spellings of a path converges to one row,
+            // which must not drop another recording.
+            if first.id == record.id {
+                if !same_observation(&first.record, &record.record) {
+                    return Err(format!(
+                        "conflicting scan id {}: {} and {} name one file, but their recorded contents differ or cannot be compared; index not replaced",
+                        record.id, first.source_path, record.source_path
+                    ));
+                }
+            } else if first.spelling() == spelling {
+                return Err(conflict(&first.id));
             }
         }
+        same_path.push(record);
+        // Only SQLite can lag behind publication, and only a preserved
+        // version can retire.
+        if let Some(prior) = unpublished.get(&spelling) {
+            let db = match &stored {
+                Some(db) => db,
+                None => stored.insert(case_db::open_readonly_case_db(&case_db::case_db_path(
+                    case_dir,
+                ))?),
+            };
+            if !record.preserves_version(db, prior)? {
+                return Err(conflict(prior));
+            }
+        }
+        undecided.remove(&key);
         ids_by_source.insert(key, record.id.clone());
     }
 
     Ok(IdRegistry {
         ids_by_source,
         next_number: max_number + 1,
+        undecided,
     })
 }
 
@@ -260,11 +387,27 @@ pub(super) fn merge_existing_with_scan(
         .collect::<HashMap<_, _>>();
 
     let mut merged = Vec::new();
-    let mut updated_keys = std::collections::HashSet::new();
-    let mut stale_keys = std::collections::HashSet::new();
+    let mut updated_keys = HashSet::new();
+    let mut stale_keys = HashSet::new();
     let mut image_stamps = HashMap::new();
-    for existing in load_existing_record_lines(case_dir)? {
-        let key = existing.key();
+    let records = load_existing_record_lines(case_dir)?;
+    let respelled = respelled_records(&records);
+    for existing in records {
+        let mut key = existing.key();
+        // Records an older version stored apart stay apart: the scan
+        // updates the one with its id, the others are decided on their own.
+        if respelled.contains_key(&key) {
+            let updated = current_by_source
+                .get(&key)
+                .filter(|updated| updated.id == existing.id);
+            key = format!("{key}\0{}", existing.id);
+            if let Some(updated) = updated {
+                if updated_keys.insert(key) {
+                    merged.push(updated.with_history(&existing)?);
+                }
+                continue;
+            }
+        }
         if let Some(updated) = current_by_source.get(&key) {
             // Legacy and clean spellings of one file may both exist in old
             // indexes; converge to a single refreshed record.
@@ -294,7 +437,7 @@ pub(super) fn merge_existing_with_scan(
     let existing_sources = merged
         .iter()
         .map(IndexedRecordLine::key)
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<HashSet<_>>();
     for record in result.records.iter().map(IndexedRecordLine::from_record) {
         if !existing_sources.contains(&record.key()) {
             merged.push(record);
