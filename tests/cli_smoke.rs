@@ -669,6 +669,51 @@ fn export_batch_skips_recovery_items_from_viewer_selections() {
 }
 
 #[test]
+fn skipped_recovery_does_not_make_a_failed_export_successful() {
+    let root = unique_temp_dir("failed-export");
+    let case = root.join("case");
+    assert_success(&run(&["init-case", path(&case)]));
+    let selection = root.join("selection.json");
+    fs::write(
+        &selection,
+        r#"{"items":[{"selector":"vid_000001","action":"export"},
+                     {"selector":"fls:42","action":"recover"}]}"#,
+    )
+    .unwrap();
+    let result = run(&["export-batch", path(&case), path(&selection)]);
+    let dry = run(&["export-batch", path(&case), path(&selection), "--dry-run"]);
+    let log = fs::read_to_string(case.join("artifacts/logs/batch-log.jsonl")).unwrap();
+    let row: serde_json::Value = serde_json::from_str(&log).unwrap();
+    let db = rusqlite::Connection::open(case.join("db/case.db")).unwrap();
+    let failures: u32 = db
+        .query_row(
+            "SELECT count(*) FROM jobs WHERE job_type='export-batch' AND status='failed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        (
+            row["ok"].as_u64(),
+            row["failed"].as_u64(),
+            row["skipped"].as_u64()
+        ),
+        (Some(0), Some(1), Some(1))
+    );
+    assert_eq!(
+        (result.status.success(), dry.status.success(), failures),
+        (false, false, 2)
+    );
+    for output in [result, dry] {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("[failed] vid_000001"), "{stdout}");
+        assert!(stdout.contains("use recover-batch"), "{stdout}");
+    }
+}
+
+#[test]
 fn case_binding_rejects_cross_case_imports_before_side_effects() {
     let root = unique_temp_dir("cli-case-binding");
     let case_dir = root.join("case");
