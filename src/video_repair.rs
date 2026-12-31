@@ -809,15 +809,12 @@ fn boxes(data: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> 
             0 => (end - p, 8),
             size => (size as usize, 8),
         };
-        if size < header {
+        if size < header || header > end - p {
             break;
         }
         let box_end = p.saturating_add(size).min(end);
         out.push((kind, p + header, box_end));
-        if p + size > end {
-            break;
-        }
-        p += size;
+        p = box_end;
     }
     out
 }
@@ -2142,6 +2139,19 @@ mod tests {
         assert_eq!(mdat_ranges(data), [(8, 12), (28, 32)]);
         let unsized_box = b"\0\0\0\x08mdat\0\0\0\x02\x65\x88";
         assert_eq!(mdat_ranges(unsized_box), [(8, unsized_box.len())]);
+    }
+
+    #[test]
+    fn damaged_large_mdat_keeps_the_available_payload() {
+        let mut file = b"\0\0\0\x08free\0\0\0\x01mdat".to_vec();
+        file.extend_from_slice(&u64::MAX.to_be_bytes());
+        let payload = avcc_nal(0x65, IDR_SLICE, 40);
+        file.extend_from_slice(&payload);
+        let (start, end) = mdat_range(&file);
+        assert_eq!(&file[start..end], payload);
+        assert_eq!(walk_nals(&file, start, end, &h264_config()).slices, 1);
+        // A partial extended header cannot borrow bytes from the next box.
+        assert_eq!(boxes(&file, 0, 20), [(*b"free", 8, 8)]);
     }
 
     #[test]
