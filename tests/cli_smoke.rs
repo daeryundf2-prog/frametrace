@@ -189,6 +189,47 @@ fn review_annotations_roundtrip_and_explicit_removals_preserve_unrelated_rows() 
 }
 
 #[test]
+fn import_marks_without_a_time_preserves_the_original_decision_time() {
+    use frametrace::case_db::{load_review_mark_history, load_review_marks, load_review_revisions};
+
+    let root = unique_temp_dir("marks-time");
+    let case_dir = root.join("case");
+    assert_success(&run(&["init-case", path(&case_dir)]));
+    let input = root.join("marks.json");
+    let import = |marks: serde_json::Value| {
+        fs::write(&input, serde_json::json!({"marks":marks}).to_string()).unwrap();
+        assert_success(&run(&["import-marks", path(&case_dir), path(&input)]));
+    };
+    import(serde_json::json!([
+        {"id":"a","status":"important","marked_unix":123,"note":"확인"},
+        {"id":"b","status":"reviewed","marked_unix":456}
+    ]));
+    import(serde_json::json!([
+        {"id":"a","status":"important","note":"확인"},
+        {"id":"b","status":"reviewed","marked_unix":789}
+    ]));
+    let marks = load_review_marks(&case_dir).unwrap();
+    let revisions = load_review_revisions(&case_dir).unwrap();
+    let history = load_review_mark_history(&case_dir, Some("a")).unwrap();
+    assert_eq!(
+        (marks[0].marked_unix, revisions["a"], history.len()),
+        (123, 1, 1)
+    );
+    assert_eq!((marks[1].marked_unix, revisions["b"]), (789, 2));
+
+    import(serde_json::json!([
+        {"id":"a","status":"important","note":"추가"},
+        {"id":"b","status":"needs_verification"}
+    ]));
+    let marks = load_review_marks(&case_dir).unwrap();
+    assert_eq!(marks[0].note.as_deref(), Some("추가"));
+    assert_eq!(marks[0].marked_unix, 123);
+    assert_eq!(marks[1].status, "needs_verification");
+    assert!(marks[1].marked_unix > 789);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn export_marks_restores_full_and_one_sided_ranges() {
     let root = unique_temp_dir("marks-ranges");
     let case_dir = root.join("case");
