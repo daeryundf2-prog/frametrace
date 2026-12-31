@@ -408,6 +408,34 @@ fn modified_at(fat: &mut Fat32Builder, file: &crate::fatfs::tests::FileRef, minu
 }
 
 #[test]
+fn client_summary_does_not_deny_reuse_after_both_recordings_are_deleted() {
+    let mut fat = Fat32Builder::new(1, 200);
+    let old = fat.add_file(2, "20260304_100500.MP4", &mp4_bytes(1, 4096));
+    modified_at(&mut fat, &old, 6);
+    fat.delete(&old, false);
+    let taken = fat.place(old.clusters[0], old.clusters.len());
+    let new = fat.add_file_in(2, "20260304_103000.MP4", &mp4_bytes(2, 4096), taken);
+    modified_at(&mut fat, &new, 31);
+    fat.delete(&new, false);
+
+    let case = case_with_image("summary-reuse", &fat.build(), 0, true);
+    fs::write(case.join("db/videos.jsonl"), "").unwrap();
+    scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    let first = candidate(&rows, "20260304_100500.MP4");
+    assert_eq!(first.grade, "intact");
+    assert_eq!(first.replaced_by[0].card_path, "20260304_103000.MP4");
+    assert!(!first.replaced_by[0].live);
+    let moment = crate::client_summary::Moment::parse("2026-03-04 10:05", 0, 1).unwrap();
+    let html = crate::client_summary::render(&case, &moment).unwrap();
+    fs::remove_dir_all(case).unwrap();
+    let row = html.lines().find(|l| l.contains("10:05</td>")).unwrap();
+    assert!(row.contains("10:30"), "{row}");
+    assert!(!row.contains("아직 다른 영상이 쓰지 않았습니다"), "{row}");
+    assert!(row.contains("알 수 없습니다"), "{row}");
+}
+
+#[test]
 fn footage_behind_a_live_recording_is_found_and_the_overwriting_is_named() {
     let size = 4 * 1024 * 1024;
     let old = preallocated_avi(0x11, 1200, &vec![0u8; size]);
