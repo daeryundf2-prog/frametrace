@@ -338,15 +338,15 @@ impl IndexedRecordLine {
     }
 
     pub(super) fn mark_stale(mut self, stale_since_unix: u64) -> Self {
-        // Stale markers are appended to the stored JSONL verbatim line so the
-        // published record contract (field order, spelling) stays byte-stable
-        // for already-indexed evidence. serde_json re-serialization would
-        // reorder fields, so the edit stays textual.
-        self.json_line = set_json_field(
-            &set_json_field(&self.json_line, "index_status", "\"stale\""),
-            "stale_since_unix",
-            &stale_since_unix.to_string(),
-        );
+        let mut row: serde_json::Value =
+            serde_json::from_str(&self.json_line).expect("validated index record");
+        // A live rescan clears both fields; until then this is one absence.
+        if row["index_status"] == "stale" && row["stale_since_unix"].is_u64() {
+            return self;
+        }
+        row["index_status"] = "stale".into();
+        row["stale_since_unix"] = stale_since_unix.into();
+        self.json_line = row.to_string();
         self
     }
 }

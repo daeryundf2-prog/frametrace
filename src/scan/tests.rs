@@ -579,6 +579,56 @@ fn incremental_fixture(name: &str) -> (PathBuf, PathBuf) {
     (case_dir, source_dir)
 }
 
+#[test]
+fn missing_since_survives_other_scans_until_rediscovery() {
+    let (case, source) = incremental_fixture("first-missing");
+    let other = case.parent().unwrap().join("other");
+    fs::create_dir(&other).unwrap();
+    let file = source.join("a.mp4");
+    let options = ScanOptions {
+        use_ffprobe: false,
+        ..Default::default()
+    };
+    let mut empty = super::scan_folder(&case, &other, &options, ResumeMode::Auto, None).unwrap();
+    let detached = case.parent().unwrap().join("detached.mp4");
+    fs::write(&detached, b"clip").unwrap();
+    for first in [100, 200] {
+        fs::rename(&detached, &file).unwrap();
+        super::scan_folder(&case, &source, &options, ResumeMode::Auto, None).unwrap();
+        let index = case.join("db/videos.jsonl");
+        assert!(
+            !fs::read_to_string(&index)
+                .unwrap()
+                .contains("stale_since_unix")
+        );
+        fs::rename(&file, &detached).unwrap();
+        for at in [first, first + 1] {
+            empty.scanned_unix = at;
+            super::write_scan_outputs(&case, &empty).unwrap();
+        }
+        let row: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(index).unwrap()).unwrap();
+        assert_eq!(row["stale_since_unix"], first);
+        assert_eq!(row["id"], "vid_000001");
+        let stored = crate::case_db::load_video_record_lines(&case).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored[0]).unwrap(),
+            row
+        );
+        let path = case.join("db/timeline.jsonl");
+        crate::timeline::generate_timeline(&case, &path).unwrap();
+        let events: Vec<serde_json::Value> = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .filter(|e: &serde_json::Value| e["kind"] == "file-marked-stale")
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["ts_unix"], first);
+    }
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
+}
+
 fn read_jsonl_ids_with_hash(case_dir: &std::path::Path) -> Vec<(String, bool)> {
     let text = fs::read_to_string(case_dir.join("db/videos.jsonl")).unwrap();
     text.lines()
