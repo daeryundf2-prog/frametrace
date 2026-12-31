@@ -358,7 +358,8 @@ pub fn canonicalize_lossless(path: &std::path::Path) -> std::io::Result<PathBuf>
 /// R5-P3: lossless identity key of an indexed record's file — the display
 /// path, plus (after a NUL no real path contains) the raw encoding when the
 /// record carries one. Two distinct non-Unicode names that share one lossy
-/// display spelling get different keys; a UTF-8 path keeps its display key.
+/// display spelling get different keys. Unicode paths use the scan key,
+/// including for legacy Windows drive and UNC spellings.
 pub fn record_path_key(record: &serde_json::Value) -> String {
     let display = record
         .get("source_path")
@@ -370,7 +371,7 @@ pub fn record_path_key(record: &serde_json::Value) -> String {
         .filter(|raw| !raw.is_empty())
     {
         Some(raw) => format!("{display}\0{raw}"),
-        None => display.to_string(),
+        None => crate::scan::source_key(std::path::Path::new(display)),
     }
 }
 

@@ -150,7 +150,16 @@ pub(super) fn load_existing_video_ids(case_dir: &Path) -> Result<IdRegistry, Str
         if let Some(number) = record.id.strip_prefix("vid_").and_then(parse_usize) {
             max_number = max_number.max(number);
         }
-        ids_by_source.insert(record.key(), record.id);
+        let key = record.key();
+        if let Some(prior) = ids_by_source.get(&key)
+            && prior != &record.id
+        {
+            return Err(format!(
+                "conflicting scan ids {prior} and {} for {}; index not replaced",
+                record.id, record.source_path
+            ));
+        }
+        ids_by_source.insert(key, record.id);
     }
 
     Ok(IdRegistry {
