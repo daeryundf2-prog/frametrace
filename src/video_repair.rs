@@ -15,6 +15,7 @@
 //!   remuxes the Annex-B stream at that video's frame rate. Video only:
 //!   audio frames cannot be delimited without their table and are left out.
 
+use crate::frame_carve::UnitKind;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -976,10 +977,10 @@ impl AvccProbe {
         }
     }
 
-    /// `(unit length incl. prefix, is a slice)` when `head` starts a
+    /// `(unit length incl. prefix, slice role)` when `head` starts a
     /// plausible NAL unit; with `first` only a picture's first slice (or a
     /// parameter-set/SEI unit) qualifies.
-    pub(crate) fn unit(&self, head: &[u8], first: bool) -> Option<(u64, bool)> {
+    pub(crate) fn unit(&self, head: &[u8], first: bool) -> Option<(u64, UnitKind)> {
         let n = self.n;
         if head.len() < n + 2 {
             return None;
@@ -994,7 +995,7 @@ impl AvccProbe {
         if !is_slice(self.hevc, header) {
             // Parameter sets, SEI, AUD are small; a long one is a false
             // match whose length would swallow real frames.
-            return (len <= MAX_NON_SLICE_NAL).then_some(((n + len) as u64, false));
+            return (len <= MAX_NON_SLICE_NAL).then_some(((n + len) as u64, UnitKind::Other));
         }
         let header_len = if self.hevc { 2 } else { 1 };
         let payload = head.get(n + header_len..)?;
@@ -1013,7 +1014,12 @@ impl AvccProbe {
             (first_mb == 0, bits.ue()?)
         };
         let known = self.pps.is_empty() || self.pps.contains(&pps);
-        (known && (!first || is_first)).then_some(((n + len) as u64, true))
+        let kind = if is_first {
+            UnitKind::PictureStart
+        } else {
+            UnitKind::MoreSlices
+        };
+        (known && (!first || is_first)).then_some(((n + len) as u64, kind))
     }
 }
 
