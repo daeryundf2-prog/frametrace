@@ -131,6 +131,11 @@ const ARTIFACT_LOGS: [&str; 5] = [
 /// path to an existing file. Shared by validate-artifact and the batch
 /// commands so carved/recovered selectors work everywhere.
 pub fn resolve_artifact_path(case_dir: &Path, selector: &str) -> Result<PathBuf, String> {
+    // A bare video ID names only the indexed recording. A same-named
+    // local file can still be selected explicitly as ./vid_000001.
+    if crate::video_export::is_index_video_id(selector) {
+        return resolve_video_source(case_dir, selector);
+    }
     let direct = PathBuf::from(selector);
     if direct.is_file() {
         return canonicalize_display(&direct)
