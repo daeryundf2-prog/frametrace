@@ -905,10 +905,18 @@ fn fat32_alias_goes_only_to_the_file_the_entries_allow() {
         let time = le16(&fs.entries_mut(2)[red.index], 22);
         put16(&mut fs.entries_mut(2)[red.index], 22, time + (1 << 5));
         let [red_found, green_found] = layouts(&fs);
-        assert!(red_found.0.last_of_several);
-        assert_eq!(red_found.1, video);
-        assert_eq!(green_found.0.alias_refused, Some(AliasRefusal::Superseded));
-        assert!(green_found.1.is_empty());
+        if low < 2 {
+            // The number may have been cleared as a whole: no order helps.
+            for (layout, bytes) in [red_found, green_found] {
+                assert_eq!(layout.alias_refused, Some(AliasRefusal::Contested));
+                assert!(bytes.is_empty(), "{layout:?}");
+            }
+        } else {
+            assert!(red_found.0.last_of_several);
+            assert_eq!(red_found.1, video);
+            assert_eq!(green_found.0.alias_refused, Some(AliasRefusal::Superseded));
+            assert!(green_found.1.is_empty());
+        }
 
         // No time to order them by.
         let date = le16(&fs.entries_mut(2)[green.index], 24);

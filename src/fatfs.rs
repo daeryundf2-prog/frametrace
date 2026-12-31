@@ -1996,7 +1996,12 @@ impl<R: Read + Seek> Volume<R> {
             }
             several = true;
             match (key.written(), other.written()) {
-                (Some(mine), Some(theirs)) if mine != theirs => superseded |= mine < theirs,
+                // 0 and 1 are no data clusters: a recorder that clears the
+                // whole field leaves them on files from anywhere, and the
+                // last written need not be the one found.
+                (Some(mine), Some(theirs)) if low >= 2 && mine != theirs => {
+                    superseded |= mine < theirs;
+                }
                 _ => return Err(AliasRefusal::Contested),
             }
         }
