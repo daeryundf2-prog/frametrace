@@ -603,6 +603,7 @@ pub fn import_marks_quiet(
         marks_path,
         crate::selection::ImportKind::Marks,
     )?;
+    let mut inferred_times = std::collections::HashSet::new();
     let rows = marks_file
         .marks
         .iter()
@@ -611,7 +612,10 @@ pub fn import_marks_quiet(
                 Some(stamp) => stamp,
                 // A clock failure must not silently stamp epoch-adjacent
                 // times into the case record — fail the import instead.
-                None => now_unix()?,
+                None => {
+                    inferred_times.insert(entry.id.as_str());
+                    now_unix()?
+                }
             };
             Ok(case_db::ReviewMarkRow {
                 record_id: entry.id.clone(),
@@ -635,11 +639,12 @@ pub fn import_marks_quiet(
         deleted_ids: &marks_file.deleted_ids,
         base_revisions: marks_file.base_revisions.as_ref(),
     };
-    case_db::patch_review_annotations_v2(
+    case_db::patch_review_annotations_with_inferred_times(
         case_dir,
         &patch,
         marks_file.examiner.as_deref(),
         marks_file.client_id.as_deref(),
+        &inferred_times,
     )
 }
 
