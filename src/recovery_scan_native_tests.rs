@@ -594,6 +594,34 @@ fn a_carved_piece_is_credited_only_to_files_where_its_bytes_lie() {
 }
 
 #[test]
+fn a_clip_two_deleted_names_can_claim_is_listed_as_unknown_under_both() {
+    let mut fs = Fat32Builder::new(1, 0x1_0000 + 64);
+    fs.skip_to(0x1_0000);
+    let red = fs.add_file(2, "RED.MP4", &mp4_bytes(9, 3 * 512));
+    let green = fs.add_file(2, "GREEN.MP4", &mp4_bytes(8, 2 * 512));
+    fs.delete(&red, true);
+    fs.delete(&green, true);
+    fs.entries_mut(2)[green.index][26..28].copy_from_slice(&[0, 0]);
+    let case = case_with_image("contested", &fs.build(), 0, true);
+    let summary = scan_deleted_with(&case, None, Backend::Native).unwrap();
+    let rows = latest_candidates(&case);
+    fs::remove_dir_all(case).unwrap();
+    assert_eq!((summary.unknown, summary.intact), (2, 0));
+    for name in ["RED.MP4", "GREEN.MP4"] {
+        let row = candidate(&rows, name);
+        assert_eq!((row.grade.as_str(), row.image_offset), ("unknown", None));
+        assert!(row.byte_runs.is_empty());
+        assert!(
+            row.note.contains("어느 파일의 영상인지 알 수 없습니다"),
+            "{}",
+            row.note
+        );
+    }
+    // Neither name is given to the footage found there.
+    assert!(rows.iter().all(|row| row.former_files.is_empty()));
+}
+
+#[test]
 fn image_cut_is_not_evidence_of_overwriting() {
     let mut fs = ExfatBuilder::new(64);
     let cl = fs.cluster_bytes();

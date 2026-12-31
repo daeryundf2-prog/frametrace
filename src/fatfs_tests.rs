@@ -860,6 +860,60 @@ fn fat32_zeroed_high_word_is_resolved_against_the_container_header() {
     assert_eq!(layout.first_cluster, 10);
 }
 
+/// One clip on the card and two deleted names: the clip is never read under
+/// the other name, whether the low word is a data cluster (10) or not (0).
+#[test]
+fn fat32_alias_is_refused_when_another_entry_speaks_against_it() {
+    for low in [0u32, 10] {
+        let start = 0x1_0000 + low;
+        let mut fs = Fat32Builder::new(1, 0x1_0000 + 64);
+        fs.skip_to(start);
+        let video = mp4_bytes(9, 3 * 512);
+        let red = fs.add_file(2, "RED.MP4", &video);
+        let green = fs.add_file(2, "GREEN.MP4", &pattern(3, 2 * 512));
+        assert_eq!(red.first, start);
+        fs.delete(&red, false);
+        fs.delete(&green, true);
+        put16(&mut fs.entries_mut(2)[green.index], 26, low as u16);
+
+        // RED still states its high word: GREEN's zero is no trace of the
+        // deletion.
+        let mut volume = open(&fs.build());
+        let scan = scan_all(&mut volume);
+        let layout = volume
+            .layout(by_name(&scan, "GREEN.MP4"), &mp4_header)
+            .unwrap();
+        assert_eq!(layout.alias_refused, Some(AliasRefusal::HighWordKept));
+        assert_eq!((layout.alias, layout.first_cluster), (None, low));
+        assert_eq!(layout.runs.is_empty(), low == 0);
+        assert_ne!(read_out(&mut volume, &layout), video[..2 * 512]);
+        let layout = volume
+            .layout(by_name(&scan, "RED.MP4"), &mp4_header)
+            .unwrap();
+        assert_eq!(read_out(&mut volume, &layout), video);
+
+        // Both zeroed: the clip is either's.
+        put16(&mut fs.entries_mut(2)[red.index], 20, 0);
+        let mut volume = open(&fs.build());
+        let scan = scan_all(&mut volume);
+        for name in ["RED.MP4", "GREEN.MP4"] {
+            let layout = volume.layout(by_name(&scan, name), &mp4_header).unwrap();
+            assert_eq!(layout.alias_refused, Some(AliasRefusal::Contested));
+            assert!(layout.runs.is_empty(), "{layout:?}");
+        }
+
+        // An empty file claims no cluster.
+        put32(&mut fs.entries_mut(2)[green.index], 28, 0);
+        let mut volume = open(&fs.build());
+        let scan = scan_all(&mut volume);
+        let layout = volume
+            .layout(by_name(&scan, "RED.MP4"), &mp4_header)
+            .unwrap();
+        assert_eq!((layout.alias_refused, layout.first_cluster), (None, start));
+        assert_eq!(read_out(&mut volume, &layout), video);
+    }
+}
+
 #[test]
 fn fat32_deleted_low_words_zero_and_one_can_have_one_real_location() {
     // Keep only the boot sector, FATs, root and two tiny videos on disk.

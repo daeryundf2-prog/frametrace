@@ -18,7 +18,7 @@
 //! Microsoft "exFAT file system specification" (2019).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 /// Deepest folder nesting the walk follows.
@@ -152,6 +152,17 @@ pub struct Scan {
     pub limits: Vec<String>,
 }
 
+/// Why a zero high cluster word was not resolved to another cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasRefusal {
+    /// Another deleted entry still has its high word, so this recorder does
+    /// not clear it: the recorded cluster is taken as it stands.
+    HighWordKept,
+    /// More than one entry can claim the cluster found. Whose it is cannot
+    /// be told, and nothing is read for either.
+    Contested,
+}
+
 /// Where a deleted entry's bytes are, graded against the allocation now.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -173,6 +184,7 @@ pub struct Layout {
     /// them are free and hold the container header)`. Only a single match
     /// decides the location.
     pub alias: Option<(usize, usize)>,
+    pub alias_refused: Option<AliasRefusal>,
     /// The run stopped at a cluster allocated now (assumed layout).
     pub stopped_at_allocated: bool,
     /// The run reached the end of the volume or image.
@@ -196,7 +208,15 @@ pub struct Volume<R> {
     /// Data clusters addressable (cluster `2 .. 2 + cluster_count`), bounded
     /// by the image and the FAT.
     cluster_count: u64,
+    /// Data clusters the boot sector states, in the image or not.
+    declared_clusters: u64,
     root_cluster: u32,
+    /// FAT32, from the last walk: a deleted entry still has a high cluster
+    /// word that names a cluster of the volume.
+    high_word_kept: bool,
+    /// FAT32, from the last walk: how many deleted or lost files start at a
+    /// cluster, keyed by it and whether its high word may have been zeroed.
+    start_claims: HashMap<(u32, bool), usize>,
     /// One bit per data cluster: allocated now.
     alloc: Vec<u64>,
     limits: Vec<String>,
@@ -968,7 +988,10 @@ impl<R: Read + Seek> Volume<R> {
             fat_bytes: 0,
             heap_offset: 0,
             cluster_count: 0,
+            declared_clusters: 0,
             root_cluster: 0,
+            high_word_kept: false,
+            start_claims: HashMap::new(),
             alloc: Vec::new(),
             limits: Vec::new(),
             fat_cache: None,
@@ -1085,6 +1108,7 @@ impl<R: Read + Seek> Volume<R> {
             return Err("the volume has no data cluster within the image".to_string());
         }
         self.cluster_count = count;
+        self.declared_clusters = declared;
         self.alloc = vec![0u64; count.div_ceil(64) as usize];
         if u64::from(self.root_cluster) < 2 || u64::from(self.root_cluster) - 2 >= count {
             return Err(format!(
@@ -1468,6 +1492,13 @@ impl<R: Read + Seek> Volume<R> {
                 if entry.dot {
                     continue;
                 }
+                if self.kind == FsKind::Fat32
+                    && entry.deleted
+                    && !entry.hi_word_zero
+                    && u64::from(entry.first_cluster) < self.declared_clusters + 2
+                {
+                    self.high_word_kept = true;
+                }
                 if entry.is_dir {
                     if depth + 1 > MAX_DEPTH {
                         state.depth_limited = true;
@@ -1524,6 +1555,14 @@ impl<R: Read + Seek> Volume<R> {
                     state.entry_limited = true;
                     return Ok(());
                 }
+                // An empty file names cluster 0 without claiming any.
+                if self.kind == FsKind::Fat32 && !live && entry.size > 0 {
+                    let zeroed = entry.deleted && entry.hi_word_zero;
+                    *self
+                        .start_claims
+                        .entry((entry.first_cluster, zeroed))
+                        .or_default() += 1;
+                }
                 list.push(Entry {
                     name: entry.name,
                     folder: folder.clone(),
@@ -1553,6 +1592,8 @@ impl<R: Read + Seek> Volume<R> {
     fn walk_tree(&mut self) -> Res<(WalkState, Scan)> {
         let mut scan = Scan::default();
         let mut state = WalkState::default();
+        self.high_word_kept = false;
+        self.start_claims.clear();
         let root = self.root_cluster;
         let root_clusters = self.chain(root, MAX_DIR_CLUSTERS)?;
         state.starts.insert(root);
@@ -1712,7 +1753,8 @@ impl<R: Read + Seek> Volume<R> {
     /// first cluster is assumed, stopping at the first cluster allocated
     /// now. A FAT32 deleted entry whose high cluster word was zeroed has
     /// its aliases tried against `header_ok` (the container signature the
-    /// entry's extension implies; `None` = no rule).
+    /// entry's extension implies; `None` = no rule), unless the entries of
+    /// the last walk speak against it ([`AliasRefusal`]).
     pub fn layout(
         &mut self,
         entry: &Entry,
@@ -1750,7 +1792,10 @@ impl<R: Read + Seek> Volume<R> {
                 .collect();
             // Low words 0 and 1 are not data clusters. The only in-range
             // alias can still be a different location worth checking.
-            if aliases.iter().any(|&alias| alias != first) {
+            let ambiguous = aliases.iter().any(|&alias| alias != first);
+            if ambiguous && self.high_word_kept {
+                layout.alias_refused = Some(AliasRefusal::HighWordKept);
+            } else if ambiguous {
                 let mut matched = Vec::new();
                 for alias in &aliases {
                     // A cluster in use now starts another, live file.
@@ -1762,6 +1807,11 @@ impl<R: Read + Seek> Volume<R> {
                 }
                 layout.alias = Some((aliases.len(), matched.len()));
                 if let [only] = matched[..] {
+                    let claims = |key| self.start_claims.get(&key).copied().unwrap_or(0);
+                    if claims((low, true)) + claims((only, false)) > 1 {
+                        layout.alias_refused = Some(AliasRefusal::Contested);
+                        return Ok(layout);
+                    }
                     first = only;
                 }
             }

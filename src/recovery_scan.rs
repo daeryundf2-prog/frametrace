@@ -1613,6 +1613,7 @@ fn native_note(
     });
     let overwritten = layout.overwritten_units - layout.outside_units;
     let total = layout.total_units;
+    let contested = layout.alias_refused == Some(crate::fatfs::AliasRefusal::Contested);
     notes.push(match grade {
         "intact" if layout.exact => "데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다".to_string(),
         "intact" => "가정한 데이터 영역을 현재 다른 파일이 쓰고 있지 않습니다 — 나뉘어 저장된 파일이었다면 뒷부분이 다른 내용일 수 있습니다".to_string(),
@@ -1623,6 +1624,7 @@ fn native_note(
             "데이터 영역 {overwritten}/{total} 클러스터는 현재 다른 파일이 쓰고 있거나 읽을 수 없어 그 앞까지만 읽습니다"
         ),
         "overwritten" => "데이터 영역 전체를 현재 다른 파일이 쓰고 있습니다 — 원래 내용은 남아 있지 않을 가능성이 큽니다".to_string(),
+        _ if contested => "데이터 위치를 정할 수 없어 읽지 않습니다".to_string(),
         _ if layout.outside_units > 0 => format!(
             "데이터 영역 {total} 클러스터 중 현재 다른 파일이 쓰는 것으로 확인된 수: {overwritten}"
         ),
@@ -1636,7 +1638,13 @@ fn native_note(
     } else if layout.truncated {
         notes.push("기록된 파일 크기가 읽을 수 있는 볼륨 범위를 넘습니다".to_string());
     }
+    if layout.alias_refused == Some(crate::fatfs::AliasRefusal::HighWordKept) {
+        notes.push("첫 클러스터 상위 워드가 0이지만 다른 삭제 엔트리에는 상위 워드가 남아 있어 다른 위치를 추정하지 않고 기록된 값을 그대로 썼습니다 — 위치가 틀릴 수 있습니다".to_string());
+    }
     match layout.alias {
+        Some((tried, 1)) if contested => notes.push(format!(
+            "첫 클러스터 상위 워드가 0으로 지워져 있어 후보 {tried}개 중 컨테이너 헤더가 맞는 클러스터를 찾았지만, 둘 이상의 엔트리가 같은 위치를 가리킬 수 있어 어느 파일의 영상인지 알 수 없습니다"
+        )),
         Some((tried, 1)) => notes.push(format!(
             "첫 클러스터 상위 워드가 0으로 지워져 있어 후보 {tried}개 중 컨테이너 헤더가 맞는 클러스터를 골랐습니다"
         )),
@@ -1754,13 +1762,6 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
     let mut entry_units = Vec::new();
     let mut history = crate::place_history::PlaceHistory::new(unit);
     let mut places = Vec::new();
-    // A recorder that leaves the high cluster word of its deleted entries
-    // alone shows it on the entries of the higher clusters; a zero is then
-    // the recorded value and no trace of the deletion.
-    let keeps_high_word = scan
-        .entries
-        .iter()
-        .any(|entry| entry.deleted && !entry.hi_word_zero);
     for entry in &scan.entries {
         let extension = extension_of(&entry.name);
         let video = crate::tsk::path_has_video_extension(&entry.name);
@@ -1780,7 +1781,10 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         }
         summary.deleted_entries += 1;
         let overwritten = layout.overwritten_units - layout.outside_units;
-        let grade = if layout.outside_units > 0 && (overwritten == 0 || layout.runs.is_empty()) {
+        let contested = layout.alias_refused == Some(crate::fatfs::AliasRefusal::Contested);
+        let grade = if contested
+            || layout.outside_units > 0 && (overwritten == 0 || layout.runs.is_empty())
+        {
             "unknown"
         } else {
             grade(layout.total_units, overwritten)
@@ -1793,7 +1797,9 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         }
         // The first surviving run may start in the middle of an exFAT file.
         // Keep sniffed footage, but don't test it as the original header.
-        let image_offset = volume.cluster_offset(layout.first_cluster);
+        let image_offset = volume
+            .cluster_offset(layout.first_cluster)
+            .filter(|_| !contested);
         let missing_start = layout
             .runs
             .first()
@@ -1850,10 +1856,7 @@ pub(crate) fn native_candidates<R: Read + std::io::Seek>(
         }
         // A place the zeroed cluster word leaves open is not lined up.
         let place = image_offset
-            .filter(|_| match layout.alias {
-                None | Some((_, 1)) => true,
-                Some((_, matched)) => matched == 0 && keeps_high_word,
-            })
+            .filter(|_| matches!(layout.alias, None | Some((_, 1))))
             // A damaged 64-bit size claims no more than the volume holds.
             .map(|start| {
                 let heap = volume.cluster_count() * volume.cluster_bytes();
