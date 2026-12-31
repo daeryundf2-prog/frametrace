@@ -312,6 +312,11 @@ pub(super) fn record_is_unchanged(
     true
 }
 
+/// Whether the file is cut off and its record does not say so.
+pub(super) fn lacks_cut_off(probe: &ProbeSummary, path: &Path) -> bool {
+    probe.ok && probe.cut_off.is_none() && crate::cut_off::find(path).is_some()
+}
+
 /// Decodes the data lines of a checkpoint discarded for a fingerprint
 /// mismatch. Best effort: an undecodable line is skipped (it only costs a
 /// re-hash), never an error.

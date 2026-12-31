@@ -152,7 +152,8 @@ fn name_time(path: &str) -> Option<i64> {
 /// version, or without ffprobe, has them only there.
 struct ValidatedCuts {
     by_hash: HashMap<String, CutOff>,
-    /// The latest validation of each path, for rows without a hash.
+    /// The latest validation of each path that looked at the end of the
+    /// file, for rows without a hash.
     by_path: HashMap<String, (u64, Option<CutOff>)>,
     read_outs: std::sync::Arc<crate::read_out::ReadOuts>,
 }
@@ -171,8 +172,10 @@ impl ValidatedCuts {
             if let Some(cut) = &cut {
                 by_hash.insert(hash.to_ascii_lowercase(), cut.clone());
             }
-            let at = row.value["validated_unix"].as_u64().unwrap_or(0);
-            by_path.insert(crate::scan::source_key(Path::new(path)), (at, cut));
+            if row.value.get("cut_off").is_some() {
+                let at = row.value["validated_unix"].as_u64().unwrap_or(0);
+                by_path.insert(crate::scan::source_key(Path::new(path)), (at, cut));
+            }
         }
         Self {
             by_hash,
@@ -182,21 +185,22 @@ impl ValidatedCuts {
     }
 
     fn of(&self, row: &serde_json::Value) -> Option<CutOff> {
-        if let Ok(cut) = serde_json::from_value(row["cut_off"].clone()) {
-            return Some(cut);
-        }
         let id = row["id"].as_str().unwrap_or_default();
         if self.read_outs.foreign(id) {
             return None;
         }
+        let indexed: Option<CutOff> = serde_json::from_value(row["cut_off"].clone()).ok();
         let own = row["sha256"].as_str().map(str::to_owned);
         if let Some(hash) = self.read_outs.hash_of(id, own) {
-            return self.by_hash.get(&hash.to_ascii_lowercase()).cloned();
+            return indexed.or_else(|| self.by_hash.get(&hash.to_ascii_lowercase()).cloned());
         }
-        let (at, cut) = self.by_path.get(&crate::model::record_path_key(row))?;
-        // The file indexed later than it was validated may be another one.
-        cut.clone()
-            .filter(|_| row["modified_unix"].as_u64().is_none_or(|time| time <= *at))
+        match self.by_path.get(&crate::model::record_path_key(row)) {
+            // The file indexed later than it was validated may be another one.
+            Some((at, cut)) if row["modified_unix"].as_u64().is_none_or(|time| time <= *at) => {
+                cut.clone()
+            }
+            _ => indexed,
+        }
     }
 }
 
@@ -476,7 +480,7 @@ fn page_with_stale(
     let kept = count(&[State::Kept, State::Unopened]);
     let unopened = count(&[State::Unopened]);
     let shortened = count(&[State::Shortened]);
-    let header_only = count(&[State::HeaderOnly]) + unplaced.header_only;
+    let header_only = count(&[State::HeaderOnly]);
     let empty = count(&[State::Empty]);
     let copies: usize = found.iter().map(|r| r.copies).sum();
     let overwritten = count(&[State::Overwritten]);
@@ -556,6 +560,12 @@ fn page_with_stale(
             } else {
                 String::new()
             }
+        ));
+    }
+    if unplaced.header_only > 0 {
+        points.push(format!(
+            "파일 이름에 녹화 시각이 없는 파일 {}개는 잘려서 앞부분의 정보만 남아, 볼 수 있는 영상 내용이 없습니다.",
+            unplaced.header_only
         ));
     }
     if overwritten > 0 {
@@ -851,6 +861,9 @@ mod tests {
             row("/a/20261230_081800_F.mp4", Some("DD"), old.clone()),
             row("/a/20261230_081900_F.mp4", None, old.clone()),
             row("/a/other.mp4", Some("ee"), cut(5)),
+            row("/a/header.mp4", Some("ab"), cut(0)),
+            // Indexed while it was being copied, and completed since.
+            row("/a/20261230_082000_F.mp4", None, cut(5)),
         ];
         std::fs::write(root.join("db/videos.jsonl"), rows.join("\n")).unwrap();
         let page = || render(&root, &Moment::parse("2026-12-30 08:15", 0, 5).unwrap()).unwrap();
@@ -863,6 +876,7 @@ mod tests {
         let log = [
             validated("/a/20261230_081800_F.mp4", "dd", 200, cut(5)),
             validated("/a/20261230_081900_F.mp4", "ff", 200, cut(5)),
+            validated("/a/20261230_082000_F.mp4", "ac", 200, old.clone()),
             // Other bytes than the ones indexed.
             validated("/a/20261230_081500_F.mp4", "00", 200, cut(5)),
         ];
@@ -874,8 +888,9 @@ mod tests {
         let after = page();
         std::fs::remove_dir_all(root).unwrap();
         assert!(before.contains("<b>3개가 남아 있습니다.</b>"), "{before}");
-        assert!(before.contains("이와 별도로 1개는 파일이 중간에서 잘려"));
-        assert!(after.contains("<b>1개가 남아 있습니다.</b>"), "{after}");
+        assert!(before.contains("이와 별도로 2개는 파일이 중간에서 잘려"));
+        assert!(before.contains("녹화 시각이 없는 파일 1개는 잘려서"));
+        assert!(after.contains("<b>2개가 남아 있습니다.</b>"), "{after}");
         assert!(after.contains("이와 별도로 3개는 파일이 중간에서 잘려"));
         assert!(after.contains("앞부분의 정보만 남은 1개는"));
         assert!(after.contains("그중 1개는 파일이 중간에서 잘려"));

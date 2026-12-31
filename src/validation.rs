@@ -510,7 +510,13 @@ pub fn append_validation_log(
         optional_u32(result.probe.height),
         result.probe.ok,
         audit::optional_string(result.probe.error.as_deref()),
-        cut_off_field(&result.probe),
+        // `null` says that the end of the file was looked at. Older lines
+        // have no such field.
+        match &result.probe.cut_off {
+            Some(cut) => format!(",\"cut_off\":{}", cut.json()),
+            None if result.probe.ok => ",\"cut_off\":null".to_string(),
+            None => String::new(),
+        },
         json_escape(&command_version(
             &options.ffprobe_bin,
             &["ffprobe"],
@@ -521,7 +527,7 @@ pub fn append_validation_log(
     audit::append_chained_jsonl(&case_dir.join("evidence/logs/validation-log.jsonl"), &line)
 }
 
-/// Only written for a cut file, so other lines stay as they were.
+/// Only written for a cut file, so other index lines stay as they were.
 pub(crate) fn cut_off_field(probe: &ProbeSummary) -> String {
     probe
         .cut_off

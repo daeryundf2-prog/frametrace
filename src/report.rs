@@ -352,10 +352,11 @@ const videos = (Array.isArray(scan.videos) ? scan.videos : []).map(video => {{
 }}).map(video => {{
   // An index of an older version, or one made without ffprobe, learns of a
   // cut file from the validation of the same bytes.
-  if (video.cut_off || video.unconfirmed) return video;
+  if (video.unconfirmed || (video.cut_off && video.sha256)) return video;
   const latest = validationLog.filter(item => item?.target_path === video.source_path &&
     (video.sha256 ? String(item.target_sha256 || "").toLowerCase() === String(video.sha256).toLowerCase() : !video.source_path_raw_hex && fitsUnhashed(item, video))).at(-1);
-  return latest?.cut_off ? {{...video, cut_off: latest.cut_off}} : video;
+  // `null` says the end of the file was looked at: a copy that was completed.
+  return latest && "cut_off" in latest ? {{...video, cut_off: latest.cut_off}} : video;
 }});
 const cutText = cut => {{
   if (!cut) return "";

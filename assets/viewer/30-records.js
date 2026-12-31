@@ -1361,7 +1361,8 @@ const records = [
     const knownHash = read?.sha256 || video.sha256 || (!rawName && !video.listed_source && !unconfirmed && extractedShaByKey.get(normalizePath(video.source_path)));
     const validation = rawName || foreign ? null : boundValidation(video.source_path, knownHash, video);
     const needsCheck = !foreign && !validation && validationsByPath.has(normalizePath(video.source_path));
-    const cutOff = foreign ? null : validation?.cut_off || video.cut_off || null;
+    // `null` in a validation says that the end of the file was looked at.
+    const cutOff = foreign ? null : (validation && "cut_off" in validation ? validation.cut_off : video.cut_off) || null;
     const st = recordStatusOf(null, validation, foreign ? null : untrustedValidationsByPath.get(normalizePath(video.source_path)), !needsCheck && video.ffprobe_ok && video.video_codec && video.format_name !== "bin" ? "ffprobe-confirmed" : "candidate-unvalidated");
     // Also where an older version, which read the header alone, confirmed it.
     if (cutOff && (st.status === "ffprobe-confirmed" || st.status === "ffprobe-video-stream-confirmed")) st.status = "video-cut-off";

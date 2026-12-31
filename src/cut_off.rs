@@ -79,7 +79,17 @@ fn be32(data: &[u8], at: usize) -> Option<u32> {
 
 /// Boxes read at most: a day of one-second fragments has fewer.
 const MAX_BOXES: usize = 400_000;
+/// AVI chunks read at most: a day of video and sound has fewer.
+const MAX_CHUNKS: usize = 8_000_000;
 const MAX_MOOV_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_MOOF_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_body(file: &mut File, at: u64, size: u64) -> Option<Vec<u8>> {
+    let mut body = vec![0u8; usize::try_from(size).ok()?];
+    file.seek(SeekFrom::Start(at)).ok()?;
+    file.read_exact(&mut body).ok()?;
+    Some(body)
+}
 
 fn mp4(mut file: File, len: u64) -> Option<CutOff> {
     let mut tables = None;
@@ -90,6 +100,7 @@ fn mp4(mut file: File, len: u64) -> Option<CutOff> {
     let mut any_mdat = false;
     let mut open_mdat = false;
     let mut open_fragment = false;
+    let mut moof = None;
     let mut at = 0u64;
     for _ in 0..MAX_BOXES {
         let mut head = [0u8; 16];
@@ -120,21 +131,27 @@ fn mp4(mut file: File, len: u64) -> Option<CutOff> {
                 if !whole || size > MAX_MOOV_BYTES {
                     return None;
                 }
-                let mut moov = vec![0u8; usize::try_from(size - header).ok()?];
-                file.seek(SeekFrom::Start(at + header)).ok()?;
-                file.read_exact(&mut moov).ok()?;
+                let moov = read_body(&mut file, at + header, size - header)?;
                 tables = Some(Tables::read(&moov, len));
             }
             b"moof" => {
                 fragments = true;
                 open_fragment |= !whole;
+                moof = (whole && size <= MAX_MOOF_BYTES).then_some((at + header, size - header));
             }
             b"mdat" => {
                 any_mdat = true;
                 // Size 0 means "to the end of the file", wherever that is.
-                open_mdat |= !whole || be32(&head, 0) == Some(0);
-                open_fragment |= !whole;
-                media += (len - at).min(size) - header.min(len - at);
+                let open = !whole || be32(&head, 0) == Some(0);
+                open_mdat |= open;
+                let here = (len - at).min(size) - header.min(len - at);
+                media += here;
+                // The size of the box may be reserved space. What its
+                // fragment lists has to be there.
+                if open && let (Some((at, size)), Some(tables)) = (moof.take(), &tables) {
+                    let moof = read_body(&mut file, at, size)?;
+                    open_fragment |= tables.fragment_bytes(&moof).is_some_and(|all| all > here);
+                }
             }
             _ => {}
         }
@@ -149,6 +166,14 @@ fn mp4(mut file: File, len: u64) -> Option<CutOff> {
     // larger mdat than they fill. Tables that point past the end although
     // every mdat is complete are wrong, not cut.
     if tables.missing && (open_mdat || !any_mdat) {
+        if !tables.every_video {
+            // Only the sound is known, which says nothing about the pictures.
+            return Some(CutOff {
+                present_bytes: media,
+                media_bytes: None,
+                pictures: None,
+            });
+        }
         return Some(CutOff {
             present_bytes: tables.present,
             media_bytes: (!fragmented).then_some(tables.total),
@@ -198,6 +223,10 @@ struct Tables {
     present: u64,
     pictures: u64,
     missing: bool,
+    /// The tables of every picture track were read.
+    every_video: bool,
+    /// Sample size of each track where its fragments do not give one.
+    defaults: Vec<(u32, u32)>,
 }
 
 impl Tables {
@@ -206,11 +235,59 @@ impl Tables {
             fragmented: child(moov, &[b"mvex"]).is_some(),
             ..Self::default()
         };
+        let (mut videos, mut read) = (0, 0);
         for (_, track) in boxes(moov).filter(|(kind, _)| kind == b"trak") {
+            let video =
+                child(track, &[b"mdia", b"hdlr"]).and_then(|hdlr| hdlr.get(8..12)) == Some(b"vide");
             // One that cannot be read says nothing about the file.
-            let _ = out.track(track, len);
+            let known = out.track(track, len).is_some();
+            videos += u32::from(video);
+            read += u32::from(video && known);
+        }
+        out.every_video = videos > 0 && read == videos;
+        if let Some(mvex) = child(moov, &[b"mvex"]) {
+            out.defaults = boxes(mvex)
+                .filter(|(kind, _)| kind == b"trex")
+                .filter_map(|(_, trex)| Some((be32(trex, 4)?, be32(trex, 16)?)))
+                .collect();
         }
         out
+    }
+
+    /// Bytes of the samples a fragment lists.
+    fn fragment_bytes(&self, moof: &[u8]) -> Option<u64> {
+        let mut sum = 0u64;
+        for (_, traf) in boxes(moof).filter(|(kind, _)| kind == b"traf") {
+            let tfhd = child(traf, &[b"tfhd"])?;
+            let (flags, id) = (be32(tfhd, 0)?, be32(tfhd, 4)?);
+            let skipped = [(0x1, 8), (0x2, 4), (0x8, 4)];
+            let at = 8 + skipped
+                .iter()
+                .filter(|(flag, _)| flags & flag != 0)
+                .map(|(_, size)| size)
+                .sum::<usize>();
+            let default = if flags & 0x10 != 0 {
+                be32(tfhd, at)
+            } else {
+                self.defaults
+                    .iter()
+                    .find(|(track, _)| *track == id)
+                    .map(|(_, size)| *size)
+            };
+            for (_, trun) in boxes(traf).filter(|(kind, _)| kind == b"trun") {
+                let (flags, count) = (be32(trun, 0)?, be32(trun, 4)?);
+                if flags & 0x200 == 0 {
+                    sum = sum.checked_add(u64::from(default?) * u64::from(count))?;
+                    continue;
+                }
+                let fields = |mask: u32| (flags & mask).count_ones() as usize * 4;
+                let first = 8 + fields(0x5) + fields(0x100);
+                for sample in 0..count as usize {
+                    sum += u64::from(be32(trun, first + sample * fields(0xf00))?);
+                }
+            }
+        }
+        Some(sum)
     }
 
     fn track(&mut self, track: &[u8], len: u64) -> Option<()> {
@@ -228,9 +305,26 @@ impl Tables {
             return None;
         }
         let stbl = child(minf, &[b"stbl"])?;
-        let sizes = child(stbl, &[b"stsz"])?;
-        let (fixed, samples) = (be32(sizes, 4)?, be32(sizes, 8)?);
+        // `stz2` has sizes of 4, 8 or 16 bits.
+        let (sizes, bits) = match child(stbl, &[b"stsz"]) {
+            Some(sizes) => (sizes, 32),
+            None => {
+                let sizes = child(stbl, &[b"stz2"])?;
+                (sizes, usize::from(*sizes.get(7)?))
+            }
+        };
+        let fixed = if bits == 32 { be32(sizes, 4)? } else { 0 };
+        let samples = be32(sizes, 8)?;
         let sizes = sizes.get(12..)?;
+        let size_of = |n: usize| {
+            Some(match bits {
+                32 => be32(sizes, n * 4)?,
+                16 => u16::from_be_bytes(sizes.get(n * 2..n * 2 + 2)?.try_into().ok()?).into(),
+                8 => (*sizes.get(n)?).into(),
+                4 => (sizes.get(n / 2)? >> (4 * (1 - n % 2)) & 15).into(),
+                _ => return None,
+            })
+        };
         let runs = child(stbl, &[b"stsc"])?;
         let run = |n: usize| {
             let at = 8 + n * 12;
@@ -263,7 +357,7 @@ impl Tables {
                 sum.add(u64::from(count), fits, fixed.into());
             } else {
                 for n in sample..sample + count {
-                    let size = u64::from(be32(sizes, n as usize * 4)?);
+                    let size = u64::from(size_of(n as usize)?);
                     let end = offset.saturating_add(size);
                     sum.add(1, u64::from(end <= len || size == 0), size);
                     offset = end;
@@ -296,13 +390,18 @@ fn avi(mut file: BufReader<File>, len: u64) -> Option<CutOff> {
     let mut at = 0u64;
     let mut header = None;
     let mut lists = Vec::new();
-    loop {
+    let mut pos = 0u64;
+    file.rewind().ok()?;
+    for step in 0.. {
         let mut head = [0u8; 12];
-        if at.checked_add(12)? > len {
+        if at.checked_add(12)? > len || step == MAX_CHUNKS {
             return None; // ends between two chunks: nothing is begun and missing
         }
-        file.seek(SeekFrom::Start(at)).ok()?;
+        // Unlike `seek`, this keeps what was read ahead.
+        file.seek_relative(i64::try_from(at).ok()? - i64::try_from(pos).ok()?)
+            .ok()?;
         file.read_exact(&mut head).ok()?;
+        pos = at + 12;
         let size = u64::from(le32(&head, 4)?);
         match (&head[..4], &head[8..]) {
             // A large file goes on in further RIFF chunks.
@@ -313,6 +412,7 @@ fn avi(mut file: BufReader<File>, len: u64) -> Option<CutOff> {
             (b"LIST", b"hdrl") if header.is_none() && size <= 1 << 20 => {
                 let mut list = vec![0u8; usize::try_from(size.checked_sub(4)?).ok()?];
                 file.read_exact(&mut list).ok()?;
+                pos += list.len() as u64;
                 header = Some(AviHeader::read(&list)?);
             }
             (b"LIST", b"movi") => {
@@ -327,21 +427,32 @@ fn avi(mut file: BufReader<File>, len: u64) -> Option<CutOff> {
         at += 8 + size + (size & 1);
     }
     // A recorder that reserves space and trims the file leaves such a size
-    // too. Only pictures the header counts and the file lacks prove a cut.
+    // too, and one that was never finished, or wrote into a pipe, a count that
+    // is a mere placeholder. Only a chunk that is begun and not ended, with
+    // fewer pictures than counted, proves a cut.
     let header = header?;
-    let mut pictures = 0;
+    let (mut pictures, mut inside) = (0, false);
     for &(start, size) in &lists {
-        pictures += header.count(&mut file, start, (start + size).min(len), len)?;
-    }
-    if pictures >= header.pictures {
-        return None;
+        let end = (start + size).min(len);
+        let (more, open) = header.count(&mut file, start, end, len)?;
+        pictures += more;
+        inside = open;
     }
     let (start, size) = *lists.last()?;
     let before: u64 = lists[..lists.len() - 1].iter().map(|list| list.1).sum();
+    if !inside || pictures >= header.pictures || header.pictures * 8 > before + size {
+        return None;
+    }
+    let present = before + (len - start).min(size);
+    // Further lists, a size that was never filled in, or one that does not go
+    // with the share of the pictures: reserved space.
+    let known = !header.goes_on
+        && size < 0x7fff_0000
+        && u128::from(pictures) * u128::from(before + size)
+            <= 4 * u128::from(header.pictures) * u128::from(present);
     Some(CutOff {
-        present_bytes: before + (len - start).min(size),
-        // Further lists, or a size that was never filled in.
-        media_bytes: (!header.goes_on && size < 0x7fff_0000).then_some(before + size),
+        present_bytes: present,
+        media_bytes: known.then_some(before + size),
         pictures: Some(pictures),
     })
 }
@@ -402,12 +513,22 @@ impl AviHeader {
         })
     }
 
-    /// Whole pictures from `at` to `end`. `None` where the chunks do not
-    /// follow one another up to there.
-    fn count(&self, file: &mut BufReader<File>, mut at: u64, end: u64, len: u64) -> Option<u64> {
-        let mut pictures = 0;
+    /// Whole pictures from `at` to `end`, and whether the file ends inside a
+    /// chunk. `None` where the chunks do not follow one another up to there.
+    fn count(
+        &self,
+        file: &mut BufReader<File>,
+        mut at: u64,
+        end: u64,
+        len: u64,
+    ) -> Option<(u64, bool)> {
+        let (mut pictures, mut steps) = (0, 0);
         file.seek(SeekFrom::Start(at)).ok()?;
         while at + 8 <= end {
+            steps += 1;
+            if steps > MAX_CHUNKS {
+                return None;
+            }
             let mut head = [0u8; 8];
             file.read_exact(&mut head).ok()?;
             if !crate::video_repair::is_movi_id(&head[..4]) {
@@ -421,7 +542,7 @@ impl AviHeader {
             }
             let mut next = at + 8 + size;
             if next > len {
-                break;
+                return Some((pictures, true));
             }
             if head[..2] == self.stream && matches!(&head[2..4], b"dc" | b"db") {
                 pictures += 1;
@@ -437,7 +558,8 @@ impl AviHeader {
             }
             at = next;
         }
-        Some(pictures)
+        // One byte may be the padding of the last chunk.
+        Some((pictures, end == len && at + 1 < end))
     }
 }
 
@@ -581,25 +703,64 @@ mod tests {
     }
 
     #[test]
-    fn a_fragment_is_cut_only_inside_a_box() {
+    fn a_picture_track_that_cannot_be_read_is_not_called_empty() {
         let dir = Dir::new();
+        let sized = [1008u32.to_be_bytes().as_slice(), b"mdat"].concat();
+        let (mut file, base) = front(&sized, true);
+        let at = file.windows(4).position(|kind| kind == b"stsz").unwrap();
+        file[at..at + 4].copy_from_slice(b"stzX");
+        let cut = dir.find(&file[..base + 620]).unwrap();
+        assert_eq!((cut.present_bytes, cut.media_bytes), (620, None));
+        assert!(cut.pictures.is_none() && !cut.nothing_left());
+        // The compact table: 16-bit sizes, in front of what is left over.
+        file[at..at + 4].copy_from_slice(b"stz2");
+        file[at + 4..at + 12].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 16]);
+        for n in 0..6 {
+            file[at + 16 + n * 2..at + 18 + n * 2].copy_from_slice(&150u16.to_be_bytes());
+        }
+        assert_eq!(dir.find(&file[..base + 620]).unwrap().pictures, Some(4));
+        assert_eq!(dir.find(&file), None);
+    }
+
+    #[test]
+    fn a_fragment_is_cut_only_when_its_samples_are_missing() {
+        let dir = Dir::new();
+        let moof = bx(
+            b"moof",
+            &bx(
+                b"traf",
+                &[
+                    bx(b"tfhd", &words(&[0, 1])),
+                    bx(b"trun", &words(&[0x201, 3, 0, 100, 100, 100])),
+                ]
+                .concat(),
+            ),
+        );
         let start = [
             bx(b"ftyp", b"iso50000"),
             bx(b"moov", &bx(b"mvex", b"")),
-            bx(b"moof", &[0; 40]),
+            moof.clone(),
             bx(b"mdat", &[7; 300]),
         ]
         .concat();
         let file = [
             start.clone(),
-            bx(b"moof", &[0; 40]),
+            moof.clone(),
             bx(b"mdat", &[7; 300]),
             bx(b"mfra", b""),
         ]
         .concat();
+        // Reserved space in the last box, trimmed when it was closed.
+        let mut reserved = [start.clone(), moof.clone(), bx(b"mdat", &[7; 300])].concat();
+        let at = reserved.len() - 308;
+        reserved[at..at + 4].copy_from_slice(&0x0400_0000u32.to_be_bytes());
+        assert_eq!(dir.find(&reserved), None);
+        assert!(dir.find(&reserved[..at + 200]).is_some());
         assert_eq!(dir.find(&file), None);
         assert_eq!(dir.find(&start), None);
-        let cut = dir.find(&file[..start.len() + 48 + 8 + 100]).unwrap();
+        let cut = dir
+            .find(&file[..start.len() + moof.len() + 8 + 100])
+            .unwrap();
         assert_eq!((cut.present_bytes, cut.media_bytes), (400, None));
         assert!(cut.note().contains("알 수 없습니다"));
         assert_eq!(
@@ -660,6 +821,19 @@ mod tests {
             file[start - 8..start - 4].copy_from_slice(&0x0100_0000u32.to_le_bytes());
             assert_eq!(dir.find(&file), None);
         }
+        // Written into a pipe: neither size nor count was ever filled in.
+        let (mut file, start) = avi_file(0x4000_0000, true);
+        file.truncate(start + 5 * (102 + 8 + 28));
+        file[start - 8..start - 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(dir.find(&file), None);
+        // Reserved size and a count that is too high, but no chunk is open.
+        let (mut file, start) = avi_file(13, true);
+        file.truncate(start + 10 * (102 + 8 + 28));
+        file[start - 8..start - 4].copy_from_slice(&0x0100_0000u32.to_le_bytes());
+        assert_eq!(dir.find(&file), None);
+        // Cut inside a chunk of it: the share is not known.
+        let cut = dir.find(&file[..file.len() - 5]).unwrap();
+        assert_eq!((cut.media_bytes, cut.pictures), (None, Some(10)));
         // A header that was never completed counts nothing.
         let (file, start) = avi_file(0, true);
         assert_eq!(dir.find(&file[..start + 200]), None);
