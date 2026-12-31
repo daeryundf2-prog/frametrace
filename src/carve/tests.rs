@@ -739,6 +739,38 @@ fn reassemble_mp4_stsz_refines_absorbed_tail() {
     let _ = fs::remove_dir_all(case_dir.parent().unwrap());
 }
 
+#[test]
+fn reassemble_mp4_keeps_samples_described_by_movie_fragments() {
+    let (case_dir, source) = reasm_case("mp4-moof");
+    for initial_samples in [0, 1] {
+        let mut data = bx(b"ftyp", b"isom\0\0\0\0isommp42".to_vec());
+        data.extend(moov_with_stsz(300 * initial_samples, initial_samples));
+        if initial_samples != 0 {
+            data.extend(bx(b"mdat", vec![0x11; 300]));
+        }
+        for _ in 0..2 {
+            // sample-size-present, one 512-byte sample
+            let trun = bx(b"trun", vec![0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 2, 0]);
+            data.extend(bx(b"moof", bx(b"traf", trun)));
+            data.extend(bx(b"mdat", vec![0x22; 512]));
+        }
+        for cut in [0, 100] {
+            let bytes = &data[..data.len() - cut];
+            fs::write(&source, bytes).unwrap();
+            let options = super::CarveOptions {
+                reassemble: true,
+                ..Default::default()
+            };
+            let result =
+                carve_file(&case_dir, &source, &options, ResumeMode::Disabled, None).unwrap();
+            assert_eq!(result.artifacts.len(), 1, "{:?}", result.artifacts);
+            assert_eq!(fs::read(&result.artifacts[0].output_path).unwrap(), bytes);
+            assert!(result.warnings.iter().any(|w| w.contains("moof")));
+        }
+    }
+    let _ = fs::remove_dir_all(case_dir.parent().unwrap());
+}
+
 /// Head truncated inside mdat + moov-derived exact tail length → a
 /// bifragment join hypothesis is emitted from the anonymous region.
 #[test]
