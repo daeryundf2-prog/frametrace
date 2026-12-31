@@ -1172,6 +1172,49 @@ fn exfat_without_a_bitmap_entry_is_refused() {
 }
 
 #[test]
+fn exfat_vendor_entries_do_not_hide_the_video_or_its_neighbors() {
+    let mut fs = ExfatBuilder::new(64);
+    let data = mp4_bytes(77, 3000);
+    for (name, extra, deleted) in [
+        ("FIRST.MP4", None, false),
+        ("LONG_RECORDING_NAME.MP4", Some(0xE0), false),
+        ("DELETED.MP4", Some(0xE1), true),
+        ("CRITICAL.MP4", Some(0xC2), false),
+        ("LAST.MP4", None, false),
+    ] {
+        let mut file = fs.add_file(3, name, &data, true);
+        if let Some(kind) = extra {
+            let mut vendor = [0u8; 32];
+            vendor[0] = kind;
+            vendor[1] = u8::from(kind == 0xE1);
+            vendor[2..18].fill(0x42);
+            fs.entries_mut(3).push(vendor);
+            fs.entries_mut(3)[file.index][1] += 1;
+            file.extra += 1;
+            fs.modified_later(&file, 0);
+        }
+        if deleted {
+            fs.delete(&file);
+        }
+    }
+    let mut volume = open(&fs.build());
+    let scan = volume.list().unwrap();
+    let names = |files: &[Entry]| files.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    let live = names(&scan.live);
+    let deleted = names(&scan.entries);
+    println!("live={live:?} deleted={deleted:?}");
+    assert_eq!(live, ["FIRST.MP4", "LONG_RECORDING_NAME.MP4", "LAST.MP4"]);
+    assert_eq!(deleted, ["DELETED.MP4"]);
+    assert!(scan.live.iter().chain(&scan.entries).all(|f| f.checksum_ok));
+    let runs = volume.file_runs(&scan.live[1]).unwrap();
+    let mut bytes = Vec::new();
+    volume.copy_runs(&runs, &mut bytes).unwrap();
+    assert_eq!(bytes, data);
+    let layout = volume.layout(&scan.entries[0], &mp4_header).unwrap();
+    assert_eq!(read_out(&mut volume, &layout), data);
+}
+
+#[test]
 fn exfat_set_checksum_failure_drops_the_entry() {
     let mut fs = ExfatBuilder::new(64);
     let file = fs.add_file(3, "GOOD.MP4", &mp4_bytes(70, 100), true);
