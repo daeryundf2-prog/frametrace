@@ -22,11 +22,36 @@ impl IdRegistry {
 
 /// Older case indexes stored source paths with the Windows extended-length
 /// prefix (`\\?\`), newer ones store clean paths. Matching on the normalized
-/// form keeps video ids stable across binary upgrades.
+/// form keeps video ids stable across binary upgrades, and finds one file
+/// under every spelling of its drive or share.
 pub(super) fn normalize_source_key(source_path: &str) -> String {
-    crate::util::strip_windows_extended_prefix(Path::new(source_path))
-        .to_string_lossy()
-        .to_string()
+    crate::util::windows_path_spelling(source_path).unwrap_or_else(|| {
+        crate::util::strip_windows_extended_prefix(Path::new(source_path))
+            .to_string_lossy()
+            .to_string()
+    })
+}
+
+/// Warns of Windows paths (`(source key, id)`) that differ only in letter
+/// case. Whether they are one file depends on the folder, and no index
+/// recorded that.
+pub(crate) fn letter_case_warning(mut paths: Vec<(String, String)>) -> Option<String> {
+    paths.retain(|(key, _)| crate::util::windows_path_spelling(key).is_some());
+    paths.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut seen: HashMap<String, &(String, String)> = HashMap::new();
+    let mut count = 0usize;
+    let mut example = None;
+    for path in &paths {
+        let first = *seen.entry(path.0.to_lowercase()).or_insert(path);
+        if first.0 != path.0 {
+            count += 1;
+            example.get_or_insert((first, path));
+        }
+    }
+    let ((a, a_id), (b, b_id)) = example?;
+    Some(format!(
+        "windows-letter-case: {count} indexed path(s) differ from another one only in letter case, e.g. {a} ({a_id}) and {b} ({b_id}); in most Windows folders they are one file, but whether this folder tells them apart was not recorded. Both records are kept and were not compared as one file"
+    ))
 }
 
 /// Lossless id key for an OS path. Valid-Unicode paths keep the exact key
@@ -378,14 +403,21 @@ pub(super) fn load_existing_record_lines(
 impl IndexedRecordLine {
     // publish_scan replaces JSONL before SQLite. Reconstruct the same
     // flattened history as with_history, including any earlier versions.
-    // Require the exact SQLite key that the next upsert will replace.
+    // Require the exact SQLite row that write_scan_index will replace: the
+    // one stored under the path the history has for this id.
     fn preserves_version(&self, db: &rusqlite::Connection, id: &str) -> Result<bool, String> {
         let current: serde_json::Value =
             serde_json::from_str(&self.json_line).map_err(|e| e.to_string())?;
         let Some(history) = current["previous_versions"].as_array() else {
             return Ok(false);
         };
-        let path = case_db::indexed_source_path(&current, &self.source_path);
+        let Some(retired) = history.iter().rfind(|version| version["id"] == id) else {
+            return Ok(false);
+        };
+        let path = case_db::indexed_source_path(
+            retired,
+            retired["source_path"].as_str().unwrap_or_default(),
+        );
         let Some(line) = case_db::video_record_at(db, id, &path)? else {
             return Ok(false);
         };

@@ -1777,3 +1777,87 @@ fn resume_reads_a_replaced_file_again() {
     assert_ne!(result.records[0].id, other.id, "its marks stay with it");
     fs::remove_dir_all(case.parent().unwrap()).unwrap();
 }
+
+fn windows_record(id: &str, path: &str, sha: &str) -> VideoRecord {
+    VideoRecord {
+        id: id.into(),
+        source_path: path.into(),
+        relative_path: "a.mp4".into(),
+        extension: "mp4".into(),
+        size_bytes: 4,
+        modified_unix: Some(1),
+        modified_nanos: Some(0),
+        sha256: Some(sha.into()),
+        hash_status: "complete".into(),
+        probe: ProbeSummary::skipped(),
+        confidence: "extension-candidate".into(),
+        source_profile: SourceProfile::generic_media("test"),
+    }
+}
+
+/// Folders can tell letter case apart, so such paths stay two records, but
+/// not without a word.
+#[test]
+fn windows_paths_differing_only_in_case_are_kept_and_named() {
+    let (case, source) = incremental_fixture("letter-case");
+    let scan = |rows: [&str; 2]| {
+        let rows = [
+            windows_record("vid_000001", rows[0], "aa").to_json(),
+            windows_record("vid_000002", rows[1], "bb").to_json(),
+        ];
+        fs::write(case.join("db/videos.jsonl"), rows.join("\n")).unwrap();
+        let _ = fs::remove_file(case.join("db/case.db"));
+        let result =
+            super::scan_folder(&case, &source, &Default::default(), ResumeMode::Auto, None)
+                .unwrap();
+        assert_eq!(super::load_existing_record_lines(&case).unwrap().len(), 2);
+        result.warnings
+    };
+    let warned = scan([r"C:\CARD\A.MP4", r"c:/card/a.mp4"]);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("vid_000001") && warned[0].contains("vid_000002"));
+    assert!(scan([r"C:\CARD\A.MP4", r"D:\CARD\A.MP4"]).is_empty());
+    assert!(scan(["/CARD/A.MP4", "/card/a.mp4"]).is_empty());
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
+}
+
+/// A replaced file whose old row spelled the drive differently: the old
+/// version is history in every store, also when SQLite was not reached.
+#[test]
+fn a_new_version_retires_the_row_of_another_spelling() {
+    let (case, source) = incremental_fixture("respelled");
+    let publish = |record: VideoRecord, scanned_unix| {
+        let result = ScanResult {
+            source_path: source.clone(),
+            scanned_unix,
+            video_count: 1,
+            total_bytes: 4,
+            unchanged_files: 0,
+            resumed_from_checkpoint: 0,
+            warnings: Vec::new(),
+            options: ScanOptions::default(),
+            records: vec![record],
+        };
+        super::write_scan_outputs(&case, &result).unwrap();
+    };
+    publish(windows_record("vid_000001", "c:/cam/a.mp4", "aa"), 1);
+    let database = case.join("db/case.db");
+    let before = fs::read(&database).unwrap();
+    publish(windows_record("vid_000002", r"C:\cam\a.mp4", "bb"), 2);
+    let ids = || {
+        let stored = crate::case_db::load_video_ids(&case).unwrap();
+        stored.into_iter().map(|row| row.id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(), ["vid_000002"]);
+    fs::write(&database, before).unwrap();
+    assert_eq!(ids(), ["vid_000001"]);
+    for _ in 0..2 {
+        super::scan_folder(&case, &source, &Default::default(), ResumeMode::Auto, None).unwrap();
+        assert_eq!(ids(), ["vid_000002"]);
+    }
+    let rows = super::load_existing_record_lines(&case).unwrap();
+    let row: serde_json::Value = serde_json::from_str(&rows[0].json_line).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(row["previous_versions"][0]["id"], "vid_000001");
+    fs::remove_dir_all(case.parent().unwrap()).unwrap();
+}

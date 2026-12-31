@@ -23,8 +23,8 @@ mod tests;
 
 pub(crate) use candidates::observed_file;
 use candidates::*;
-pub(crate) use index_merge::source_key;
 use index_merge::*;
+pub(crate) use index_merge::{letter_case_warning, source_key};
 pub(crate) use index_rows::index_values;
 pub use index_rows::{IndexRow, IndexRows, read_index_rows};
 pub(crate) use json_line::tsv_escape;
@@ -322,6 +322,16 @@ pub fn scan_folder(
         checkpoint.append_line(&CheckpointRecord::line(&record, observed.as_deref())?)?;
         records.push(record);
     }
+    let mut ids_by_path: HashMap<String, String> = existing_index
+        .into_iter()
+        .map(|(key, line)| (key, line.id))
+        .collect();
+    ids_by_path.extend(
+        records
+            .iter()
+            .map(|record| (source_key(&record.source_path), record.id.clone())),
+    );
+    warnings.extend(letter_case_warning(ids_by_path.into_iter().collect()));
     if read_again > 0 {
         warnings.push(format!(
             "{read_again} file(s) of the interrupted scan were read again: changed since, or recorded by a version that did not keep enough to tell"

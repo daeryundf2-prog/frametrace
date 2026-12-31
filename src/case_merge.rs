@@ -368,6 +368,19 @@ pub fn merge_cases(case_dir: &Path, source_case_dirs: &[PathBuf]) -> Result<Merg
         jsonl.push('\n');
         tsv.push_str(&tsv_row_for_line(line));
     }
+    let paths = all
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|row| {
+            (
+                crate::model::record_path_key(&row),
+                string_field(&row, "id"),
+            )
+        })
+        .collect();
+    if let Some(warning) = crate::scan::letter_case_warning(paths) {
+        eprintln!("warning: {warning}");
+    }
     let index_json = merged_index_json_text(case_dir, &all, generated_unix)?;
     let rows = all
         .iter()
@@ -1410,6 +1423,9 @@ mod tests {
         for (plain, extended) in [
             (r"C:\영상\a.mp4", r"\\?\C:\영상\a.mp4"),
             (r"\\host\share\a.mp4", r"\\?\UNC\host\share\a.mp4"),
+            (r"C:\영상\a.mp4", r"\\?\c:\영상\a.mp4"),
+            (r"C:\영상\a.mp4", "c:/영상/a.mp4"),
+            (r"\\host\share\a.mp4", "//?/UNC/host/share/a.mp4"),
         ] {
             let a = row("vid_000001", &json_escape(plain), 3, Some("aa"));
             let b = row("vid_000002", &json_escape(extended), 3, Some("bb"));
