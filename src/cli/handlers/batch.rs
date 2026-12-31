@@ -14,6 +14,7 @@ fn resolve_batch_selector(case_dir: &Path, selector: &str) -> Result<PathBuf, St
     // carve-log miss instead of "not indexed").
     match crate::video_export::resolve_video_source(case_dir, selector) {
         Ok(path) => Ok(path),
+        Err(index_err) if video_export::is_index_video_id(selector) => Err(index_err),
         Err(index_err) => crate::validation::resolve_artifact_path(case_dir, selector)
             .map_err(|artifact_err| format!("{index_err}; artifact lookup: {artifact_err}")),
     }

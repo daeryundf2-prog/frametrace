@@ -448,6 +448,67 @@ fn export_case(name: &str) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn video_id_is_not_shadowed_by_a_local_file_during_validation_or_batch_export() {
+    if !integration_enabled() {
+        return;
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_frametrace"));
+    let dir = unique_dir("id-shadow");
+    let input = dir.join("input");
+    std::fs::create_dir_all(&input).unwrap();
+    let video = input.join("record.mp4");
+    let ffmpeg = ffmpeg_binary().unwrap();
+    make_video(&ffmpeg, &video, "red", 2);
+    let case = thumbnail_case("id-shadow-case", &video, true);
+    let id = "vid_000001";
+    let other = dir.join("other.mp4");
+    make_video(&ffmpeg, &other, "blue", 1);
+    std::fs::rename(other, dir.join(id)).unwrap();
+    let run = |command: &str, selector: &str| {
+        Command::new(exe)
+            .current_dir(&dir)
+            .arg(command)
+            .arg(&case)
+            .arg(selector)
+            .isolated()
+            .output()
+            .unwrap()
+    };
+    for selector in [id, "./vid_000001"] {
+        let output = run("validate-artifact", selector);
+        assert!(output.status.success(), "{output:?}");
+    }
+    let log = case.join("evidence/logs/validation-log.jsonl");
+    let durations: Vec<_> = read_file(&log)
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["duration_seconds"]
+                .as_f64()
+                .unwrap()
+        })
+        .collect();
+    std::fs::remove_file(video).unwrap();
+    std::fs::write(
+        dir.join("items.json"),
+        r#"{"items":[{"selector":"vid_000001","action":"export"}]}"#,
+    )
+    .unwrap();
+    let validation = run("validate-artifact", id);
+    let batch = run("export-batch", "items.json");
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(case).unwrap();
+    assert_eq!(
+        (
+            durations,
+            validation.status.success(),
+            batch.status.success()
+        ),
+        (vec![2.0, 1.0], false, false)
+    );
+}
+
+#[test]
 #[ignore = "requires FRAMETRACE_IT=1 and ffmpeg on PATH"]
 fn export_batch_proxy_is_reusable_by_record_id() {
     if !integration_enabled() {
