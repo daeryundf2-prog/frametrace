@@ -253,7 +253,11 @@ pub fn export_video(
     // version for a clip made with the old one.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let part = crate::join::pid_part_path(&output_path, std::process::id());
-    let clock = SourceClock::of(&source_path, options)?;
+    let clock = SourceClock::of(
+        &source_path,
+        options.from_proxy,
+        options.start_seconds.is_some() || options.duration_seconds.is_some(),
+    )?;
     let timing = match options.format {
         ExportFormat::Mp4 => crate::ffmpeg_encoders::source_timing_args(
             &ffmpeg_version,
@@ -388,7 +392,7 @@ struct SourceClock {
 
 impl SourceClock {
     /// Refuses a range whose times cannot be placed in the file.
-    fn of(source: &Path, options: &ExportOptions) -> Result<Self, String> {
+    fn of(source: &Path, from_proxy: bool, has_range: bool) -> Result<Self, String> {
         let probe = crate::ffprobe::probe(source);
         let raw = probe.raw_json.as_deref().unwrap_or_default();
         let file_start = serde_json::from_str::<serde_json::Value>(raw)
@@ -401,8 +405,7 @@ impl SourceClock {
             .format_name
             .as_deref()
             .is_none_or(|name| name.contains("mp4") || name.contains("matroska"));
-        let own_times = played_directly && !options.from_proxy;
-        let has_range = options.start_seconds.is_some() || options.duration_seconds.is_some();
+        let own_times = played_directly && !from_proxy;
         if own_times && has_range && file_start.is_none() {
             return Err(format!(
                 "원본의 시작 시각을 확인할 수 없어 구간을 내보내지 않았습니다 — 구간이 다른 장면을 가리킬 수 있습니다 (ffprobe: {})",
@@ -431,6 +434,16 @@ impl SourceClock {
             .map(|duration| (start.unwrap_or(0.0) + duration).max(0.0));
         (start.map(|start| start.max(0.0)), end)
     }
+}
+
+pub(crate) fn thumbnail_offset(source: &Path, playback: f64) -> Result<f64, String> {
+    let clock = SourceClock::of(source, false, true)?;
+    Ok((playback - clock.range_start).max(0.0))
+}
+
+pub(crate) fn picture_seek(start: f64) -> String {
+    // Millisecond IN points can be up to 0.5 ms after the intended picture.
+    format!("{:.6}", (start - 0.0005).max(0.0))
 }
 
 /// Whether the source has video up to the end of the range: `Some(None)` =
@@ -781,11 +794,8 @@ fn ffmpeg_export_args(
     ];
     let (start, end) = clock.range(options);
     if let Some(start) = start {
-        // Older IN points arrive in whole milliseconds, up to 0.5 ms after the frame it
-        // was set on (0.066733 → 0.067), and ffmpeg keeps only frames at or
-        // after `-ss`.
         args.push("-ss".to_string());
-        args.push(format!("{:.6}", (start - 0.0005).max(0.0)));
+        args.push(picture_seek(start));
     }
     let mut video_filters = Vec::new();
     if let Some(end) = end {
