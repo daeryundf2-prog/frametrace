@@ -383,6 +383,17 @@ pub(crate) fn viewer_proxy_names(
     )
 }
 
+fn proxy_key(name: &str) -> Option<(&str, &str)> {
+    let body = name.strip_prefix("proxy_")?.strip_suffix(".mp4")?;
+    let body = match body.rsplit_once('_') {
+        Some((head, tail)) if tail.len() == 3 && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => body,
+    };
+    let (stem, hash) = body.rsplit_once('_')?;
+    (!stem.is_empty() && hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some((stem, hash))
+}
+
 /// The same receipt-verified inventory drives queue reuse and playback.
 /// Older TSV-only cases used "file" as the record stem.
 #[derive(Default)]
@@ -394,28 +405,11 @@ impl ProxyInventory {
     pub(crate) fn new(names: &[String]) -> Self {
         let mut inventory = Self::default();
         for name in names {
-            if let Some(body) = name
-                .strip_prefix("proxy_")
-                .and_then(|rest| rest.strip_suffix(".mp4"))
-            {
-                let body = match body.rsplit_once('_') {
-                    Some((head, tail))
-                        if tail.len() == 3 && tail.bytes().all(|b| b.is_ascii_digit()) =>
-                    {
-                        head
-                    }
-                    _ => body,
-                };
-                if let Some((stem, hash)) = body.rsplit_once('_')
-                    && hash.len() == 8
-                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                    && !stem.is_empty()
-                {
-                    inventory
-                        .fresh
-                        .entry((stem.to_owned(), hash.to_ascii_lowercase()))
-                        .or_insert_with(|| name.clone());
-                }
+            if let Some((stem, hash)) = proxy_key(name) {
+                inventory
+                    .fresh
+                    .entry((stem.to_owned(), hash.to_ascii_lowercase()))
+                    .or_insert_with(|| name.clone());
             }
             for (at, _) in name.match_indices("_proxy_") {
                 inventory
@@ -486,6 +480,7 @@ pub(crate) fn indexed_proxies(
 }
 
 struct ProxySource<'a> {
+    id: &'a str,
     sha256: Option<&'a str>,
     size_bytes: Option<u64>,
     modified_unix: Option<u64>,
@@ -536,6 +531,7 @@ fn matching_proxy_names(
                     Some((
                         Path::new(r["source_path"].as_str()?),
                         ProxySource {
+                            id: r["id"].as_str()?,
                             sha256: r["sha256"].as_str(),
                             size_bytes: r["size_bytes"].as_u64(),
                             modified_unix: r["modified_unix"].as_u64(),
@@ -560,6 +556,7 @@ fn matching_proxy_names(
                     (
                         Path::new(&row.source_path),
                         ProxySource {
+                            id: &row.id,
                             sha256: row.sha256.as_deref(),
                             size_bytes: row.size_bytes,
                             modified_unix: row.modified_unix,
@@ -569,6 +566,8 @@ fn matching_proxy_names(
                 })
                 .collect()
         };
+        let by_id: std::collections::HashMap<_, _> =
+            hashes.iter().map(|(&path, row)| (row.id, path)).collect();
         let lane = match audit::read_lane_rows_cached(&directory.join("proxy-log.jsonl")) {
             Ok(lane) => lane,
             Err(e) => {
@@ -598,6 +597,20 @@ fn matching_proxy_names(
                 return !indexed;
             };
             let source = Path::new(path);
+            // A custom output name can claim a different record than the receipt.
+            let wrong_source = |key: &str| {
+                by_id.get(key).is_some_and(|&expected| {
+                    expected != source
+                        && crate::scan::source_key(expected) != crate::scan::source_key(source)
+                })
+            };
+            if proxy_key(name).is_some_and(|(key, _)| wrong_source(key))
+                || name
+                    .match_indices("_proxy_")
+                    .any(|(at, _)| wrong_source(&name[..at]))
+            {
+                return false;
+            }
             let row = hashes.get(source);
             let expected = match read_outs.at(source) {
                 Some(crate::read_out::ReadOut::Foreign(_)) => return false,
@@ -1189,4 +1202,34 @@ fn redo_proxy_bytes() {
     std::fs::write(out, "corrupt proxy").unwrap();
     assert_eq!(proxy_names(&root).len(), 28);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn proxy_names_cannot_assign_a_logged_copy_to_another_recording() {
+    let case = crate::util::unique_dir(&std::env::temp_dir().join("ft-proxy-owner"));
+    let dir = case.join("artifacts/proxies");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = case.join("first.avi");
+    let other = case.join("second.avi");
+    std::fs::write(&source, "first").unwrap();
+    std::fs::write(&other, "second").unwrap();
+    let index = serde_json::json!({"videos":[
+        {"id":"vid_000001","source_path":source},
+        {"id":"vid_000002","source_path":other}
+    ]});
+    for name in [
+        "vid_000002_proxy_1700000000.mp4".to_owned(),
+        artifact_file_name("proxy", "vid_000002", &other, "mp4"),
+        artifact_file_name("proxy", "vid_000001", &source, "mp4"),
+    ] {
+        let output = dir.join(name);
+        std::fs::write(&output, "first proxy").unwrap();
+        audit::append_chained_jsonl(&dir.join("proxy-log.jsonl"),
+            &serde_json::json!({"source_path":source,"source_sha256":audit::digest_file(&source).unwrap(),
+                "output_path":output,"output_sha256":audit::digest_file(&output).unwrap()}).to_string()).unwrap();
+    }
+    let found = indexed_proxies(&case, &index);
+    assert!(found.contains_key("vid_000001"));
+    assert!(!found.contains_key("vid_000002"));
+    std::fs::remove_dir_all(case).unwrap();
 }
