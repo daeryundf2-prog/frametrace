@@ -77,6 +77,7 @@ pub struct ExportResult {
     pub outdated_proxies: Vec<String>,
     /// The newest proxy is one of them.
     pub newest_proxy_outdated: bool,
+    pub source_warnings: Vec<String>,
 }
 
 /// The pictures of a clip against those of the source range.
@@ -99,7 +100,7 @@ impl PictureCheck {
 impl ExportResult {
     /// What the examiner must know about the clip, one sentence each.
     pub fn warnings(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out = self.source_warnings.clone();
         if let Some(missing) = self.missing_at_start_seconds {
             out.push(format!(
                 "선택한 구간의 앞 {missing:.1}초는 첫 영상 프레임이 나오기 전입니다 (export-log missing_at_start_seconds)"
@@ -240,8 +241,9 @@ pub fn export_video(
     // version for a clip made with the old one.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let part = crate::join::pid_part_path(&output_path, std::process::id());
+    let source = MediaSource::probe(&source_path);
     let clock = SourceClock::of(
-        &source_path,
+        &source,
         options.from_proxy,
         options.start_seconds.is_some() || options.duration_seconds.is_some(),
     )?;
@@ -310,6 +312,7 @@ pub fn export_video(
         video_end,
         pictures,
         proxies.as_ref(),
+        &source.warnings,
     )?;
 
     let newest_proxy_outdated = proxies.as_ref().is_some_and(|proxies| proxies.newest);
@@ -324,6 +327,7 @@ pub fn export_video(
         picture_difference: pictures.filter(|check| !check.same(0.002)),
         outdated_proxies: proxies.map_or_else(Vec::new, |proxies| proxies.names),
         newest_proxy_outdated,
+        source_warnings: source.warnings,
     })
 }
 
@@ -365,6 +369,41 @@ fn stage_file(source: &Path, target: &Path) -> std::io::Result<()> {
     result
 }
 
+pub(crate) struct MediaSource {
+    json: serde_json::Value,
+    format_name: Option<String>,
+    error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+impl MediaSource {
+    pub fn probe(path: &Path) -> Self {
+        let probe = crate::ffprobe::probe(path);
+        let json = probe
+            .raw_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let mut warnings = Vec::new();
+        if let Some(cut) = probe.cut_off {
+            warnings.push(cut.note());
+        }
+        if let Some(count) = video_tracks(&json).filter(|n| *n > 1) {
+            warnings.push(format!("원본 영상 트랙 {count}개 중 첫 트랙(0:v:0)만 담았습니다. 다른 트랙은 원본에서 확인하십시오."));
+        }
+        Self {
+            json,
+            warnings,
+            format_name: probe.format_name,
+            error: probe.error,
+        }
+    }
+
+    pub fn time_base(&self) -> Option<(u32, u32)> {
+        crate::ffprobe::video_time_base(&self.json)
+    }
+}
+
 /// How the times of a range relate to the source file.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct SourceClock {
@@ -381,10 +420,8 @@ struct SourceClock {
 
 impl SourceClock {
     /// Refuses a range whose times cannot be placed in the file.
-    fn of(source: &Path, from_proxy: bool, has_range: bool) -> Result<Self, String> {
-        let probe = crate::ffprobe::probe(source);
-        let raw = probe.raw_json.as_deref().unwrap_or_default();
-        let json = serde_json::from_str::<serde_json::Value>(raw).unwrap_or_default();
+    fn of(probe: &MediaSource, from_proxy: bool, has_range: bool) -> Result<Self, String> {
+        let json = &probe.json;
         let start_time = |item: &serde_json::Value| {
             item["start_time"]
                 .as_str()?
@@ -418,7 +455,7 @@ impl SourceClock {
             file_start,
             range_start,
             first_picture: range_start + delay,
-            time_base: crate::ffprobe::video_time_base(raw),
+            time_base: probe.time_base(),
         })
     }
 
@@ -439,7 +476,7 @@ impl SourceClock {
 }
 
 pub(crate) fn thumbnail_offset(source: &Path, playback: f64) -> Result<f64, String> {
-    let clock = SourceClock::of(source, false, true)?;
+    let clock = SourceClock::of(&MediaSource::probe(source), false, true)?;
     if playback + IN_TOLERANCE < clock.first_picture {
         return Err(format!(
             "요청한 시각이 첫 영상 프레임({:.6}초)보다 빠릅니다",
@@ -1244,6 +1281,7 @@ fn write_export_log(
     video_end: Option<Option<f64>>,
     pictures: Option<PictureCheck>,
     proxies: Option<&OutdatedProxies>,
+    source_warnings: &[String],
 ) -> Result<(), String> {
     let path = case_dir.join("artifacts/clips/export-log.jsonl");
     let exported_unix = now_unix()?;
@@ -1263,7 +1301,7 @@ fn write_export_log(
         _ => None,
     };
     let line = format!(
-        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"source_start_seconds\":{},\"from_proxy\":{},\"range_end_checked\":{},\"missing_seconds\":{},\"missing_at_start_seconds\":{},\"source_pictures\":{},\"clip_pictures\":{},\"max_picture_time_error_seconds\":{},\"outdated_proxies\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
+        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"source_start_seconds\":{},\"from_proxy\":{},\"range_end_checked\":{},\"missing_seconds\":{},\"missing_at_start_seconds\":{},\"source_pictures\":{},\"clip_pictures\":{},\"max_picture_time_error_seconds\":{},\"outdated_proxies\":{},\"source_warnings\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
         exported_unix,
         json_escape(selector),
         json_escape(&source_path.to_string_lossy()),
@@ -1289,6 +1327,7 @@ fn write_export_log(
             || "null".to_string(),
             |proxies| audit::json_string_array(&proxies.names)
         ),
+        audit::json_string_array(source_warnings),
         options
             .burn_in
             .as_ref()
@@ -1499,6 +1538,7 @@ mod tests {
             None,
             None,
             None,
+            &[],
         )
         .unwrap();
         let log = std::fs::read_to_string(clips.join("export-log.jsonl")).unwrap();

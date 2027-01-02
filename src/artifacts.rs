@@ -118,12 +118,10 @@ pub fn generate_proxy(
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     // A range marked on the proxy is cut from the source: same pictures,
     // same times.
+    let source = crate::video_export::MediaSource::probe(&source_path);
     let timing = crate::ffmpeg_encoders::source_timing_args(
         &ffmpeg_version,
-        crate::ffprobe::probe(&source_path)
-            .raw_json
-            .as_deref()
-            .and_then(crate::ffprobe::video_time_base),
+        source.time_base(),
         codecs.video,
     );
     let input_sha = crate::media_receipt::review_digest(&source_path)?;
@@ -174,10 +172,17 @@ pub fn generate_proxy(
         "artifacts/proxies/proxy-log.jsonl",
         &artifact,
         &args,
-        &codecs.audit_fields(),
+        &format!(
+            "{},\"source_warnings\":{}",
+            codecs.audit_fields(),
+            audit::json_string_array(&source.warnings)
+        ),
         &ffmpeg_version,
         Some(&input_sha),
     )?;
+    for warning in &source.warnings {
+        crate::util::print_result_warning(&format!("{selector}: {warning}"));
+    }
     Ok(artifact)
 }
 

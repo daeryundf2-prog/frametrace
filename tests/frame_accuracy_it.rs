@@ -1120,3 +1120,68 @@ fn a_time_before_the_first_picture_does_not_get_a_later_thumbnail() {
         assert_eq!(log["clip_pictures"], 25);
     }
 }
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn clips_and_proxies_disclose_partial_sources_even_when_every_readable_picture_matches() {
+    let case = Case::new("partial_sources");
+    let whole = case.footage(
+        "whole.mp4",
+        &["-c:v", "libx264", "-bf", "0", "-movflags", "+faststart"],
+    );
+    let both = case.make(
+        "both.mp4",
+        &[
+            "-i",
+            whole.to_str().unwrap(),
+            "-map",
+            "0:v",
+            "-map",
+            "0:v",
+            "-c",
+            "copy",
+        ],
+    );
+    let packets = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "packet=pos",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&whole)
+        .output()
+        .unwrap();
+    let end = String::from_utf8(packets.stdout)
+        .unwrap()
+        .lines()
+        .nth(45)
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let half = case.root.join("half.mp4");
+    std::fs::write(&half, &std::fs::read(&whole).unwrap()[..end]).unwrap();
+    for (input, why) in [(half, "잘렸"), (both, "0:v:0")] {
+        let text = input.to_str().unwrap();
+        for (cmd, args, log) in [
+            ("make-proxy", vec![text], "proxies/proxy-log.jsonl"),
+            (
+                "export-video",
+                vec![text, "--format", "mp4"],
+                "clips/export-log.jsonl",
+            ),
+        ] {
+            let out = case.run(&[cmd], &args);
+            assert!(out.status.success(), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains(why),
+                "{out:?}"
+            );
+            let log = std::fs::read_to_string(case.dir.join("artifacts").join(log)).unwrap();
+            let row: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            assert!(row["source_warnings"][0].as_str().unwrap().contains(why));
+        }
+    }
+}
