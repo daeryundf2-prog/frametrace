@@ -75,9 +75,16 @@ pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value,
     if !avi && video_tracks(&data).nth(1).is_some() {
         return Err("영상 트랙이 여러 개라 카메라별 프레임을 구분할 수 없습니다. 섞인 수리본을 만들지 않았습니다.".into());
     }
+    let matrix = (!avi).then(|| source_matrix(&data)).flatten();
     // Earlier repairs only saw the first media section. Preserve the original
     // copy but do not reuse it for a source with further sections.
     if let Some(mut previous) = previous_repair(case_dir, &source_sha256)
+        && matrix.is_none_or(|expected| {
+            previous["output_path"]
+                .as_str()
+                .and_then(|path| read_header(Path::new(path), false))
+                .is_some_and(|header| source_matrix(&header) == Some(expected))
+        })
         && (previous["multi_section_scan"] == true
             || if avi {
                 riff_end(&data, 0) == data.len()
@@ -1051,6 +1058,40 @@ fn video_tracks(data: &[u8]) -> impl Iterator<Item = (BoxRange, BoxRange)> {
         })
 }
 
+fn matrix_offset(data: &[u8]) -> Option<usize> {
+    let (track, _) = video_tracks(data).next()?;
+    let (start, end) = child(data, track, b"tkhd")?;
+    let at = start
+        + match data[start..end].first()? {
+            0 => 40,
+            1 => 52,
+            _ => return None,
+        };
+    (at + 36 <= end).then_some(at)
+}
+
+fn source_matrix(data: &[u8]) -> Option<&[u8]> {
+    let at = matrix_offset(data)?;
+    let matrix = &data[at..at + 36];
+    let identity = [65536u32, 0, 0, 0, 65536, 0, 0, 0, 1 << 30].map(u32::to_be_bytes);
+    (matrix != identity.as_flattened() && matrix.iter().any(|b| *b != 0)).then_some(matrix)
+}
+
+// The elementary stream has no display transform. Restore the source track's
+// matrix on the unpublished copy, never a reference camera's orientation.
+fn restore_matrix(path: &Path, matrix: &[u8]) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom, Write};
+    let (offset, header) = read_header_at(path, false).ok_or("수리본의 moov를 읽지 못했습니다")?;
+    let at = matrix_offset(&header).ok_or("수리본의 영상 회전 정보를 찾지 못했습니다")?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(offset + at as u64))
+        .and_then(|_| file.write_all(matrix))
+        .map_err(|e| format!("영상 회전 정보를 복원하지 못했습니다: {e}"))
+}
+
 /// The first video track's configuration from the moov in `data`.
 fn video_config(data: &[u8]) -> Option<VideoConfig> {
     let (_, mdia) = video_tracks(data).next()?;
@@ -1774,6 +1815,11 @@ fn repair_mp4(
     let Some((errors, config, reference, walk)) = best else {
         return Err(last_error);
     };
+    if own_moov && let Some(matrix) = source_matrix(data) {
+        restore_matrix(&kept, matrix).inspect_err(|_| {
+            let _ = fs::remove_file(&kept);
+        })?;
+    }
     publish_part(&kept, target)?;
     let mut notes = vec![format!(
         "mdat의 NAL 단위 {}개(프레임 조각 {}개)를 따라가 재구성했습니다 — 오디오는 표(moov) 없이 경계를 알 수 없어 제외했습니다",
@@ -2237,6 +2283,10 @@ fn repair_bytes(raw: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 // Skip media payloads even when moov follows a multi-gigabyte mdat.
 fn read_header(path: &Path, avi: bool) -> Option<Vec<u8>> {
+    read_header_at(path, avi).map(|(_, data)| data)
+}
+
+fn read_header_at(path: &Path, avi: bool) -> Option<(u64, Vec<u8>)> {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_HEADER: u64 = 32 * 1024 * 1024;
     let mut file = fs::File::open(path).ok()?;
@@ -2292,7 +2342,7 @@ fn read_header(path: &Path, avi: bool) -> Option<Vec<u8>> {
                 Vec::new()
             };
             file.take(size).read_to_end(&mut data).ok()?;
-            return Some(data);
+            return Some((at, data));
         }
         at = at
             .checked_add(size)?

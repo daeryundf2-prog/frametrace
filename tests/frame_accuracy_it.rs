@@ -1185,3 +1185,29 @@ fn clips_and_proxies_disclose_partial_sources_even_when_every_readable_picture_m
         }
     }
 }
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn repair_keeps_the_source_tracks_display_rotation() {
+    let case = Case::new("repair_rotation");
+    let source = case.footage(
+        "portrait.mp4",
+        &["-c:v", "libx264", "-movflags", "+faststart"],
+    );
+    // A quarter turn in the version 0 track header.
+    let mut data = std::fs::read(&source).unwrap();
+    let start = data.windows(4).position(|w| w == b"tkhd").unwrap() + 4;
+    assert_eq!(data[start], 0);
+    let turn = [0i32, -65536, 0, 65536, 0, 0, 0, 0, 1 << 30].map(i32::to_be_bytes);
+    data[start + 40..start + 76].copy_from_slice(turn.as_flattened());
+    std::fs::write(&source, &data).unwrap();
+    let out = case.run(&["repair-video"], &[source.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let repaired = case
+        .dir
+        .join("artifacts/Recovery/Repaired/portrait_repaired.mp4");
+    let expected = pictures(&source);
+    assert_eq!(expected.len(), 90);
+    assert_eq!(pictures(&repaired), expected);
+    assert!(std::fs::read(&source).unwrap() == data);
+}
