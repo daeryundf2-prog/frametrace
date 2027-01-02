@@ -398,15 +398,21 @@ pub fn parse_marks_file(path: &Path) -> Result<MarksFile, String> {
     parse_marks_text(&text, path)
 }
 
+fn mark_text(item: &serde_json::Value, key: &str) -> Result<Option<String>, String> {
+    match item.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("{key} must be a string or null")),
+    }
+}
+
 pub(crate) fn parse_marks_text(text: &str, path: &Path) -> Result<MarksFile, String> {
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|err| format!("failed to parse marks file {}: {err}", path.display()))?;
     parse_schema_version_field(&value, path, ImportKind::Marks)?;
     let case_id = parse_case_id_field(&value, path, ImportKind::Marks)?;
-    let examiner = value
-        .get("examiner")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
+    let examiner = mark_text(&value, "examiner")
+        .map_err(|err| format!("marks file {}: {err}", path.display()))?
         .filter(|name| !name.trim().is_empty());
     let marks_value = value
         .get("marks")
@@ -453,19 +459,25 @@ pub(crate) fn parse_marks_text(text: &str, path: &Path) -> Result<MarksFile, Str
             ));
         }
         let range = parse_range_field(item, index, path)?;
+        let invalid =
+            |err: String| format!("marks entry {} in {}: {err}", index + 1, path.display());
+        let marked_unix = match item.get("marked_unix") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(raw) => Some(
+                raw.as_u64()
+                    .filter(|n| i64::try_from(*n).is_ok())
+                    .ok_or_else(|| {
+                        invalid("marked_unix must be a non-negative SQLite integer".into())
+                    })?,
+            ),
+        };
         marks.push(MarkEntry {
             id,
             range,
             status,
-            examiner: item
-                .get("examiner")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-            marked_unix: item.get("marked_unix").and_then(serde_json::Value::as_u64),
-            note: item
-                .get("note")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
+            examiner: mark_text(item, "examiner").map_err(invalid)?,
+            marked_unix,
+            note: mark_text(item, "note").map_err(invalid)?,
         });
     }
     let protocol = match value.get("protocol") {
@@ -672,6 +684,27 @@ mod tests {
             "frametrace-selection-{name}-{}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn invalid_mark_details_cannot_turn_into_missing_fields_or_a_different_time() {
+        let path = std::path::Path::new("marks.json");
+        for (key, raw) in [
+            ("note", "2103"),
+            ("examiner", "135"),
+            ("marked_unix", r#""1735621255""#),
+            ("marked_unix", "9223372036854775809"),
+        ] {
+            let text = format!(r#"{{"marks":[{{"id":"a","status":"noted","{key}":{raw}}}]}}"#);
+            let err = parse_marks_text(&text, path).unwrap_err();
+            assert!(err.contains(key) && err.contains("entry 1"), "{err}");
+        }
+        let text = r#"{"examiner":123,"marks":[{"id":"a","status":"noted"}]}"#;
+        assert!(
+            parse_marks_text(text, path)
+                .unwrap_err()
+                .contains("examiner")
+        );
     }
 
     #[test]
