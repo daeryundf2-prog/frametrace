@@ -612,10 +612,24 @@ fn source_picture_times(
         seek_before(file_start, from),
         to.map(|to| to + 2.0),
     )?);
-    // Match trim and ffprobe on the same microsecond clock, with OUT exclusive.
+    // ffmpeg subtracts the file origin in stream ticks *before* settb=AVTB.
+    // Subtracting two rounded ffprobe times can move OUT by one microsecond.
     let micros = |time: f64| (time * 1_000_000.0).round();
-    let (from, to) = (micros(from), to.map(micros));
-    times.retain(|time| micros(*time) >= from && to.is_none_or(|to| micros(*time) < to));
+    let ticks = clock
+        .time_base
+        .map(|(num, den)| f64::from(den) / f64::from(num));
+    let from = start.map_or(f64::NEG_INFINITY, |t| micros((t - IN_TOLERANCE).max(0.0)));
+    let to = end.map(micros);
+    times.retain(|time| {
+        let relative = match ticks {
+            Some(hz) if hz <= 1_000_000.0 => {
+                ((*time * hz).round() - (file_start * hz).round()) / hz
+            }
+            _ => *time - file_start,
+        };
+        let at = micros(relative);
+        at >= from && to.is_none_or(|to| at < to)
+    });
     Some(times)
 }
 

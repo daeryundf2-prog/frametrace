@@ -1239,3 +1239,17 @@ fn repair_keeps_the_source_tracks_display_rotation() {
     assert_eq!(pictures(&repaired), expected);
     assert!(std::fs::read(&source).unwrap() == data);
 }
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn ts_out_is_relative_to_the_stream_start_before_rounding() {
+    let case = Case::new("ts_out");
+    let source = case.footage("offset.ts", &["-c:v", "libx264", "-bf", "2"]);
+    for (end, count) in [("0.066733", 2), ("0.066734", 3)] {
+        let (clip, said, log) = case.clip(&source, &format!("{end}.mp4"), ["0", end], &[]);
+        assert_eq!(pictures(&clip).len(), count, "{said}");
+        assert_eq!(log["source_pictures"], count, "{said}");
+        assert_eq!(log["clip_pictures"], count, "{said}");
+        assert!(!said.contains("warning: "), "{said}");
+    }
+}
