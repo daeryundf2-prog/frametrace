@@ -385,7 +385,7 @@ pub(crate) struct MediaSource {
 impl MediaSource {
     pub fn probe(path: &Path) -> Self {
         let probe = crate::ffprobe::probe(path);
-        let json = probe
+        let json: serde_json::Value = probe
             .raw_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -394,8 +394,24 @@ impl MediaSource {
         if let Some(cut) = probe.cut_off {
             warnings.push(cut.note());
         }
-        if let Some(count) = video_tracks(&json).filter(|n| *n > 1) {
-            warnings.push(format!("원본 영상 트랙 {count}개 중 첫 트랙(0:v:0)만 담았습니다. 다른 트랙은 원본에서 확인하십시오."));
+        // Keep counting all video streams for legacy thumbnail checks. Here
+        // the selection is known: 0:v:0, which can itself be a cover image.
+        let mut videos = json["streams"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["codec_type"] == "video");
+        if let Some(first) = videos.next() {
+            let others = videos
+                .filter(|s| !crate::validation::is_cover_art(s))
+                .count();
+            if crate::validation::is_cover_art(first) {
+                warnings.push(
+                    "첫 트랙(0:v:0)은 표지 사진입니다. 원본에서 녹화 영상을 확인하십시오.".into(),
+                );
+            } else if others > 0 {
+                warnings.push(format!("원본 영상 트랙 {}개 중 첫 트랙(0:v:0)만 담았습니다. 다른 트랙은 원본에서 확인하십시오.", others + 1));
+            }
         }
         Self {
             json,

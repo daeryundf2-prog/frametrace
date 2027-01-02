@@ -1253,3 +1253,40 @@ fn ts_out_is_relative_to_the_stream_start_before_rounding() {
         assert!(!said.contains("warning: "), "{said}");
     }
 }
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn attached_cover_is_not_a_second_camera() {
+    let case = Case::new("cover");
+    let video = case.footage("one.mp4", &["-c:v", "libx264"]);
+    let still = case.make(
+        "cover.jpg",
+        &["-i", video.to_str().unwrap(), "-frames:v", "1"],
+    );
+    let source = case.make(
+        "covered.mp4",
+        &[
+            "-i",
+            video.to_str().unwrap(),
+            "-i",
+            still.to_str().unwrap(),
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c",
+            "copy",
+            "-disposition:v:1",
+            "attached_pic",
+        ],
+    );
+    let (_, said, log) = case.clip(&source, "one-out.mp4", ["0", "1"], &[]);
+    assert_eq!(log["source_warnings"], serde_json::json!([]), "{said}");
+    assert_eq!(log["clip_pictures"], 30);
+    let out = case.run(&["make-proxy"], &[source.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("0:v:0"),
+        "{out:?}"
+    );
+}
