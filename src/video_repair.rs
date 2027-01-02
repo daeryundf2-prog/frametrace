@@ -28,6 +28,7 @@ const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const RESYNC_WINDOW: usize = 8 * 1024 * 1024;
 /// References tried (best first) for a moov-less MP4.
 const MAX_REFERENCES: usize = 3;
+const UNKNOWN_TRACKS: &str = "원본의 영상 트랙 정보를 읽을 수 없어 카메라를 구분하지 못했습니다. 여러 카메라의 장면이 섞여 재생 길이가 달라질 수 있습니다.";
 
 /// What one repair did — the body of its `repair-video` audit event.
 #[derive(Debug, Clone, Serialize)]
@@ -72,9 +73,21 @@ pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value,
     let data = repair_bytes(source, MAX_SOURCE_BYTES)?;
     let source_sha256 = crate::sha256::digest_bytes(&data);
     let avi = data.starts_with(b"RIFF") && data.get(8..12) == Some(b"AVI ");
+    let mut tracks = (!avi).then(|| video_tracks(&data)).into_iter().flatten();
+    let has_track = tracks.next().is_some();
+    if tracks.next().is_some() {
+        return Err("영상 트랙이 여러 개라 카메라별 프레임을 구분할 수 없습니다. 섞인 수리본을 만들지 않았습니다.".into());
+    }
+    let matrix = has_track.then(|| source_matrix(&data)).flatten();
     // Earlier repairs only saw the first media section. Preserve the original
     // copy but do not reuse it for a source with further sections.
     if let Some(mut previous) = previous_repair(case_dir, &source_sha256)
+        && matrix.is_none_or(|expected| {
+            previous["output_path"]
+                .as_str()
+                .and_then(|path| read_header(Path::new(path), false))
+                .is_some_and(|header| source_matrix(&header) == Some(expected))
+        })
         && (previous["multi_section_scan"] == true
             || if avi {
                 riff_end(&data, 0) == data.len()
@@ -82,6 +95,17 @@ pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value,
                 mdat_ranges(&data).len() == 1
             })
     {
+        if !avi && !has_track {
+            let notes = &mut previous["notes"];
+            if !notes.is_array() {
+                *notes = serde_json::json!([]);
+            }
+            if let Some(notes) = notes.as_array_mut()
+                && !notes.iter().any(|note| note == UNKNOWN_TRACKS)
+            {
+                notes.push(UNKNOWN_TRACKS.into());
+            }
+        }
         previous["reused"] = true.into();
         return Ok(previous);
     }
@@ -125,7 +149,7 @@ pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value,
             &ranges,
             &source_sha256,
             &target,
-            true,
+            has_track,
         )?
     };
     finish(case_dir, report)
@@ -1031,57 +1055,92 @@ fn media_timescale(data: &[u8], mdia: (usize, usize)) -> Option<u32> {
     be32(mdhd, offset)
 }
 
+type BoxRange = (usize, usize);
+
+fn video_tracks(data: &[u8]) -> impl Iterator<Item = (BoxRange, BoxRange)> {
+    // mdat_ranges walks the entire file, including any later movie.
+    boxes(data, 0, data.len())
+        .into_iter()
+        .filter(|(kind, _, _)| kind == b"moov")
+        .flat_map(move |(_, start, end)| boxes(data, start, end))
+        .filter_map(move |(kind, start, end)| {
+            if &kind != b"trak" {
+                return None;
+            }
+            let track = (start, end);
+            let mdia = child(data, track, b"mdia")?;
+            let (at, end) = child(data, mdia, b"hdlr")?;
+            (data[at..end].get(8..12) == Some(b"vide")).then_some((track, mdia))
+        })
+}
+
+fn matrix_offset(data: &[u8]) -> Option<usize> {
+    let (track, _) = video_tracks(data).next()?;
+    let (start, end) = child(data, track, b"tkhd")?;
+    let at = start
+        + match data[start..end].first()? {
+            0 => 40,
+            1 => 52,
+            _ => return None,
+        };
+    (at + 36 <= end).then_some(at)
+}
+
+fn source_matrix(data: &[u8]) -> Option<&[u8]> {
+    let at = matrix_offset(data)?;
+    let matrix = &data[at..at + 36];
+    let identity = [65536u32, 0, 0, 0, 65536, 0, 0, 0, 1 << 30].map(u32::to_be_bytes);
+    (matrix != identity.as_flattened() && matrix.iter().any(|b| *b != 0)).then_some(matrix)
+}
+
+// The elementary stream has no display transform. Restore the source track's
+// matrix on the unpublished copy, never a reference camera's orientation.
+fn restore_matrix(path: &Path, matrix: &[u8]) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom, Write};
+    let (offset, header) = read_header_at(path, false).ok_or("수리본의 moov를 읽지 못했습니다")?;
+    let at = matrix_offset(&header).ok_or("수리본의 영상 회전 정보를 찾지 못했습니다")?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(offset + at as u64))
+        .and_then(|_| file.write_all(matrix))
+        .map_err(|e| format!("영상 회전 정보를 복원하지 못했습니다: {e}"))
+}
+
 /// The first video track's configuration from the moov in `data`.
 fn video_config(data: &[u8]) -> Option<VideoConfig> {
-    let moov = boxes(data, 0, data.len())
-        .into_iter()
-        .find(|(k, _, _)| k == b"moov")
-        .map(|(_, s, e)| (s, e))?;
-    for (kind, start, end) in boxes(data, moov.0, moov.1) {
-        if &kind != b"trak" {
-            continue;
-        }
-        let Some(mdia) = child(data, (start, end), b"mdia") else {
-            continue;
-        };
-        let Some(hdlr) = child(data, mdia, b"hdlr") else {
-            continue;
-        };
-        if data.get(hdlr.0 + 8..hdlr.0 + 12) != Some(b"vide") {
-            continue;
-        }
-        let timescale = media_timescale(data, mdia);
-        let stbl = child(data, mdia, b"minf").and_then(|minf| child(data, minf, b"stbl"))?;
-        let rate = sample_rate(data, stbl, timescale);
-        let fps = rate.unwrap_or(30.0);
-        let stsd = child(data, stbl, b"stsd")?;
-        // stsd: version/flags + entry count, then the first sample entry;
-        // its child boxes follow the 8 + 78 byte visual sample entry header.
-        let (entry_kind, entry_start, entry_end) =
-            boxes(data, stsd.0 + 8, stsd.1).into_iter().next()?;
-        let hevc = matches!(&entry_kind, b"hvc1" | b"hev1");
-        if !hevc && !matches!(&entry_kind, b"avc1" | b"avc3") {
-            return None;
-        }
-        let config_kind: &[u8; 4] = if hevc { b"hvcC" } else { b"avcC" };
-        let config = boxes(data, entry_start + 78, entry_end)
-            .into_iter()
-            .find(|(k, _, _)| k == config_kind)
-            .map(|(_, s, e)| &data[s..e])?;
-        let (length_size, parameter_sets) = if hevc {
-            parse_hvcc(config)?
-        } else {
-            parse_avcc(config)?
-        };
-        return Some(VideoConfig {
-            hevc,
-            length_size,
-            parameter_sets,
-            fps,
-            fps_assumed: rate.is_none(),
-        });
+    let (_, mdia) = video_tracks(data).next()?;
+    let timescale = media_timescale(data, mdia);
+    let stbl = child(data, mdia, b"minf").and_then(|minf| child(data, minf, b"stbl"))?;
+    let rate = sample_rate(data, stbl, timescale);
+    let fps = rate.unwrap_or(30.0);
+    let stsd = child(data, stbl, b"stsd")?;
+    // stsd: version/flags + entry count, then the first sample entry;
+    // its child boxes follow the 8 + 78 byte visual sample entry header.
+    let (entry_kind, entry_start, entry_end) =
+        boxes(data, stsd.0 + 8, stsd.1).into_iter().next()?;
+    let hevc = matches!(&entry_kind, b"hvc1" | b"hev1");
+    if !hevc && !matches!(&entry_kind, b"avc1" | b"avc3") {
+        return None;
     }
-    None
+    let config_kind: &[u8; 4] = if hevc { b"hvcC" } else { b"avcC" };
+    let config = boxes(data, entry_start + 78, entry_end)
+        .into_iter()
+        .find(|(k, _, _)| k == config_kind)
+        .map(|(_, s, e)| &data[s..e])?;
+    let (length_size, parameter_sets) = if hevc {
+        parse_hvcc(config)?
+    } else {
+        parse_avcc(config)?
+    };
+    Some(VideoConfig {
+        hevc,
+        length_size,
+        parameter_sets,
+        fps,
+        fps_assumed: rate.is_none(),
+    })
 }
 
 fn parse_avcc(config: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {
@@ -1772,11 +1831,19 @@ fn repair_mp4(
     let Some((errors, config, reference, walk)) = best else {
         return Err(last_error);
     };
+    if own_moov && let Some(matrix) = source_matrix(data) {
+        restore_matrix(&kept, matrix).inspect_err(|_| {
+            let _ = fs::remove_file(&kept);
+        })?;
+    }
     publish_part(&kept, target)?;
     let mut notes = vec![format!(
         "mdat의 NAL 단위 {}개(프레임 조각 {}개)를 따라가 재구성했습니다 — 오디오는 표(moov) 없이 경계를 알 수 없어 제외했습니다",
         walk.units, walk.slices
     )];
+    if !own_moov {
+        notes.push(UNKNOWN_TRACKS.to_string());
+    }
     if walk.leading_dropped > 0 {
         notes.push(leading_note(walk.leading_dropped));
     }
@@ -2235,6 +2302,10 @@ fn repair_bytes(raw: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 // Skip media payloads even when moov follows a multi-gigabyte mdat.
 fn read_header(path: &Path, avi: bool) -> Option<Vec<u8>> {
+    read_header_at(path, avi).map(|(_, data)| data)
+}
+
+fn read_header_at(path: &Path, avi: bool) -> Option<(u64, Vec<u8>)> {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_HEADER: u64 = 32 * 1024 * 1024;
     let mut file = fs::File::open(path).ok()?;
@@ -2290,7 +2361,7 @@ fn read_header(path: &Path, avi: bool) -> Option<Vec<u8>> {
                 Vec::new()
             };
             file.take(size).read_to_end(&mut data).ok()?;
-            return Some(data);
+            return Some((at, data));
         }
         at = at
             .checked_add(size)?

@@ -113,32 +113,34 @@ pub fn run_queue(
     let videos = index
         .get("videos")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .ok_or("bad video index: videos must be an array")?;
 
     let mut items: Vec<QueueItem> = Vec::new();
-    for video in &videos {
-        let id = video
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        if id.is_empty() {
-            continue;
+    let mut seen = std::collections::HashSet::new();
+    for (pos, video) in videos.iter().enumerate() {
+        let field = |key: &str| {
+            video[key]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("bad video index: row {} needs {key}", pos + 1))
+        };
+        let id = field("id")?;
+        let source = field("source_path")?;
+        if !seen.insert(id) {
+            return Err(format!(
+                "bad video index: duplicate id {id} at row {}",
+                pos + 1
+            ));
         }
         if let Some(only) = only
-            && !only.iter().any(|o| o == &id)
+            && !only.iter().any(|o| o == id)
         {
             continue;
         }
         if let Some(why) = needs_transcode(video) {
             items.push(QueueItem {
-                selector: id,
-                source_path: video
-                    .get("source_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                selector: id.to_owned(),
+                source_path: source.to_owned(),
                 why,
             });
         }
@@ -233,6 +235,25 @@ mod tests {
             m.insert(k.to_string(), v.clone());
         }
         serde_json::Value::Object(m)
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_index_cannot_report_a_successful_queue() {
+        let case = crate::util::unique_dir(&std::env::temp_dir().join("ft-queue-index"));
+        std::fs::create_dir(case.join("db")).unwrap();
+        let row = serde_json::json!({"id":"vid_000001","source_path":"one.ts","extension":"ts"});
+        for index in [
+            serde_json::json!({}),
+            serde_json::json!({"videos":[row, null]}),
+            serde_json::json!({"videos":[{"id":"vid_000001"}]}),
+            serde_json::json!({"videos":[row, {"id":"vid_000001","source_path":"two.ts"}]}),
+        ] {
+            std::fs::write(case.join("db/video_index.json"), index.to_string()).unwrap();
+            let err = run_queue(&case, None, false).unwrap_err();
+            assert!(err.contains("bad video index"), "{err}");
+            assert!(!case.join(QUEUE_LOG).exists());
+        }
+        std::fs::remove_dir_all(case).unwrap();
     }
 
     #[test]

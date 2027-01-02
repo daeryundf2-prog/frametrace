@@ -53,11 +53,7 @@ pub struct ExportOptions {
     pub output_path: Option<PathBuf>,
     pub timeout_secs: Option<u64>,
     pub burn_in: Option<BurnInSpec>,
-    /// Digest the source at export time so the clip's recorded identity
-    /// does not rest solely on a possibly-stale index entry. The live
-    /// digest is logged as `source_sha256` and a disagreement with the
-    /// indexed hash is logged as `source_hash_mismatch` rather than
-    /// silently preferring either value.
+    /// Record a live digest even when the index has none.
     pub hash_source: bool,
 }
 
@@ -81,6 +77,7 @@ pub struct ExportResult {
     pub outdated_proxies: Vec<String>,
     /// The newest proxy is one of them.
     pub newest_proxy_outdated: bool,
+    pub source_warnings: Vec<String>,
 }
 
 /// The pictures of a clip against those of the source range.
@@ -103,10 +100,10 @@ impl PictureCheck {
 impl ExportResult {
     /// What the examiner must know about the clip, one sentence each.
     pub fn warnings(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out = self.source_warnings.clone();
         if let Some(missing) = self.missing_at_start_seconds {
             out.push(format!(
-                "선택한 구간의 앞 {missing:.1}초는 영상이 시작되기 전이라 클립에 없습니다 — 이 파일의 시각은 0초에서 시작하지 않습니다 (export-log missing_at_start_seconds)"
+                "선택한 구간의 앞 {missing:.1}초는 첫 영상 프레임이 나오기 전입니다 (export-log missing_at_start_seconds)"
             ));
         }
         if let Some(missing) = self.missing_seconds {
@@ -208,24 +205,16 @@ pub fn export_video(
     }
 
     let indexed_sha256 = audit::indexed_source_hash(case_dir, selector, &source_path);
-    // --hash-source asks for a live digest so a stale index cannot carry
-    // the deliverable's identity; burn-in auto-digests rather than stamp
-    // "unhashed" on a court submission.
-    let export_sha256 = if options.hash_source || options.burn_in.is_some() {
-        Some(audit::digest_file(&source_path)?)
-    } else {
-        None
-    };
-    if options.burn_in.is_some()
-        && let (Some(index), Some(current)) = (&indexed_sha256, &export_sha256)
+    let source_stamp = crate::media_receipt::stamp(&source_path);
+    let export_sha256 =
+        (indexed_sha256.is_some() || options.hash_source || options.burn_in.is_some())
+            .then(|| audit::digest_file(&source_path))
+            .transpose()?;
+    if let (Some(index), Some(current)) = (&indexed_sha256, &export_sha256)
         && !index.eq_ignore_ascii_case(current)
     {
-        return Err("source SHA-256 mismatch — 원본이 바뀌어 각인을 중단했습니다".into());
+        return Err("source SHA-256 mismatch — 원본이 바뀌어 내보내기를 중단했습니다. 다시 색인하고 영상을 확인하십시오.".into());
     }
-    // A fresh digest is the honest current-state identity, so it wins the
-    // burn-in label when present; otherwise the acquisition-time indexed
-    // hash is the evidence identity.
-    let label_sha256 = export_sha256.as_deref().or(indexed_sha256.as_deref());
 
     // C4: ffmpeg writes a pid-tagged `.part`; only a complete, non-empty
     // clip ever gets the deliverable's name (a killed export leaves the
@@ -253,8 +242,9 @@ pub fn export_video(
     // version for a clip made with the old one.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let part = crate::join::pid_part_path(&output_path, std::process::id());
+    let source = MediaSource::probe(&source_path);
     let clock = SourceClock::of(
-        &source_path,
+        &source,
         options.from_proxy,
         options.start_seconds.is_some() || options.duration_seconds.is_some(),
     )?;
@@ -281,7 +271,7 @@ pub fn export_video(
         options,
         clock,
         &timing,
-        label_sha256,
+        export_sha256.as_deref(),
         &codecs,
     )
     .inspect_err(|_| {
@@ -290,6 +280,11 @@ pub fn export_video(
     let video_end = video_end_check(&source_path, options, clock);
     let missing_seconds = video_end.unwrap_or(None);
     let pictures = check_pictures(&source_path, &part, options, clock);
+    // Like join-video, also check for changes while ffmpeg was reading.
+    if source_stamp != crate::media_receipt::stamp(&source_path) {
+        let _ = crate::join::remove_file_retry(&part);
+        return Err("source changed during export — 원본이 바뀌어 내보내기를 중단했습니다.".into());
+    }
     match crate::join::publish_part_as(&part, &output_path) {
         Ok(true) => {}
         Ok(false) => {
@@ -323,6 +318,7 @@ pub fn export_video(
         video_end,
         pictures,
         proxies.as_ref(),
+        &source.warnings,
     )?;
 
     let newest_proxy_outdated = proxies.as_ref().is_some_and(|proxies| proxies.newest);
@@ -331,12 +327,13 @@ pub fn export_video(
         output_path,
         format: options.format,
         missing_seconds,
-        missing_at_start_seconds: clock.before_file(options),
+        missing_at_start_seconds: clock.before_picture(options),
         // Container ticks may round a time by a millisecond at each end.
         pictures_verified: pictures.is_some(),
         picture_difference: pictures.filter(|check| !check.same(0.002)),
         outdated_proxies: proxies.map_or_else(Vec::new, |proxies| proxies.names),
         newest_proxy_outdated,
+        source_warnings: source.warnings,
     })
 }
 
@@ -378,6 +375,57 @@ fn stage_file(source: &Path, target: &Path) -> std::io::Result<()> {
     result
 }
 
+pub(crate) struct MediaSource {
+    json: serde_json::Value,
+    format_name: Option<String>,
+    error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+impl MediaSource {
+    pub fn probe(path: &Path) -> Self {
+        let probe = crate::ffprobe::probe(path);
+        let json: serde_json::Value = probe
+            .raw_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let mut warnings = Vec::new();
+        if let Some(cut) = probe.cut_off {
+            warnings.push(cut.note());
+        }
+        // Keep counting all video streams for legacy thumbnail checks. Here
+        // the selection is known: 0:v:0, which can itself be a cover image.
+        let mut videos = json["streams"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["codec_type"] == "video");
+        if let Some(first) = videos.next() {
+            let others = videos
+                .filter(|s| !crate::validation::is_cover_art(s))
+                .count();
+            if crate::validation::is_cover_art(first) {
+                warnings.push(
+                    "첫 트랙(0:v:0)은 표지 사진입니다. 원본에서 녹화 영상을 확인하십시오.".into(),
+                );
+            } else if others > 0 {
+                warnings.push(format!("원본 영상 트랙 {}개 중 첫 트랙(0:v:0)만 담았습니다. 다른 트랙은 원본에서 확인하십시오.", others + 1));
+            }
+        }
+        Self {
+            json,
+            warnings,
+            format_name: probe.format_name,
+            error: probe.error,
+        }
+    }
+
+    pub fn time_base(&self) -> Option<(u32, u32)> {
+        crate::ffprobe::video_time_base(&self.json)
+    }
+}
+
 /// How the times of a range relate to the source file.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct SourceClock {
@@ -386,19 +434,28 @@ struct SourceClock {
     /// What the range's times read there: the same in a player showing the
     /// file itself, 0 for a proxy and for files only seen through one.
     range_start: f64,
+    /// On the player's clock. Sound can start before the first picture.
+    first_picture: f64,
     /// Seconds per tick of the source's picture times.
     time_base: Option<(u32, u32)>,
 }
 
 impl SourceClock {
     /// Refuses a range whose times cannot be placed in the file.
-    fn of(source: &Path, from_proxy: bool, has_range: bool) -> Result<Self, String> {
-        let probe = crate::ffprobe::probe(source);
-        let raw = probe.raw_json.as_deref().unwrap_or_default();
-        let file_start = serde_json::from_str::<serde_json::Value>(raw)
-            .ok()
-            .and_then(|json| json["format"]["start_time"].as_str()?.parse::<f64>().ok())
-            .filter(|start| start.is_finite());
+    fn of(probe: &MediaSource, from_proxy: bool, has_range: bool) -> Result<Self, String> {
+        let json = &probe.json;
+        let start_time = |item: &serde_json::Value| {
+            item["start_time"]
+                .as_str()?
+                .parse::<f64>()
+                .ok()
+                .filter(|s| s.is_finite())
+        };
+        let file_start = start_time(&json["format"]);
+        let video_start = json["streams"]
+            .as_array()
+            .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "video"))
+            .and_then(start_time);
         // Players show the times written in MP4 and Matroska/WebM files
         // (a negative start as 0); other containers play as a proxy.
         let played_directly = probe
@@ -412,16 +469,20 @@ impl SourceClock {
                 probe.error.as_deref().unwrap_or("no start time").trim()
             ));
         }
+        let range_start = file_start.filter(|_| own_times).unwrap_or(0.0).max(0.0);
+        let delay = video_start
+            .zip(file_start)
+            .map_or(0.0, |(video, file)| (video - file).max(0.0));
         Ok(Self {
             file_start,
-            range_start: file_start.filter(|_| own_times).unwrap_or(0.0).max(0.0),
-            time_base: crate::ffprobe::video_time_base(raw),
+            range_start,
+            first_picture: range_start + delay,
+            time_base: probe.time_base(),
         })
     }
 
-    /// How much of the range lies before the file begins.
-    fn before_file(self, options: &ExportOptions) -> Option<f64> {
-        let before = self.range_start - options.start_seconds?;
+    fn before_picture(self, options: &ExportOptions) -> Option<f64> {
+        let before = self.first_picture - options.start_seconds?;
         (before > 0.1).then_some(before)
     }
 
@@ -436,14 +497,58 @@ impl SourceClock {
     }
 }
 
-pub(crate) fn thumbnail_offset(source: &Path, playback: f64) -> Result<f64, String> {
-    let clock = SourceClock::of(source, false, true)?;
-    Ok((playback - clock.range_start).max(0.0))
+// Relative times need no playback clock. Recognize the usual indexed
+// containers without starting ffprobe or trusting a possibly wrong suffix.
+fn has_seekable_header(source: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0; 12];
+    std::fs::File::open(source)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && ((head[0] == 0 && &head[4..8] == b"ftyp")
+            || head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+            || (head.starts_with(b"RIFF") && &head[8..] == b"AVI "))
 }
 
+// Input seeking can skip the first decodable picture in unindexed streams.
+// Keep fast seeks for containers with a keyframe index.
+pub(crate) fn thumbnail_position(
+    source: &Path,
+    seconds: f64,
+    playback_time: bool,
+) -> Result<(f64, bool), String> {
+    if !playback_time {
+        if has_seekable_header(source) {
+            return Ok((seconds, true));
+        }
+        if seek_before(0.0, seconds).is_none() {
+            return Ok((seconds, false));
+        }
+    }
+    let probe = MediaSource::probe(source);
+    let input_seek = probe.format_name.as_deref().is_some_and(|names| {
+        names
+            .split(',')
+            .any(|name| matches!(name, "mp4" | "matroska" | "avi"))
+    });
+    if !playback_time {
+        return Ok((seconds, input_seek));
+    }
+    let clock = SourceClock::of(&probe, false, true)?;
+    if seconds + IN_TOLERANCE < clock.first_picture {
+        return Err(format!(
+            "요청한 시각이 첫 영상 프레임({:.6}초)보다 빠릅니다",
+            clock.first_picture
+        ));
+    }
+    Ok(((seconds - clock.range_start).max(0.0), input_seek))
+}
+
+// Millisecond IN points can be up to 0.5 ms after the intended picture.
+const IN_TOLERANCE: f64 = 0.0005;
+
 pub(crate) fn picture_seek(start: f64) -> String {
-    // Millisecond IN points can be up to 0.5 ms after the intended picture.
-    format!("{:.6}", (start - 0.0005).max(0.0))
+    format!("{:.6}", (start - IN_TOLERANCE).max(0.0))
 }
 
 /// Whether the source has video up to the end of the range: `Some(None)` =
@@ -551,7 +656,7 @@ fn source_picture_times(
         return Some(in_shown_order(stored_pictures(source, None, None)?));
     }
     let file_start = clock.file_start?;
-    let from = start.map_or(f64::NEG_INFINITY, |start| file_start + start - 0.0005);
+    let from = start.map_or(f64::NEG_INFINITY, |start| file_start + start - IN_TOLERANCE);
     let to = end.map(|end| file_start + end);
     // Pictures are stored in decoding order: read past the end.
     let mut times = in_shown_order(stored_pictures(
@@ -559,8 +664,24 @@ fn source_picture_times(
         seek_before(file_start, from),
         to.map(|to| to + 2.0),
     )?);
-    // ffprobe prints microseconds.
-    times.retain(|time| *time > from - 1e-6 && to.is_none_or(|to| *time < to - 1e-6));
+    // ffmpeg subtracts the file origin in stream ticks *before* settb=AVTB.
+    // Subtracting two rounded ffprobe times can move OUT by one microsecond.
+    let micros = |time: f64| (time * 1_000_000.0).round();
+    let ticks = clock
+        .time_base
+        .map(|(num, den)| f64::from(den) / f64::from(num));
+    let from = start.map_or(f64::NEG_INFINITY, |t| micros((t - IN_TOLERANCE).max(0.0)));
+    let to = end.map(micros);
+    times.retain(|time| {
+        let relative = match ticks {
+            Some(hz) if hz <= 1_000_000.0 => {
+                ((*time * hz).round() - (file_start * hz).round()) / hz
+            }
+            _ => *time - file_start,
+        };
+        let at = micros(relative);
+        at >= from && to.is_none_or(|to| at < to)
+    });
     Some(times)
 }
 
@@ -801,9 +922,8 @@ fn ffmpeg_export_args(
     if let Some(end) = end {
         // Not `-t`: ffmpeg counts that from the first frame it keeps, which
         // moves the end of the clip whenever that is not exactly IN.
-        // `settb`: trim rounds the end to the source's ticks, which in AVI
-        // are whole pictures.
-        video_filters.push(format!("settb=1/90000,trim=end={end:.6}"));
+        // Trim rounds OUT to filter ticks. AVTB keeps the requested microseconds.
+        video_filters.push(format!("settb=AVTB,trim=end={end:.6}"));
         args.push("-af".to_string());
         args.push(format!("atrim=end={end:.6}"));
     }
@@ -1023,15 +1143,14 @@ fn extract_frame(
     part.push(".jpg");
     let part = PathBuf::from(part);
     let mut command = Command::new(ffmpeg);
+    command.args(["-y", "-loglevel", "error"]);
+    if has_seekable_header(Path::new(source)) {
+        command.args(["-ss", seek, "-i", source]);
+    } else {
+        command.args(["-i", source, "-ss", seek]);
+    }
     command
         .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-ss",
-            seek,
-            "-i",
-            source,
             "-map",
             "0:v:0",
             "-frames:v",
@@ -1233,6 +1352,7 @@ fn write_export_log(
     video_end: Option<Option<f64>>,
     pictures: Option<PictureCheck>,
     proxies: Option<&OutdatedProxies>,
+    source_warnings: &[String],
 ) -> Result<(), String> {
     let path = case_dir.join("artifacts/clips/export-log.jsonl");
     let exported_unix = now_unix()?;
@@ -1248,11 +1368,11 @@ fn write_export_log(
         codecs,
     );
     let source_hash_mismatch = match (source_index_sha256, source_export_sha256) {
-        (Some(indexed), Some(live)) => Some(indexed != live),
+        (Some(indexed), Some(live)) => Some(!indexed.eq_ignore_ascii_case(live)),
         _ => None,
     };
     let line = format!(
-        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"source_start_seconds\":{},\"from_proxy\":{},\"range_end_checked\":{},\"missing_seconds\":{},\"missing_at_start_seconds\":{},\"source_pictures\":{},\"clip_pictures\":{},\"max_picture_time_error_seconds\":{},\"outdated_proxies\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
+        "{{\"schema_version\":2,\"event\":\"export-video\",\"exported_unix\":{},\"selector\":\"{}\",\"source_path\":\"{}\",\"source_index_sha256\":{},\"source_sha256\":{},\"source_hash_mismatch\":{},\"output_path\":\"{}\",\"output_sha256\":\"{}\",\"format\":\"{}\",\"start_seconds\":{},\"duration_seconds\":{},\"source_start_seconds\":{},\"from_proxy\":{},\"range_end_checked\":{},\"missing_seconds\":{},\"missing_at_start_seconds\":{},\"source_pictures\":{},\"clip_pictures\":{},\"max_picture_time_error_seconds\":{},\"outdated_proxies\":{},\"source_warnings\":{},\"burn_in\":{},\"ffmpeg_version\":\"{}\",\"command\":\"ffmpeg\",\"command_args\":{}{}}}",
         exported_unix,
         json_escape(selector),
         json_escape(&source_path.to_string_lossy()),
@@ -1270,7 +1390,7 @@ fn write_export_log(
         options.from_proxy,
         video_end.is_some(),
         optional_f64(video_end.flatten()),
-        optional_f64(clock.before_file(options)),
+        optional_f64(clock.before_picture(options)),
         optional_count(pictures.map(|check| check.source)),
         optional_count(pictures.map(|check| check.clip)),
         optional_f64(pictures.and_then(|check| check.max_time_error)),
@@ -1278,6 +1398,7 @@ fn write_export_log(
             || "null".to_string(),
             |proxies| audit::json_string_array(&proxies.names)
         ),
+        audit::json_string_array(source_warnings),
         options
             .burn_in
             .as_ref()
@@ -1488,6 +1609,7 @@ mod tests {
             None,
             None,
             None,
+            &[],
         )
         .unwrap();
         let log = std::fs::read_to_string(clips.join("export-log.jsonl")).unwrap();
@@ -1816,7 +1938,7 @@ fn publish_thumbnail(
     crate::util::write_text_atomic(
         &output.with_extension("jpg.sha256"),
         &format!(
-            "{input_sha} {output_sha} {input_stamp} {} 0:v:0",
+            "{input_sha} {output_sha} {input_stamp} {} seek-v2 0:v:0",
             crate::media_receipt::stamp(output).unwrap_or_default()
         ),
     )
@@ -1824,7 +1946,7 @@ fn publish_thumbnail(
 }
 
 pub(crate) fn thumbnail_matches(source: &Path, output: &Path, indexed: Option<&str>) -> bool {
-    check_thumbnail(source, output, indexed, &mut Default::default()) == Some(true)
+    check_thumbnail(source, output, indexed, None, &mut Default::default()) == Some(true)
 }
 
 /// Whether the receipt names the video track, for a picture that matches
@@ -1833,9 +1955,23 @@ fn check_thumbnail(
     source: &Path,
     output: &Path,
     indexed: Option<&str>,
+    format: Option<&str>,
     sources: &mut crate::media_receipt::ReviewSources,
 ) -> Option<bool> {
     let text = std::fs::read_to_string(output.with_extension("jpg.sha256")).ok()?;
+    // Earlier MPEG-TS previews could show the next keyframe. Refresh once
+    // when the original is available, keeping verified offline copies usable.
+    if !text.ends_with(" seek-v2 0:v:0")
+        && (format == Some("mpegts")
+            || source.extension().is_some_and(|ext| {
+                ["ts", "mts", "m2ts"]
+                    .iter()
+                    .any(|known| ext.eq_ignore_ascii_case(known))
+            }))
+        && source.is_file()
+    {
+        return None;
+    }
     let mut parts = text.split(' ');
     let (input, sha) = (parts.next()?, parts.next()?);
     (sources.source_matches(source, indexed, input, parts.next())
@@ -1862,7 +1998,13 @@ pub(crate) fn review_thumbnail(
         return ReviewThumbnail::Stale;
     };
     let tracks = video_tracks(&row["ffprobe"]);
-    match check_thumbnail(&source, output, row["sha256"].as_str(), sources) {
+    match check_thumbnail(
+        &source,
+        output,
+        row["sha256"].as_str(),
+        row["format_name"].as_str(),
+        sources,
+    ) {
         Some(true) => return ReviewThumbnail::Current,
         Some(false) => {}
         None if tracks.is_none_or(|count| count < 2)
@@ -1972,4 +2114,27 @@ fn redo_thumbnail_receipt() {
     std::fs::write(&src, "b").unwrap();
     assert!(!thumbnail_matches(&src, &dst, None));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn old_ts_preview_is_refreshed_only_when_the_source_is_available() {
+    let dir = crate::util::unique_dir(&std::env::temp_dir().join("ft-ts-preview"));
+    let src = dir.join("camera.TS");
+    let dst = dir.join("preview.jpg");
+    let part = dir.join("part");
+    std::fs::write(&src, "stream").unwrap();
+    std::fs::write(&part, "image").unwrap();
+    let hash = audit::digest_file(&src).unwrap();
+    publish_thumbnail(&src, &hash, &part, &dst).unwrap();
+    let row = serde_json::json!({"source_path":src,"sha256":hash,"format_name":"mpegts"});
+    let state = || review_thumbnail(&row, &dst, &mut Default::default());
+    assert_eq!(state(), ReviewThumbnail::Current);
+    let receipt = dst.with_extension("jpg.sha256");
+    let text = std::fs::read_to_string(&receipt).unwrap();
+    std::fs::write(&receipt, text.replace(" seek-v2", "")).unwrap();
+    assert_eq!(state(), ReviewThumbnail::Stale);
+    assert!(!thumbnail_matches(&src, &dst, Some(&hash)));
+    std::fs::remove_file(src).unwrap();
+    assert_eq!(state(), ReviewThumbnail::Current);
+    std::fs::remove_dir_all(dir).unwrap();
 }

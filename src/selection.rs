@@ -303,6 +303,14 @@ pub fn enforce_case_binding(
 }
 
 pub fn parse_selection_file(path: &Path) -> Result<SelectionFile, String> {
+    parse_selection(path, false)
+}
+
+pub(crate) fn parse_export_selection(path: &Path) -> Result<SelectionFile, String> {
+    parse_selection(path, true)
+}
+
+fn parse_selection(path: &Path, for_export: bool) -> Result<SelectionFile, String> {
     let text = read_to_string(path)
         .map_err(|err| format!("failed to read selection file {}: {err}", path.display()))?;
     let value: serde_json::Value = serde_json::from_str(&text)
@@ -338,7 +346,7 @@ pub fn parse_selection_file(path: &Path) -> Result<SelectionFile, String> {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         };
-        items.push(SelectionItem {
+        let parsed = SelectionItem {
             selector,
             kind: field("kind"),
             action: field("action"),
@@ -348,7 +356,37 @@ pub fn parse_selection_file(path: &Path) -> Result<SelectionFile, String> {
                 .and_then(serde_json::Value::as_f64)
                 .filter(|value| value.is_finite()),
             notes: field("notes"),
-        });
+        };
+        if for_export {
+            let action = effective_action(&parsed);
+            for (key, value) in item.as_object().into_iter().flatten() {
+                let valid = match key.as_str() {
+                    // As in a marks file, null is a field left out.
+                    _ if value.is_null() => true,
+                    "selector" | "notes" => true,
+                    "kind" => {
+                        value.is_string() && (parsed.action.is_some() || action != "unsupported")
+                    }
+                    "action" => value.is_string() && action != "unsupported",
+                    "format" => {
+                        value.is_string()
+                            && (action != "export" || effective_format(&parsed).is_ok())
+                    }
+                    "time_seconds" => {
+                        action == "thumbnail" && parsed.time_seconds.is_some_and(|t| t >= 0.0)
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(format!(
+                        "selection item {} in {}: invalid or unsupported {key} for export-batch",
+                        index + 1,
+                        path.display()
+                    ));
+                }
+            }
+        }
+        items.push(parsed);
     }
     if items.is_empty() {
         return Err(format!("selection file {} has no items", path.display()));
@@ -362,15 +400,21 @@ pub fn parse_marks_file(path: &Path) -> Result<MarksFile, String> {
     parse_marks_text(&text, path)
 }
 
+fn mark_text(item: &serde_json::Value, key: &str) -> Result<Option<String>, String> {
+    match item.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("{key} must be a string or null")),
+    }
+}
+
 pub(crate) fn parse_marks_text(text: &str, path: &Path) -> Result<MarksFile, String> {
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|err| format!("failed to parse marks file {}: {err}", path.display()))?;
     parse_schema_version_field(&value, path, ImportKind::Marks)?;
     let case_id = parse_case_id_field(&value, path, ImportKind::Marks)?;
-    let examiner = value
-        .get("examiner")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
+    let examiner = mark_text(&value, "examiner")
+        .map_err(|err| format!("marks file {}: {err}", path.display()))?
         .filter(|name| !name.trim().is_empty());
     let marks_value = value
         .get("marks")
@@ -417,19 +461,25 @@ pub(crate) fn parse_marks_text(text: &str, path: &Path) -> Result<MarksFile, Str
             ));
         }
         let range = parse_range_field(item, index, path)?;
+        let invalid =
+            |err: String| format!("marks entry {} in {}: {err}", index + 1, path.display());
+        let marked_unix = match item.get("marked_unix") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(raw) => Some(
+                raw.as_u64()
+                    .filter(|n| i64::try_from(*n).is_ok())
+                    .ok_or_else(|| {
+                        invalid("marked_unix must be a non-negative SQLite integer".into())
+                    })?,
+            ),
+        };
         marks.push(MarkEntry {
             id,
             range,
             status,
-            examiner: item
-                .get("examiner")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-            marked_unix: item.get("marked_unix").and_then(serde_json::Value::as_u64),
-            note: item
-                .get("note")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
+            examiner: mark_text(item, "examiner").map_err(invalid)?,
+            marked_unix,
+            note: mark_text(item, "note").map_err(invalid)?,
         });
     }
     let protocol = match value.get("protocol") {
@@ -599,10 +649,12 @@ pub fn effective_action(item: &SelectionItem) -> &'static str {
         Some("validate") => "validate",
         Some("recover") => "recover",
         Some("extract") => "extract",
-        _ => match item.kind.as_deref() {
+        Some(_) => "unsupported",
+        None => match item.kind.as_deref() {
             Some("candidate") => "recover",
             Some("carved") | Some("filesystem") => "validate",
-            _ => "export",
+            Some("video") | None => "export",
+            _ => "unsupported",
         },
     }
 }
@@ -634,6 +686,42 @@ mod tests {
             "frametrace-selection-{name}-{}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn invalid_mark_details_cannot_turn_into_missing_fields_or_a_different_time() {
+        let path = std::path::Path::new("marks.json");
+        for (key, raw) in [
+            ("note", "2103"),
+            ("examiner", "135"),
+            ("marked_unix", r#""1735621255""#),
+            ("marked_unix", "9223372036854775809"),
+        ] {
+            let text = format!(r#"{{"marks":[{{"id":"a","status":"noted","{key}":{raw}}}]}}"#);
+            let err = parse_marks_text(&text, path).unwrap_err();
+            assert!(err.contains(key) && err.contains("entry 1"), "{err}");
+        }
+        let text = r#"{"examiner":123,"marks":[{"id":"a","status":"noted"}]}"#;
+        assert!(
+            parse_marks_text(text, path)
+                .unwrap_err()
+                .contains("examiner")
+        );
+    }
+
+    #[test]
+    fn a_null_field_of_an_export_selection_is_one_left_out() {
+        let path = crate::util::unique_dir(&std::env::temp_dir().join("ft-null-item"));
+        let file = path.join("selection.json");
+        fs::write(
+            &file,
+            r#"{"items":[{"selector":"a","kind":null,"action":null,"format":null,"time_seconds":null,"range":null}]}"#,
+        )
+        .unwrap();
+        let parsed = super::parse_export_selection(&file).unwrap();
+        assert_eq!(effective_action(&parsed.items[0]), "export");
+        assert_eq!(effective_format(&parsed.items[0]).unwrap(), "mp4");
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

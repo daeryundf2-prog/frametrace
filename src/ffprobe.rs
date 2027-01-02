@@ -182,8 +182,7 @@ struct FfprobeOutput {
 
 /// The time base (seconds per tick, as a fraction) of the first video
 /// stream in ffprobe's JSON.
-pub(crate) fn video_time_base(raw_json: &str) -> Option<(u32, u32)> {
-    let json: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+pub(crate) fn video_time_base(json: &serde_json::Value) -> Option<(u32, u32)> {
     let (num, den) = json["streams"]
         .as_array()?
         .iter()

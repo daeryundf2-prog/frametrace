@@ -59,6 +59,8 @@ impl Moment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum State {
     Kept,
+    Earlier,
+    EarlierShortened,
     /// The front part of its file ([`crate::cut_off`]).
     Shortened,
     /// A file with the header and none of the pictures it describes.
@@ -82,6 +84,10 @@ impl State {
     fn text(self) -> &'static str {
         match self {
             State::Kept => "영상이 남아 있습니다.",
+            State::Earlier => "이 시각에 시작해 확인한 시간대까지 이어지는 것으로 추정됩니다.",
+            State::EarlierShortened => {
+                "기록된 길이로는 시간대가 겹치지만 파일이 잘려 해당 부분이 남았는지 알 수 없습니다."
+            }
             State::Shortened => {
                 "파일이 중간에서 잘려 일부만 남아 있습니다. 기록된 길이보다 일찍 끝납니다."
             }
@@ -204,11 +210,52 @@ impl ValidatedCuts {
     }
 }
 
+/// Picture intervals are relative to the file start. Audio may outlast every camera.
+fn overlaps_window(probe: &serde_json::Value, from: i64, to: i64) -> bool {
+    let Some(streams) = probe["streams"].as_array() else {
+        return false;
+    };
+    let seconds = |value: &serde_json::Value| {
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .filter(|v| v.is_finite())
+    };
+    let format = &probe["format"];
+    let base = seconds(&format["start_time"]);
+    streams.iter().any(|track| {
+        if track["codec_type"] != "video" || crate::validation::is_cover_art(track) {
+            return false;
+        }
+        let start = seconds(&track["start_time"])
+            .zip(base)
+            .map_or(0.0, |(at, base)| at - base);
+        let end = seconds(&track["duration"])
+            .filter(|d| *d > 0.0)
+            .map(|duration| start + duration)
+            .or_else(|| {
+                let mut parts = track["tags"]["DURATION"].as_str()?.split(':');
+                let mut part = || parts.next()?.parse::<f64>().ok();
+                let end = part()? * 3600.0 + part()? * 60.0 + part()?;
+                (parts.next().is_none() && end.is_finite())
+                    .then_some(end - base.unwrap_or_default())
+            })
+            .or_else(|| {
+                (streams.len() == 1)
+                    .then(|| seconds(&format["duration"]))
+                    .flatten()
+            });
+        start <= to as f64 && end.is_some_and(|end| end > start && end > from as f64)
+    })
+}
+
 /// As on rescan, a missing or empty compatibility file does not erase the
 /// primary index. Never combine two snapshots or mask a read/parse error.
 fn live_recordings(
     case_dir: &Path,
     unplaced: &mut Unplaced,
+    from: i64,
+    to: i64,
 ) -> Result<(Vec<Recording>, usize), String> {
     let mut path = case_dir.join("db/videos.jsonl");
     let (text, stored) = match std::fs::read_to_string(&path) {
@@ -274,6 +321,18 @@ fn live_recordings(
                 untimed.push((hash.map(str::to_owned), state));
             }
             continue;
+        };
+        let state = if start < from
+            && row["ffprobe_ok"] == true
+            && overlaps_window(&row["ffprobe"], from - start, to - start)
+        {
+            match state {
+                State::Kept => State::Earlier,
+                State::Shortened => State::EarlierShortened,
+                other => other,
+            }
+        } else {
+            state
         };
         // A merged case or a copy on the card is not a second recording.
         if let Some(hash) = hash {
@@ -447,12 +506,15 @@ pub fn render(case_dir: &Path, moment: &Moment) -> Result<String, String> {
     );
     let deleted = crate::recovery_scan::checked_candidates(case_dir)?;
     let mut unplaced = Unplaced::default();
-    let (mut found, stale) = live_recordings(case_dir, &mut unplaced)?;
+    let (mut found, stale) = live_recordings(case_dir, &mut unplaced, from, to)?;
     let timed_live = found.len();
     found.extend(deleted.iter().filter_map(deleted_recording));
     unplaced.deleted = deleted.len() - (found.len() - timed_live);
     unplaced.not_searched = !crate::recovery_scan::scanned(case_dir);
-    found.retain(|recording| (from..=to).contains(&recording.start));
+    found.retain(|recording| {
+        (from..=to).contains(&recording.start)
+            || matches!(recording.state, State::Earlier | State::EarlierShortened)
+    });
     found.sort_by_key(|recording| recording.start);
     Ok(page_with_stale(moment, &found, &unplaced, stale))
 }
@@ -505,8 +567,14 @@ fn page_with_stale(
             "영상 색인 파일이 없거나 비어 있어 케이스 DB에 기록된 목록을 사용했습니다.".to_string(),
         );
     }
+    let earlier = count(&[State::Earlier, State::EarlierShortened]);
+    if earlier > 0 {
+        points.push(format!("앞서 시작한 녹화 <b>{earlier}개가 기록된 영상 길이로 보아 이 시간대와 겹칠 수 있습니다.</b> 표의 시각은 녹화 시작 시각입니다."));
+    }
     points.push(if kept > 0 {
         format!("이 시간대에 시작된 녹화 중 <b>{kept}개가 남아 있습니다.</b>")
+    } else if earlier > 0 {
+        "이 시간대 안에 새로 시작한 온전한 녹화는 확인되지 않았습니다.".to_string()
     } else {
         "이 시간대에 시작된 것으로 확인되는 녹화 중 <b>온전히 남아 있는 것은 없습니다.</b>"
             .to_string()
@@ -778,6 +846,33 @@ mod tests {
         assert!(html.contains("<td>1월 15일 14:40~14:41</td>"));
         assert!(html.contains("상시 녹화 2개") && html.contains("충격 감지 녹화 1개"));
         assert!(html.contains("1월 15일 17:20~17:21 → 1월 16일 09:50~09:51"));
+    }
+
+    #[test]
+    fn an_earlier_recording_can_cover_the_window_but_audio_alone_cannot() {
+        let root = crate::util::unique_dir(&std::env::temp_dir().join("summary-overlap"));
+        std::fs::create_dir(root.join("db")).unwrap();
+        let row = |name: &str, duration: &str| {
+            serde_json::json!({
+                "source_path": name, "ffprobe_ok": true,
+                "ffprobe": {"format":{"duration":"700","start_time":"5"}, "streams":[
+                    {"codec_type":"video","duration":duration,"start_time":"5"},
+                    {"codec_type":"video","duration":"700","disposition":{"attached_pic":1}},
+                    {"codec_type":"audio","duration":"700"}
+                ]}
+            })
+            .to_string()
+        };
+        let rows = [
+            row("front_20260115_154000.mp4", "600"),
+            row("rear_20260115_153900.mp4", "300"),
+        ];
+        std::fs::write(root.join("db/videos.jsonl"), rows.join("\n")).unwrap();
+        let html = render(&root, &Moment::parse("2026-01-15 16:45", 60, 1).unwrap()).unwrap();
+        assert!(html.contains("녹화 <b>1개가 기록된 영상 길이"));
+        assert!(html.contains("16:40") && !html.contains("16:39"));
+        assert!(!html.contains("녹화 기록을 찾지 못했습니다"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

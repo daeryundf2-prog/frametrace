@@ -45,7 +45,7 @@ fn batch_output_path(
 
 pub fn export_batch(case_dir: &Path, selection_path: &Path, dry_run: bool) -> Result<(), String> {
     ensure_case(case_dir)?;
-    let selection = crate::selection::parse_selection_file(selection_path)?;
+    let selection = crate::selection::parse_export_selection(selection_path)?;
     crate::selection::enforce_case_binding(
         case_dir,
         selection.case_id.as_deref(),

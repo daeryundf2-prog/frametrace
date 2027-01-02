@@ -1029,3 +1029,345 @@ fn a_cut_short_old_proxy_is_not_logged_as_good() {
     assert_eq!(logged, serde_json::json!([name]), "{said}");
     assert!(said.contains("make-proxy"), "{said}");
 }
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn repair_does_not_interleave_two_cameras_as_one_recording() {
+    let case = Case::new("two_cameras");
+    let source = case.make(
+        "both.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x120:r=25:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=160x120:r=25:d=2",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+    );
+    let out = case.run(&["repair-video"], &[source.to_str().unwrap()]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("트랙"),
+        "{out:?}"
+    );
+    // A recovered file may contain another complete movie after its first mdat.
+    let single = case.make(
+        "first.mp4",
+        &[
+            "-i",
+            source.to_str().unwrap(),
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+        ],
+    );
+    let joined = case.root.join("joined.mp4");
+    std::fs::write(
+        &joined,
+        [
+            std::fs::read(single).unwrap(),
+            std::fs::read(source).unwrap(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let out = case.run(&["repair-video"], &[joined.to_str().unwrap()]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("트랙"),
+        "{out:?}"
+    );
+    assert!(files_under(&case.dir.join("artifacts/Recovery/Repaired")).is_empty());
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn out_one_microsecond_into_a_picture_keeps_it() {
+    let case = Case::new("micro_out");
+    for (rate, boundary, inside, count) in [
+        ("25", "0.040000", "0.040001", 2),
+        ("30000/1001", "0.066733", "0.066734", 3),
+    ] {
+        let input = format!("testsrc2=s=160x120:r={rate}:d=1");
+        let video = case.make(
+            &format!("v{count}.mp4"),
+            &["-f", "lavfi", "-i", &input, "-c:v", "libx264"],
+        );
+        for (end, n) in [(boundary, count - 1), (inside, count)] {
+            let (clip, said, log) = case.clip(&video, &format!("{end}.mp4"), ["0", end], &[]);
+            assert_eq!(pictures(&clip).len(), n, "{said}");
+            assert_eq!(log["source_pictures"], n);
+            assert_eq!(log["clip_pictures"], n);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn a_time_before_the_first_picture_does_not_get_a_later_thumbnail() {
+    let case = Case::new("first_picture");
+    for sound in [false, true] {
+        let mut input = vec!["-f", "lavfi", "-i", "testsrc2=s=160x120:r=25:d=2"];
+        if sound {
+            input.extend(["-f", "lavfi", "-i", "sine=d=5", "-c:a", "aac"]);
+        }
+        input.extend([
+            "-vf",
+            "setpts=PTS+3/TB",
+            "-fps_mode",
+            "passthrough",
+            "-c:v",
+            "libx264",
+        ]);
+        let source = case.make(&format!("late-{sound}.mp4"), &input);
+        let thumb = |time| {
+            case.run(
+                &["make-thumbnail"],
+                &[source.to_str().unwrap(), "--time", time],
+            )
+        };
+        let early = thumb("1");
+        assert!(!early.status.success(), "{early:?}");
+        assert!(String::from_utf8_lossy(&early.stderr).contains("첫 영상 프레임"));
+        assert!(thumb("3").status.success());
+        let (_, said, log) = case.clip(&source, &format!("part-{sound}.mp4"), ["1", "3"], &[]);
+        assert!(said.contains("warning: "), "{said}");
+        assert_eq!(log["missing_at_start_seconds"], 2.0);
+        assert_eq!(log["clip_pictures"], 25);
+    }
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn clips_and_proxies_disclose_partial_sources_even_when_every_readable_picture_matches() {
+    let case = Case::new("partial_sources");
+    let whole = case.footage(
+        "whole.mp4",
+        &["-c:v", "libx264", "-bf", "0", "-movflags", "+faststart"],
+    );
+    let both = case.make(
+        "both.mp4",
+        &[
+            "-i",
+            whole.to_str().unwrap(),
+            "-map",
+            "0:v",
+            "-map",
+            "0:v",
+            "-c",
+            "copy",
+        ],
+    );
+    let packets = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "packet=pos",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&whole)
+        .output()
+        .unwrap();
+    let end = String::from_utf8(packets.stdout)
+        .unwrap()
+        .lines()
+        .nth(45)
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let half = case.root.join("half.mp4");
+    std::fs::write(&half, &std::fs::read(&whole).unwrap()[..end]).unwrap();
+    for (input, why) in [(half, "잘렸"), (both, "0:v:0")] {
+        let text = input.to_str().unwrap();
+        for (cmd, args, log) in [
+            ("make-proxy", vec![text], "proxies/proxy-log.jsonl"),
+            (
+                "export-video",
+                vec![text, "--format", "mp4"],
+                "clips/export-log.jsonl",
+            ),
+        ] {
+            let out = case.run(&[cmd], &args);
+            assert!(out.status.success(), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains(why),
+                "{out:?}"
+            );
+            let log = std::fs::read_to_string(case.dir.join("artifacts").join(log)).unwrap();
+            let row: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            assert!(row["source_warnings"][0].as_str().unwrap().contains(why));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn repair_keeps_the_source_tracks_display_rotation() {
+    let case = Case::new("repair_rotation");
+    let source = case.footage(
+        "portrait.mp4",
+        &["-c:v", "libx264", "-movflags", "+faststart"],
+    );
+    // A quarter turn in the version 0 track header.
+    let mut data = std::fs::read(&source).unwrap();
+    let start = data.windows(4).position(|w| w == b"tkhd").unwrap() + 4;
+    assert_eq!(data[start], 0);
+    let turn = [0i32, -65536, 0, 65536, 0, 0, 0, 0, 1 << 30].map(i32::to_be_bytes);
+    data[start + 40..start + 76].copy_from_slice(turn.as_flattened());
+    std::fs::write(&source, &data).unwrap();
+    let out = case.run(&["repair-video"], &[source.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let repaired = case
+        .dir
+        .join("artifacts/Recovery/Repaired/portrait_repaired.mp4");
+    let expected = pictures(&source);
+    assert_eq!(expected.len(), 90);
+    assert_eq!(pictures(&repaired), expected);
+    assert!(std::fs::read(&source).unwrap() == data);
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn ts_out_is_relative_to_the_stream_start_before_rounding() {
+    let case = Case::new("ts_out");
+    let source = case.footage("offset.ts", &["-c:v", "libx264", "-bf", "2"]);
+    for (end, count) in [("0.066733", 2), ("0.066734", 3)] {
+        let (clip, said, log) = case.clip(&source, &format!("{end}.mp4"), ["0", end], &[]);
+        assert_eq!(pictures(&clip).len(), count, "{said}");
+        assert_eq!(log["source_pictures"], count, "{said}");
+        assert_eq!(log["clip_pictures"], count, "{said}");
+        assert!(!said.contains("warning: "), "{said}");
+    }
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn attached_cover_is_not_a_second_camera() {
+    let case = Case::new("cover");
+    let video = case.footage("one.mp4", &["-c:v", "libx264"]);
+    let still = case.make(
+        "cover.jpg",
+        &["-i", video.to_str().unwrap(), "-frames:v", "1"],
+    );
+    let source = case.make(
+        "covered.mp4",
+        &[
+            "-i",
+            video.to_str().unwrap(),
+            "-i",
+            still.to_str().unwrap(),
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c",
+            "copy",
+            "-disposition:v:1",
+            "attached_pic",
+        ],
+    );
+    let (_, said, log) = case.clip(&source, "one-out.mp4", ["0", "1"], &[]);
+    assert_eq!(log["source_warnings"], serde_json::json!([]), "{said}");
+    assert_eq!(log["clip_pictures"], 30);
+    let out = case.run(&["make-proxy"], &[source.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("0:v:0"),
+        "{out:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn ts_thumbnail_decodes_the_marked_picture_before_the_next_keyframe() {
+    let case = Case::new("ts_photo");
+    for interval in ["25", "250"] {
+        let source = case.make(
+            &format!("camera-{interval}.ts"),
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=25:d=4",
+                "-c:v",
+                "libx264",
+                "-g",
+                interval,
+            ],
+        );
+        let src = source.to_str().unwrap();
+        let reference = case.make(
+            "reference.jpg",
+            &[
+                "-i",
+                src,
+                "-vf",
+                r"select=eq(n\,8)",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                "-update",
+                "1",
+            ],
+        );
+        for option in ["--time", "--relative-time"] {
+            let photo = case.dir.join(format!("{interval}{option}.jpg"));
+            let out = case.run(
+                &["make-thumbnail"],
+                &[src, option, "0.32", "--output", photo.to_str().unwrap()],
+            );
+            assert!(out.status.success(), "{out:?}");
+            assert!(
+                std::fs::read(photo).unwrap() == std::fs::read(&reference).unwrap(),
+                "{interval} {option}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn repair_discloses_unknown_camera_count_when_the_movie_header_is_lost() {
+    let case = Case::new("unknown_tracks");
+    let source = case.footage(
+        "cameras.mp4",
+        &[
+            "-map",
+            "0:v",
+            "-map",
+            "0:v",
+            "-c:v",
+            "libx264",
+            "-x264-params",
+            "repeat-headers=1",
+            "-g",
+            "1",
+        ],
+    );
+    let bytes = std::fs::read(&source).unwrap();
+    let end = bytes.windows(4).rposition(|p| p == b"moov").unwrap() - 4;
+    std::fs::write(&source, &bytes[..end]).unwrap();
+    for _ in 0..2 {
+        let out = case.run(&["repair-video"], &[source.to_str().unwrap()]);
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(said.matches("여러 카메라").count(), 1, "{said}");
+    }
+    let log = std::fs::read_to_string(case.dir.join("evidence/logs/tsk-audit.jsonl")).unwrap();
+    assert_eq!(log.matches("여러 카메라").count(), 1);
+}

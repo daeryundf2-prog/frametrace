@@ -246,7 +246,7 @@ pub(crate) fn upsert_indexed_record(
     record: &IndexedVideoRow,
     indexed_unix: u64,
 ) -> Result<(), String> {
-    tx.execute(
+    tx.prepare_cached(
         r#"
         INSERT INTO videos (
             id,
@@ -320,7 +320,9 @@ pub(crate) fn upsert_indexed_record(
             last_indexed_unix = excluded.last_indexed_unix,
             record_json = excluded.record_json
         "#,
-        params![
+    )
+    .and_then(|mut stmt| {
+        stmt.execute(params![
             record.id.as_str(),
             serde_json::from_str::<serde_json::Value>(&record.record_json)
                 .map(|v| indexed_source_path(&v, &record.source_path))
@@ -346,8 +348,8 @@ pub(crate) fn upsert_indexed_record(
             u64_to_i64(indexed_unix),
             u64_to_i64(indexed_unix),
             record.record_json.as_str(),
-        ],
-    )
+        ])
+    })
     .map_err(|err| format!("failed to upsert SQLite indexed video {}: {err}", record.id))?;
     Ok(())
 }

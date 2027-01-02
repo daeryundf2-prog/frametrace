@@ -6,17 +6,7 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
-pub(crate) fn stamp(path: &Path) -> Option<String> {
-    stamp_of(&path.metadata().ok()?)
-}
-
-fn stamp_of(meta: &std::fs::Metadata) -> Option<String> {
-    Some(format!(
-        "{}:{}",
-        meta.len(),
-        crate::audit::modified_nanos(meta)?
-    ))
-}
+pub(crate) use crate::scan::observed_file as stamp;
 
 // Covers old receipts without a stamp and repeated Range requests. Keep
 // this separate from audit::digest_file, which must always read the file.
@@ -96,11 +86,7 @@ impl ReviewSources {
         match self.metadata(path) {
             Err(std::io::ErrorKind::NotFound) => true,
             Err(_) => false,
-            Ok(meta) => {
-                meta.is_file()
-                    && (saved.is_some_and(|key| stamp_of(meta).as_deref() == Some(key))
-                        || review_digest(path).is_ok_and(|hash| hash.eq_ignore_ascii_case(digest)))
-            }
+            Ok(meta) => meta.is_file() && matches(path, digest, saved),
         }
     }
 
@@ -130,4 +116,31 @@ impl ReviewSources {
             Err(e) => e == std::io::ErrorKind::NotFound,
         }
     }
+}
+
+#[test]
+fn a_replacement_with_preserved_size_and_time_invalidates_the_receipt_and_cache() {
+    use std::fs::{self, File};
+    let dir = crate::util::unique_dir(&std::env::temp_dir().join("ft-receipt-change"));
+    let path = dir.join("source.mp4");
+    let replacement = dir.join("other.mp4");
+    fs::write(&path, b"one").unwrap();
+    fs::write(&replacement, b"two").unwrap();
+    let modified = path.metadata().unwrap().modified().unwrap();
+    File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let saved = stamp(&path).unwrap();
+    let hash = review_digest(&path).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+    assert!(!ReviewSources::default().source_matches(&path, Some(&hash), &hash, Some(&saved)));
+    assert_eq!(
+        review_digest(&path).unwrap(),
+        crate::audit::digest_file(&path).unwrap()
+    );
+    fs::remove_dir_all(dir).unwrap();
 }

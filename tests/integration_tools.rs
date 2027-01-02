@@ -226,6 +226,39 @@ fn thumbnail_replaced_source_preserves_review() {
         single.status.success(),
         entry["source_sha256"]
     );
+    let selection = case.join("selection.json");
+    std::fs::write(
+        &selection,
+        r#"{"items":[{"selector":"vid_000001","action":"export"}]}"#,
+    )
+    .unwrap();
+    for args in [
+        vec!["export-video", c, "vid_000001", "--format", "mp4"],
+        vec![
+            "export-video",
+            c,
+            "vid_000001",
+            "--format",
+            "mp4",
+            "--hash-source",
+        ],
+        vec!["export-batch", c, selection.to_str().unwrap()],
+    ] {
+        let out = Command::new(exe).args(args).isolated().output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            [&out.stderr, &out.stdout]
+                .iter()
+                .any(|text| String::from_utf8_lossy(text).contains("SHA-256 mismatch")),
+            "{out:?}"
+        );
+    }
+    assert!(
+        std::fs::read_dir(case.join("artifacts/clips"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
     assert!(review.status.success());
     assert!(String::from_utf8_lossy(&review.stderr).contains("rescan"));
     assert!(!single.status.success() && String::from_utf8_lossy(&single.stderr).contains("rescan"));
