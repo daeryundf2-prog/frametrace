@@ -1063,3 +1063,25 @@ fn repair_does_not_interleave_two_cameras_as_one_recording() {
     );
     assert!(files_under(&case.dir.join("artifacts/Recovery/Repaired")).is_empty());
 }
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn out_one_microsecond_into_a_picture_keeps_it() {
+    let case = Case::new("micro_out");
+    for (rate, boundary, inside, count) in [
+        ("25", "0.040000", "0.040001", 2),
+        ("30000/1001", "0.066733", "0.066734", 3),
+    ] {
+        let input = format!("testsrc2=s=160x120:r={rate}:d=1");
+        let video = case.make(
+            &format!("v{count}.mp4"),
+            &["-f", "lavfi", "-i", &input, "-c:v", "libx264"],
+        );
+        for (end, n) in [(boundary, count - 1), (inside, count)] {
+            let (clip, said, log) = case.clip(&video, &format!("{end}.mp4"), ["0", end], &[]);
+            assert_eq!(pictures(&clip).len(), n, "{said}");
+            assert_eq!(log["source_pictures"], n);
+            assert_eq!(log["clip_pictures"], n);
+        }
+    }
+}

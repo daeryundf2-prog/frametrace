@@ -546,8 +546,10 @@ fn source_picture_times(
         seek_before(file_start, from),
         to.map(|to| to + 2.0),
     )?);
-    // ffprobe prints microseconds.
-    times.retain(|time| *time > from - 1e-6 && to.is_none_or(|to| *time < to - 1e-6));
+    // Match trim and ffprobe on the same microsecond clock, with OUT exclusive.
+    let micros = |time: f64| (time * 1_000_000.0).round();
+    let (from, to) = (micros(from), to.map(micros));
+    times.retain(|time| micros(*time) >= from && to.is_none_or(|to| micros(*time) < to));
     Some(times)
 }
 
@@ -788,9 +790,8 @@ fn ffmpeg_export_args(
     if let Some(end) = end {
         // Not `-t`: ffmpeg counts that from the first frame it keeps, which
         // moves the end of the clip whenever that is not exactly IN.
-        // `settb`: trim rounds the end to the source's ticks, which in AVI
-        // are whole pictures.
-        video_filters.push(format!("settb=1/90000,trim=end={end:.6}"));
+        // Trim rounds OUT to filter ticks. AVTB keeps the requested microseconds.
+        video_filters.push(format!("settb=AVTB,trim=end={end:.6}"));
         args.push("-af".to_string());
         args.push(format!("atrim=end={end:.6}"));
     }
