@@ -233,19 +233,15 @@ pub fn generate_thumbnail(
     crate::video_export::media_path(&source_path)?;
     let indexed = audit::indexed_source_hash(case_dir, selector, &source_path);
     let input_sha = crate::video_export::thumbnail_input_hash(&source_path, indexed.as_deref())?;
-    let (basis, relative, seek) = if options.playback_time {
-        let offset = crate::video_export::thumbnail_offset(&source_path, options.time_seconds)?;
-        (
-            "playback",
-            offset,
-            crate::video_export::picture_seek(offset),
-        )
+    let (relative, input_seek) = crate::video_export::thumbnail_position(
+        &source_path,
+        options.time_seconds,
+        options.playback_time,
+    )?;
+    let (basis, seek) = if options.playback_time {
+        ("playback", crate::video_export::picture_seek(relative))
     } else {
-        (
-            "relative",
-            options.time_seconds,
-            format!("{:.3}", options.time_seconds),
-        )
+        ("relative", format!("{relative:.3}"))
     };
     let created_unix = now_unix()?;
     let ffmpeg = resolve_tool_binary("ffmpeg", &["ffmpeg"])
@@ -270,7 +266,7 @@ pub fn generate_thumbnail(
     };
     ensure_parent(&output_path)?;
 
-    let args = thumbnail_ffmpeg_args(&source_path, &output_path, seek);
+    let args = thumbnail_ffmpeg_args(&source_path, &output_path, seek, input_seek);
     // Fix round 12 L2: asked before running, from the resolved path.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
     let mut command = Command::new(&ffmpeg);
@@ -782,16 +778,28 @@ fn proxy_ffmpeg_args(
     args
 }
 
-fn thumbnail_ffmpeg_args(source_path: &Path, output_path: &Path, seek: String) -> Vec<String> {
-    vec![
+fn thumbnail_ffmpeg_args(
+    source_path: &Path,
+    output_path: &Path,
+    seek: String,
+    input_seek: bool,
+) -> Vec<String> {
+    let mut args = vec![
         // Output path was exclusively claimed by unique_path's O_EXCL
         // reservation; -y overwrites our own placeholder by design.
         "-y".to_string(),
         "-hide_banner".to_string(),
-        "-ss".to_string(),
-        seek,
-        "-i".to_string(),
-        audit::path_string(source_path),
+    ];
+    let input = ["-i".to_string(), audit::path_string(source_path)];
+    let position = ["-ss".to_string(), seek];
+    if input_seek {
+        args.extend(position);
+        args.extend(input);
+    } else {
+        args.extend(input);
+        args.extend(position);
+    }
+    args.extend([
         "-map".to_string(),
         "0:v:0".to_string(),
         "-frames:v".to_string(),
@@ -802,7 +810,8 @@ fn thumbnail_ffmpeg_args(source_path: &Path, output_path: &Path, seek: String) -
         "-update".to_string(),
         "1".to_string(),
         audit::path_string(output_path),
-    ]
+    ]);
+    args
 }
 
 fn ensure_parent(path: &Path) -> Result<(), String> {
@@ -1107,8 +1116,12 @@ mod tests {
         assert!(proxy_args.contains(&"libx264".to_string()));
         assert_eq!(proxy_args.last().map(String::as_str), Some("proxy.mp4"));
 
-        let thumb_args =
-            thumbnail_ffmpeg_args(Path::new("in.mp4"), Path::new("thumb.jpg"), "0.000".into());
+        let thumb_args = thumbnail_ffmpeg_args(
+            Path::new("in.mp4"),
+            Path::new("thumb.jpg"),
+            "0.000".into(),
+            false,
+        );
         assert!(thumb_args.contains(&"-frames:v".to_string()));
         assert_eq!(thumb_args.last().map(String::as_str), Some("thumb.jpg"));
     }

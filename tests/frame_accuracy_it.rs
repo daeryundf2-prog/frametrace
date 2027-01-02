@@ -1290,3 +1290,52 @@ fn attached_cover_is_not_a_second_camera() {
         "{out:?}"
     );
 }
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn ts_thumbnail_decodes_the_marked_picture_before_the_next_keyframe() {
+    let case = Case::new("ts_photo");
+    for interval in ["25", "250"] {
+        let source = case.make(
+            &format!("camera-{interval}.ts"),
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=25:d=4",
+                "-c:v",
+                "libx264",
+                "-g",
+                interval,
+            ],
+        );
+        let src = source.to_str().unwrap();
+        let reference = case.make(
+            "reference.jpg",
+            &[
+                "-i",
+                src,
+                "-vf",
+                r"select=eq(n\,8)",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                "-update",
+                "1",
+            ],
+        );
+        for option in ["--time", "--relative-time"] {
+            let photo = case.dir.join(format!("{interval}{option}.jpg"));
+            let out = case.run(
+                &["make-thumbnail"],
+                &[src, option, "0.32", "--output", photo.to_str().unwrap()],
+            );
+            assert!(out.status.success(), "{out:?}");
+            assert!(
+                std::fs::read(photo).unwrap() == std::fs::read(&reference).unwrap(),
+                "{interval} {option}"
+            );
+        }
+    }
+}

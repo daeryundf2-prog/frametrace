@@ -497,15 +497,34 @@ impl SourceClock {
     }
 }
 
-pub(crate) fn thumbnail_offset(source: &Path, playback: f64) -> Result<f64, String> {
-    let clock = SourceClock::of(&MediaSource::probe(source), false, true)?;
-    if playback + IN_TOLERANCE < clock.first_picture {
+// Input seeking can skip the first decodable picture in unindexed streams.
+// Keep fast seeks for containers with a keyframe index.
+pub(crate) fn thumbnail_position(
+    source: &Path,
+    seconds: f64,
+    playback_time: bool,
+) -> Result<(f64, bool), String> {
+    // Near the beginning we can decode directly without a probe for the clock.
+    if !playback_time && seek_before(0.0, seconds).is_none() {
+        return Ok((seconds, false));
+    }
+    let probe = MediaSource::probe(source);
+    let input_seek = probe.format_name.as_deref().is_some_and(|names| {
+        names
+            .split(',')
+            .any(|name| matches!(name, "mp4" | "matroska" | "avi"))
+    });
+    if !playback_time {
+        return Ok((seconds, input_seek));
+    }
+    let clock = SourceClock::of(&probe, false, true)?;
+    if seconds + IN_TOLERANCE < clock.first_picture {
         return Err(format!(
             "요청한 시각이 첫 영상 프레임({:.6}초)보다 빠릅니다",
             clock.first_picture
         ));
     }
-    Ok((playback - clock.range_start).max(0.0))
+    Ok(((seconds - clock.range_start).max(0.0), input_seek))
 }
 
 // Millisecond IN points can be up to 0.5 ms after the intended picture.
@@ -1112,10 +1131,10 @@ fn extract_frame(
             "-y",
             "-loglevel",
             "error",
-            "-ss",
-            seek,
             "-i",
             source,
+            "-ss",
+            seek,
             "-map",
             "0:v:0",
             "-frames:v",
