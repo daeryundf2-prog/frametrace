@@ -497,6 +497,19 @@ impl SourceClock {
     }
 }
 
+// Relative times need no playback clock. Recognize the usual indexed
+// containers without starting ffprobe or trusting a possibly wrong suffix.
+fn has_seekable_header(source: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0; 12];
+    std::fs::File::open(source)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && ((head[0] == 0 && &head[4..8] == b"ftyp")
+            || head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+            || (head.starts_with(b"RIFF") && &head[8..] == b"AVI "))
+}
+
 // Input seeking can skip the first decodable picture in unindexed streams.
 // Keep fast seeks for containers with a keyframe index.
 pub(crate) fn thumbnail_position(
@@ -504,9 +517,13 @@ pub(crate) fn thumbnail_position(
     seconds: f64,
     playback_time: bool,
 ) -> Result<(f64, bool), String> {
-    // Near the beginning we can decode directly without a probe for the clock.
-    if !playback_time && seek_before(0.0, seconds).is_none() {
-        return Ok((seconds, false));
+    if !playback_time {
+        if has_seekable_header(source) {
+            return Ok((seconds, true));
+        }
+        if seek_before(0.0, seconds).is_none() {
+            return Ok((seconds, false));
+        }
     }
     let probe = MediaSource::probe(source);
     let input_seek = probe.format_name.as_deref().is_some_and(|names| {
@@ -1126,15 +1143,14 @@ fn extract_frame(
     part.push(".jpg");
     let part = PathBuf::from(part);
     let mut command = Command::new(ffmpeg);
+    command.args(["-y", "-loglevel", "error"]);
+    if has_seekable_header(Path::new(source)) {
+        command.args(["-ss", seek, "-i", source]);
+    } else {
+        command.args(["-i", source, "-ss", seek]);
+    }
     command
         .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-            source,
-            "-ss",
-            seek,
             "-map",
             "0:v:0",
             "-frames:v",
@@ -1922,7 +1938,7 @@ fn publish_thumbnail(
     crate::util::write_text_atomic(
         &output.with_extension("jpg.sha256"),
         &format!(
-            "{input_sha} {output_sha} {input_stamp} {} 0:v:0",
+            "{input_sha} {output_sha} {input_stamp} {} seek-v2 0:v:0",
             crate::media_receipt::stamp(output).unwrap_or_default()
         ),
     )
@@ -1930,7 +1946,7 @@ fn publish_thumbnail(
 }
 
 pub(crate) fn thumbnail_matches(source: &Path, output: &Path, indexed: Option<&str>) -> bool {
-    check_thumbnail(source, output, indexed, &mut Default::default()) == Some(true)
+    check_thumbnail(source, output, indexed, None, &mut Default::default()) == Some(true)
 }
 
 /// Whether the receipt names the video track, for a picture that matches
@@ -1939,9 +1955,23 @@ fn check_thumbnail(
     source: &Path,
     output: &Path,
     indexed: Option<&str>,
+    format: Option<&str>,
     sources: &mut crate::media_receipt::ReviewSources,
 ) -> Option<bool> {
     let text = std::fs::read_to_string(output.with_extension("jpg.sha256")).ok()?;
+    // Earlier MPEG-TS previews could show the next keyframe. Refresh once
+    // when the original is available, keeping verified offline copies usable.
+    if !text.ends_with(" seek-v2 0:v:0")
+        && (format == Some("mpegts")
+            || source.extension().is_some_and(|ext| {
+                ["ts", "mts", "m2ts"]
+                    .iter()
+                    .any(|known| ext.eq_ignore_ascii_case(known))
+            }))
+        && source.is_file()
+    {
+        return None;
+    }
     let mut parts = text.split(' ');
     let (input, sha) = (parts.next()?, parts.next()?);
     (sources.source_matches(source, indexed, input, parts.next())
@@ -1968,7 +1998,13 @@ pub(crate) fn review_thumbnail(
         return ReviewThumbnail::Stale;
     };
     let tracks = video_tracks(&row["ffprobe"]);
-    match check_thumbnail(&source, output, row["sha256"].as_str(), sources) {
+    match check_thumbnail(
+        &source,
+        output,
+        row["sha256"].as_str(),
+        row["format_name"].as_str(),
+        sources,
+    ) {
         Some(true) => return ReviewThumbnail::Current,
         Some(false) => {}
         None if tracks.is_none_or(|count| count < 2)
@@ -2078,4 +2114,27 @@ fn redo_thumbnail_receipt() {
     std::fs::write(&src, "b").unwrap();
     assert!(!thumbnail_matches(&src, &dst, None));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn old_ts_preview_is_refreshed_only_when_the_source_is_available() {
+    let dir = crate::util::unique_dir(&std::env::temp_dir().join("ft-ts-preview"));
+    let src = dir.join("camera.TS");
+    let dst = dir.join("preview.jpg");
+    let part = dir.join("part");
+    std::fs::write(&src, "stream").unwrap();
+    std::fs::write(&part, "image").unwrap();
+    let hash = audit::digest_file(&src).unwrap();
+    publish_thumbnail(&src, &hash, &part, &dst).unwrap();
+    let row = serde_json::json!({"source_path":src,"sha256":hash,"format_name":"mpegts"});
+    let state = || review_thumbnail(&row, &dst, &mut Default::default());
+    assert_eq!(state(), ReviewThumbnail::Current);
+    let receipt = dst.with_extension("jpg.sha256");
+    let text = std::fs::read_to_string(&receipt).unwrap();
+    std::fs::write(&receipt, text.replace(" seek-v2", "")).unwrap();
+    assert_eq!(state(), ReviewThumbnail::Stale);
+    assert!(!thumbnail_matches(&src, &dst, Some(&hash)));
+    std::fs::remove_file(src).unwrap();
+    assert_eq!(state(), ReviewThumbnail::Current);
+    std::fs::remove_dir_all(dir).unwrap();
 }
