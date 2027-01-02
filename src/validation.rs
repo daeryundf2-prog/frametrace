@@ -255,6 +255,11 @@ fn match_line(line: &str, selector: &str) -> Option<PathBuf> {
     matches.then(|| output_path.map(PathBuf::from)).flatten()
 }
 
+pub(crate) fn is_cover_art(track: &serde_json::Value) -> bool {
+    let cover = &track["disposition"]["attached_pic"];
+    cover == 1 || cover == true || cover == "1"
+}
+
 /// A stream type is independent of whether the codec is recognized.
 /// An empty, missing or incomplete inventory cannot establish absence.
 fn picture_track(probe: &serde_json::Value) -> Option<bool> {
@@ -262,13 +267,8 @@ fn picture_track(probe: &serde_json::Value) -> Option<bool> {
     let mut complete = !streams.is_empty();
     for track in streams {
         match track["codec_type"].as_str() {
-            Some("video") => {
-                let cover = &track["disposition"]["attached_pic"];
-                if cover != 1 && cover != true && cover != "1" {
-                    return Some(true);
-                }
-            }
-            Some("audio" | "subtitle" | "data" | "attachment") => {}
+            Some("video") if !is_cover_art(track) => return Some(true),
+            Some("video" | "audio" | "subtitle" | "data" | "attachment") => {}
             _ => complete = false,
         }
     }
