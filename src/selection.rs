@@ -303,6 +303,14 @@ pub fn enforce_case_binding(
 }
 
 pub fn parse_selection_file(path: &Path) -> Result<SelectionFile, String> {
+    parse_selection(path, false)
+}
+
+pub(crate) fn parse_export_selection(path: &Path) -> Result<SelectionFile, String> {
+    parse_selection(path, true)
+}
+
+fn parse_selection(path: &Path, for_export: bool) -> Result<SelectionFile, String> {
     let text = read_to_string(path)
         .map_err(|err| format!("failed to read selection file {}: {err}", path.display()))?;
     let value: serde_json::Value = serde_json::from_str(&text)
@@ -338,7 +346,7 @@ pub fn parse_selection_file(path: &Path) -> Result<SelectionFile, String> {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         };
-        items.push(SelectionItem {
+        let parsed = SelectionItem {
             selector,
             kind: field("kind"),
             action: field("action"),
@@ -348,7 +356,32 @@ pub fn parse_selection_file(path: &Path) -> Result<SelectionFile, String> {
                 .and_then(serde_json::Value::as_f64)
                 .filter(|value| value.is_finite()),
             notes: field("notes"),
-        });
+        };
+        if for_export {
+            let action = effective_action(&parsed);
+            for (key, value) in item.as_object().into_iter().flatten() {
+                let valid = match key.as_str() {
+                    "selector" | "notes" => true,
+                    "kind" => {
+                        value.is_string() && (parsed.action.is_some() || action != "unsupported")
+                    }
+                    "action" => value.is_string() && action != "unsupported",
+                    "format" => value.is_string(),
+                    "time_seconds" => {
+                        action == "thumbnail" && parsed.time_seconds.is_some_and(|t| t >= 0.0)
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(format!(
+                        "selection item {} in {}: invalid or unsupported {key} for export-batch",
+                        index + 1,
+                        path.display()
+                    ));
+                }
+            }
+        }
+        items.push(parsed);
     }
     if items.is_empty() {
         return Err(format!("selection file {} has no items", path.display()));
@@ -599,10 +632,12 @@ pub fn effective_action(item: &SelectionItem) -> &'static str {
         Some("validate") => "validate",
         Some("recover") => "recover",
         Some("extract") => "extract",
-        _ => match item.kind.as_deref() {
+        Some(_) => "unsupported",
+        None => match item.kind.as_deref() {
             Some("candidate") => "recover",
             Some("carved") | Some("filesystem") => "validate",
-            _ => "export",
+            Some("video") | None => "export",
+            _ => "unsupported",
         },
     }
 }

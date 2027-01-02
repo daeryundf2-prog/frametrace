@@ -720,6 +720,32 @@ fn case_snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[test]
+fn invalid_selection_cannot_turn_into_a_whole_video_or_a_first_frame() {
+    let root = unique_temp_dir("bad-selection");
+    let case = root.join("case");
+    assert_success(&run(&["init-case", path(&case)]));
+    let selection = root.join("selection.json");
+    for (field, value) in [
+        ("action", r#""thumnail""#),
+        ("format", "1"),
+        ("range", r#"{"in":0.8,"out":1.1}"#),
+        ("time_seconds", r#""1.6""#),
+    ] {
+        let mut item = serde_json::json!({"selector": "vid_000001",
+            "action": if field == "time_seconds" { "thumbnail" } else { "export" }});
+        item[field] = serde_json::from_str(value).unwrap();
+        fs::write(&selection, serde_json::json!({"items":[item]}).to_string()).unwrap();
+        let out = run(&["export-batch", path(&case), path(&selection), "--dry-run"]);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(field),
+            "{out:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn export_batch_skips_recovery_items_from_viewer_selections() {
     let root = unique_temp_dir("export-recovery");
     let case = root.join("case");
