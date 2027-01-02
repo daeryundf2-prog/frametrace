@@ -1085,3 +1085,38 @@ fn out_one_microsecond_into_a_picture_keeps_it() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn a_time_before_the_first_picture_does_not_get_a_later_thumbnail() {
+    let case = Case::new("first_picture");
+    for sound in [false, true] {
+        let mut input = vec!["-f", "lavfi", "-i", "testsrc2=s=160x120:r=25:d=2"];
+        if sound {
+            input.extend(["-f", "lavfi", "-i", "sine=d=5", "-c:a", "aac"]);
+        }
+        input.extend([
+            "-vf",
+            "setpts=PTS+3/TB",
+            "-fps_mode",
+            "passthrough",
+            "-c:v",
+            "libx264",
+        ]);
+        let source = case.make(&format!("late-{sound}.mp4"), &input);
+        let thumb = |time| {
+            case.run(
+                &["make-thumbnail"],
+                &[source.to_str().unwrap(), "--time", time],
+            )
+        };
+        let early = thumb("1");
+        assert!(!early.status.success(), "{early:?}");
+        assert!(String::from_utf8_lossy(&early.stderr).contains("첫 영상 프레임"));
+        assert!(thumb("3").status.success());
+        let (_, said, log) = case.clip(&source, &format!("part-{sound}.mp4"), ["1", "3"], &[]);
+        assert!(said.contains("warning: "), "{said}");
+        assert_eq!(log["missing_at_start_seconds"], 2.0);
+        assert_eq!(log["clip_pictures"], 25);
+    }
+}

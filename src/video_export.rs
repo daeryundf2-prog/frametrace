@@ -102,7 +102,7 @@ impl ExportResult {
         let mut out = Vec::new();
         if let Some(missing) = self.missing_at_start_seconds {
             out.push(format!(
-                "선택한 구간의 앞 {missing:.1}초는 영상이 시작되기 전이라 클립에 없습니다 — 이 파일의 시각은 0초에서 시작하지 않습니다 (export-log missing_at_start_seconds)"
+                "선택한 구간의 앞 {missing:.1}초는 첫 영상 프레임이 나오기 전입니다 (export-log missing_at_start_seconds)"
             ));
         }
         if let Some(missing) = self.missing_seconds {
@@ -318,7 +318,7 @@ pub fn export_video(
         output_path,
         format: options.format,
         missing_seconds,
-        missing_at_start_seconds: clock.before_file(options),
+        missing_at_start_seconds: clock.before_picture(options),
         // Container ticks may round a time by a millisecond at each end.
         pictures_verified: pictures.is_some(),
         picture_difference: pictures.filter(|check| !check.same(0.002)),
@@ -373,6 +373,8 @@ struct SourceClock {
     /// What the range's times read there: the same in a player showing the
     /// file itself, 0 for a proxy and for files only seen through one.
     range_start: f64,
+    /// On the player's clock. Sound can start before the first picture.
+    first_picture: f64,
     /// Seconds per tick of the source's picture times.
     time_base: Option<(u32, u32)>,
 }
@@ -382,10 +384,19 @@ impl SourceClock {
     fn of(source: &Path, from_proxy: bool, has_range: bool) -> Result<Self, String> {
         let probe = crate::ffprobe::probe(source);
         let raw = probe.raw_json.as_deref().unwrap_or_default();
-        let file_start = serde_json::from_str::<serde_json::Value>(raw)
-            .ok()
-            .and_then(|json| json["format"]["start_time"].as_str()?.parse::<f64>().ok())
-            .filter(|start| start.is_finite());
+        let json = serde_json::from_str::<serde_json::Value>(raw).unwrap_or_default();
+        let start_time = |item: &serde_json::Value| {
+            item["start_time"]
+                .as_str()?
+                .parse::<f64>()
+                .ok()
+                .filter(|s| s.is_finite())
+        };
+        let file_start = start_time(&json["format"]);
+        let video_start = json["streams"]
+            .as_array()
+            .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "video"))
+            .and_then(start_time);
         // Players show the times written in MP4 and Matroska/WebM files
         // (a negative start as 0); other containers play as a proxy.
         let played_directly = probe
@@ -399,16 +410,20 @@ impl SourceClock {
                 probe.error.as_deref().unwrap_or("no start time").trim()
             ));
         }
+        let range_start = file_start.filter(|_| own_times).unwrap_or(0.0).max(0.0);
+        let delay = video_start
+            .zip(file_start)
+            .map_or(0.0, |(video, file)| (video - file).max(0.0));
         Ok(Self {
             file_start,
-            range_start: file_start.filter(|_| own_times).unwrap_or(0.0).max(0.0),
+            range_start,
+            first_picture: range_start + delay,
             time_base: crate::ffprobe::video_time_base(raw),
         })
     }
 
-    /// How much of the range lies before the file begins.
-    fn before_file(self, options: &ExportOptions) -> Option<f64> {
-        let before = self.range_start - options.start_seconds?;
+    fn before_picture(self, options: &ExportOptions) -> Option<f64> {
+        let before = self.first_picture - options.start_seconds?;
         (before > 0.1).then_some(before)
     }
 
@@ -425,12 +440,20 @@ impl SourceClock {
 
 pub(crate) fn thumbnail_offset(source: &Path, playback: f64) -> Result<f64, String> {
     let clock = SourceClock::of(source, false, true)?;
+    if playback + IN_TOLERANCE < clock.first_picture {
+        return Err(format!(
+            "요청한 시각이 첫 영상 프레임({:.6}초)보다 빠릅니다",
+            clock.first_picture
+        ));
+    }
     Ok((playback - clock.range_start).max(0.0))
 }
 
+// Millisecond IN points can be up to 0.5 ms after the intended picture.
+const IN_TOLERANCE: f64 = 0.0005;
+
 pub(crate) fn picture_seek(start: f64) -> String {
-    // Millisecond IN points can be up to 0.5 ms after the intended picture.
-    format!("{:.6}", (start - 0.0005).max(0.0))
+    format!("{:.6}", (start - IN_TOLERANCE).max(0.0))
 }
 
 /// Whether the source has video up to the end of the range: `Some(None)` =
@@ -538,7 +561,7 @@ fn source_picture_times(
         return Some(in_shown_order(stored_pictures(source, None, None)?));
     }
     let file_start = clock.file_start?;
-    let from = start.map_or(f64::NEG_INFINITY, |start| file_start + start - 0.0005);
+    let from = start.map_or(f64::NEG_INFINITY, |start| file_start + start - IN_TOLERANCE);
     let to = end.map(|end| file_start + end);
     // Pictures are stored in decoding order: read past the end.
     let mut times = in_shown_order(stored_pictures(
@@ -1258,7 +1281,7 @@ fn write_export_log(
         options.from_proxy,
         video_end.is_some(),
         optional_f64(video_end.flatten()),
-        optional_f64(clock.before_file(options)),
+        optional_f64(clock.before_picture(options)),
         optional_count(pictures.map(|check| check.source)),
         optional_count(pictures.map(|check| check.clip)),
         optional_f64(pictures.and_then(|check| check.max_time_error)),
