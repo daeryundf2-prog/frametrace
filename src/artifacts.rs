@@ -1,6 +1,6 @@
 use crate::audit;
 use crate::tool_policy::{command_version, require_case_output_path, resolve_tool_binary};
-use crate::util::{json_escape, now_unix, unique_available_path, unique_path};
+use crate::util::{json_escape, now_unix, unique_available_path};
 use crate::video_export::{resolve_video_source, sanitize_filename};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -131,42 +131,13 @@ pub fn generate_proxy(
         return Err("proxy input differs from index, rescan before generating a proxy".into());
     }
     let args = proxy_ffmpeg_args(&source_path, &output_path, options, &codecs, &timing);
-    // The newest proxy is the one played: it gets its name when complete.
-    if let Some(parent) = output_path.parent() {
-        for (path, result) in crate::join::sweep_stale_parts(parent) {
-            if let Err(err) = result {
-                eprintln!("warning: {err} ({})", path.display());
-            }
-        }
-    }
-    let part = crate::join::pid_part_path(&output_path, std::process::id());
-    encode_proxy(&ffmpeg, &args, &part, options)
-        .and_then(|()| {
-            if crate::media_receipt::review_digest(&source_path)? == input_sha {
-                Ok(())
-            } else {
-                Err("proxy source changed during encoding".into())
-            }
-        })
-        .and_then(
-            |()| match crate::join::publish_part_as(&part, &output_path)? {
-                true => Ok(()),
-                false => Err(format!(
-                    "output already exists: {} (choose a new --output path)",
-                    output_path.display()
-                )),
-            },
-        )
-        .inspect_err(|_| {
-            let _ = crate::join::remove_file_retry(&part);
-        })?;
-
     let artifact = DerivedArtifact {
         source_path,
         output_path,
         kind: "proxy".to_string(),
         created_unix,
     };
+    encode_artifact(&ffmpeg, &args, &artifact, &input_sha, options.timeout_secs)?;
     append_artifact_log(
         case_dir,
         "artifacts/proxies/proxy-log.jsonl",
@@ -186,39 +157,60 @@ pub fn generate_proxy(
     Ok(artifact)
 }
 
-/// Runs the logged `args` (which end in the proxy's name) into `part`.
-fn encode_proxy(
+fn encode_artifact(
     ffmpeg: &str,
     args: &[String],
-    part: &Path,
-    options: &ProxyOptions,
+    artifact: &DerivedArtifact,
+    input_sha: &str,
+    timeout: Option<u64>,
 ) -> Result<(), String> {
-    let mut command = Command::new(ffmpeg);
-    command
-        .args(&args[..args.len() - 1])
-        .arg(audit::path_string(part));
-    let output = crate::util::run_with_timeout(
-        &mut command,
-        Some(options.timeout_secs.unwrap_or(TRANSCODE_HARD_TIMEOUT_SECS)),
-    )
-    .map_err(|err| {
-        if err.contains("os error 2") {
-            format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)")
-        } else {
-            format!("failed to run ffmpeg for proxy: {err}")
+    let output = &artifact.output_path;
+    let kind = &artifact.kind;
+    if let Some(parent) = output.parent() {
+        for (path, result) in crate::join::sweep_stale_parts(parent) {
+            if let Err(err) = result {
+                eprintln!("warning: {err} ({})", path.display());
+            }
         }
-    })?;
-    if !output.status.success() {
-        return Err(format!(
-            "proxy generation failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
     }
-    // A 0-byte proxy must never be logged as a generated artifact.
-    if std::fs::metadata(part).map_or(0, |meta| meta.len()) == 0 {
-        return Err("ffmpeg reported success but wrote no output bytes".to_string());
+    let mut part = crate::join::pid_part_path(output, std::process::id());
+    // FFmpeg infers the image format from the suffix.
+    if let Some(ext) = output.extension() {
+        part.add_extension(ext);
     }
-    Ok(())
+    std::fs::File::create_new(&part)
+        .map_err(|err| format!("failed to reserve temporary {kind}: {err}"))?;
+    let encode = || {
+        let mut command = Command::new(ffmpeg);
+        command.args(&args[..args.len() - 1]).arg(&part);
+        let result = crate::util::run_with_timeout(
+            &mut command,
+            Some(timeout.unwrap_or(TRANSCODE_HARD_TIMEOUT_SECS)),
+        )
+        .map_err(|err| format!("failed to run ffmpeg for {kind}: {err}"))?;
+        if !result.status.success() {
+            return Err(format!(
+                "{kind} generation failed: {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            ));
+        }
+        if part.metadata().map_or(0, |meta| meta.len()) == 0 {
+            return Err("ffmpeg reported success but wrote no output bytes".to_string());
+        }
+        if crate::media_receipt::review_digest(&artifact.source_path)? != input_sha {
+            return Err(format!("{kind} source changed during encoding"));
+        }
+        if !crate::join::publish_part_as(&part, output)? {
+            return Err(format!(
+                "output already exists: {} (choose a new --output path)",
+                output.display()
+            ));
+        }
+        Ok(())
+    };
+    encode().inspect_err(|_| {
+        let _ = crate::join::remove_file_retry(&part);
+    })
 }
 
 pub fn generate_thumbnail(
@@ -258,7 +250,7 @@ pub fn generate_thumbnail(
     } else {
         // D5: path-free name — `thumb_<record id>_<hash8>.jpg`.
         let record_id = artifact_record_id(case_dir, selector, &source_path);
-        unique_path(
+        unique_available_path(
             &case_dir
                 .join("artifacts/thumbnails")
                 .join(artifact_file_name("thumb", &record_id, &source_path, "jpg")),
@@ -269,47 +261,13 @@ pub fn generate_thumbnail(
     let args = thumbnail_ffmpeg_args(&source_path, &output_path, seek, input_seek);
     // Fix round 12 L2: asked before running, from the resolved path.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
-    let mut command = Command::new(&ffmpeg);
-    command.args(&args);
-    let output = crate::util::run_with_timeout(
-        &mut command,
-        Some(options.timeout_secs.unwrap_or(TRANSCODE_HARD_TIMEOUT_SECS)),
-    )
-    .map_err(|err| {
-        let _ = std::fs::remove_file(&output_path);
-        if err.contains("os error 2") {
-            format!("{err} (install FFmpeg and ensure ffmpeg is in PATH)")
-        } else {
-            format!("failed to run ffmpeg for thumbnail: {err}")
-        }
-    })?;
-
-    if !output.status.success() {
-        let _ = std::fs::remove_file(output_path);
-        return Err(format!(
-            "thumbnail generation failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    // A 0-byte thumbnail must never be logged as a generated artifact.
-    if std::fs::metadata(&output_path)
-        .map(|meta| meta.len())
-        .unwrap_or(0)
-        == 0
-    {
-        let _ = std::fs::remove_file(&output_path);
-        return Err(format!(
-            "ffmpeg reported success but wrote no output bytes: {}",
-            output_path.display()
-        ));
-    }
-
     let artifact = DerivedArtifact {
         source_path,
         output_path,
         kind: "thumbnail".to_string(),
         created_unix,
     };
+    encode_artifact(&ffmpeg, &args, &artifact, &input_sha, options.timeout_secs)?;
     append_artifact_log(
         case_dir,
         "artifacts/thumbnails/thumbnail-log.jsonl",
@@ -784,12 +742,7 @@ fn thumbnail_ffmpeg_args(
     seek: String,
     input_seek: bool,
 ) -> Vec<String> {
-    let mut args = vec![
-        // Output path was exclusively claimed by unique_path's O_EXCL
-        // reservation; -y overwrites our own placeholder by design.
-        "-y".to_string(),
-        "-hide_banner".to_string(),
-    ];
+    let mut args = vec!["-y".to_string(), "-hide_banner".to_string()];
     let input = ["-i".to_string(), audit::path_string(source_path)];
     let position = ["-ss".to_string(), seek];
     if input_seek {
