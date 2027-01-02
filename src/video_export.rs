@@ -205,6 +205,7 @@ pub fn export_video(
     }
 
     let indexed_sha256 = audit::indexed_source_hash(case_dir, selector, &source_path);
+    let source_stamp = crate::media_receipt::stamp(&source_path);
     let export_sha256 =
         (indexed_sha256.is_some() || options.hash_source || options.burn_in.is_some())
             .then(|| audit::digest_file(&source_path))
@@ -279,6 +280,11 @@ pub fn export_video(
     let video_end = video_end_check(&source_path, options, clock);
     let missing_seconds = video_end.unwrap_or(None);
     let pictures = check_pictures(&source_path, &part, options, clock);
+    // Like join-video, also check for changes while ffmpeg was reading.
+    if source_stamp != crate::media_receipt::stamp(&source_path) {
+        let _ = crate::join::remove_file_retry(&part);
+        return Err("source changed during export — 원본이 바뀌어 내보내기를 중단했습니다.".into());
+    }
     match crate::join::publish_part_as(&part, &output_path) {
         Ok(true) => {}
         Ok(false) => {
