@@ -742,6 +742,20 @@ fn invalid_selection_cannot_turn_into_a_whole_video_or_a_first_frame() {
             "{out:?}"
         );
     }
+    // Even a late invalid instruction must fail before the first item runs.
+    fs::write(
+        &selection,
+        r#"{"items":[{"selector":"vid_000001"},{"selector":"vid_000002","format":"bad"}]}"#,
+    )
+    .unwrap();
+    let out = run(&["export-batch", path(&case), path(&selection)]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("item 2") && error.contains("format"),
+        "{error}"
+    );
+    assert!(!case.join("artifacts/logs/batch-log.jsonl").exists());
     fs::remove_dir_all(root).unwrap();
 }
 

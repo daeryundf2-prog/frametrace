@@ -366,7 +366,10 @@ fn parse_selection(path: &Path, for_export: bool) -> Result<SelectionFile, Strin
                         value.is_string() && (parsed.action.is_some() || action != "unsupported")
                     }
                     "action" => value.is_string() && action != "unsupported",
-                    "format" => value.is_string(),
+                    "format" => {
+                        value.is_string()
+                            && (action != "export" || effective_format(&parsed).is_ok())
+                    }
                     "time_seconds" => {
                         action == "thumbnail" && parsed.time_seconds.is_some_and(|t| t >= 0.0)
                     }
