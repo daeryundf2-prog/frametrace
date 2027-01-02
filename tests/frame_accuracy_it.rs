@@ -1339,3 +1339,35 @@ fn ts_thumbnail_decodes_the_marked_picture_before_the_next_keyframe() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn repair_discloses_unknown_camera_count_when_the_movie_header_is_lost() {
+    let case = Case::new("unknown_tracks");
+    let source = case.footage(
+        "cameras.mp4",
+        &[
+            "-map",
+            "0:v",
+            "-map",
+            "0:v",
+            "-c:v",
+            "libx264",
+            "-x264-params",
+            "repeat-headers=1",
+            "-g",
+            "1",
+        ],
+    );
+    let bytes = std::fs::read(&source).unwrap();
+    let end = bytes.windows(4).rposition(|p| p == b"moov").unwrap() - 4;
+    std::fs::write(&source, &bytes[..end]).unwrap();
+    for _ in 0..2 {
+        let out = case.run(&["repair-video"], &[source.to_str().unwrap()]);
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(said.matches("여러 카메라").count(), 1, "{said}");
+    }
+    let log = std::fs::read_to_string(case.dir.join("evidence/logs/tsk-audit.jsonl")).unwrap();
+    assert_eq!(log.matches("여러 카메라").count(), 1);
+}

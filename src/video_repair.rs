@@ -28,6 +28,7 @@ const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const RESYNC_WINDOW: usize = 8 * 1024 * 1024;
 /// References tried (best first) for a moov-less MP4.
 const MAX_REFERENCES: usize = 3;
+const UNKNOWN_TRACKS: &str = "원본의 영상 트랙 정보를 읽을 수 없어 카메라를 구분하지 못했습니다. 여러 카메라의 장면이 섞여 재생 길이가 달라질 수 있습니다.";
 
 /// What one repair did — the body of its `repair-video` audit event.
 #[derive(Debug, Clone, Serialize)]
@@ -72,10 +73,12 @@ pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value,
     let data = repair_bytes(source, MAX_SOURCE_BYTES)?;
     let source_sha256 = crate::sha256::digest_bytes(&data);
     let avi = data.starts_with(b"RIFF") && data.get(8..12) == Some(b"AVI ");
-    if !avi && video_tracks(&data).nth(1).is_some() {
+    let mut tracks = (!avi).then(|| video_tracks(&data)).into_iter().flatten();
+    let has_track = tracks.next().is_some();
+    if tracks.next().is_some() {
         return Err("영상 트랙이 여러 개라 카메라별 프레임을 구분할 수 없습니다. 섞인 수리본을 만들지 않았습니다.".into());
     }
-    let matrix = (!avi).then(|| source_matrix(&data)).flatten();
+    let matrix = has_track.then(|| source_matrix(&data)).flatten();
     // Earlier repairs only saw the first media section. Preserve the original
     // copy but do not reuse it for a source with further sections.
     if let Some(mut previous) = previous_repair(case_dir, &source_sha256)
@@ -92,6 +95,17 @@ pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value,
                 mdat_ranges(&data).len() == 1
             })
     {
+        if !avi && !has_track {
+            let notes = &mut previous["notes"];
+            if !notes.is_array() {
+                *notes = serde_json::json!([]);
+            }
+            if let Some(notes) = notes.as_array_mut()
+                && !notes.iter().any(|note| note == UNKNOWN_TRACKS)
+            {
+                notes.push(UNKNOWN_TRACKS.into());
+            }
+        }
         previous["reused"] = true.into();
         return Ok(previous);
     }
@@ -135,7 +149,7 @@ pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value,
             &ranges,
             &source_sha256,
             &target,
-            true,
+            has_track,
         )?
     };
     finish(case_dir, report)
@@ -1827,6 +1841,9 @@ fn repair_mp4(
         "mdat의 NAL 단위 {}개(프레임 조각 {}개)를 따라가 재구성했습니다 — 오디오는 표(moov) 없이 경계를 알 수 없어 제외했습니다",
         walk.units, walk.slices
     )];
+    if !own_moov {
+        notes.push(UNKNOWN_TRACKS.to_string());
+    }
     if walk.leading_dropped > 0 {
         notes.push(leading_note(walk.leading_dropped));
     }
