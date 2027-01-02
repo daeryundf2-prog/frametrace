@@ -53,11 +53,7 @@ pub struct ExportOptions {
     pub output_path: Option<PathBuf>,
     pub timeout_secs: Option<u64>,
     pub burn_in: Option<BurnInSpec>,
-    /// Digest the source at export time so the clip's recorded identity
-    /// does not rest solely on a possibly-stale index entry. The live
-    /// digest is logged as `source_sha256` and a disagreement with the
-    /// indexed hash is logged as `source_hash_mismatch` rather than
-    /// silently preferring either value.
+    /// Record a live digest even when the index has none.
     pub hash_source: bool,
 }
 
@@ -208,24 +204,15 @@ pub fn export_video(
     }
 
     let indexed_sha256 = audit::indexed_source_hash(case_dir, selector, &source_path);
-    // --hash-source asks for a live digest so a stale index cannot carry
-    // the deliverable's identity; burn-in auto-digests rather than stamp
-    // "unhashed" on a court submission.
-    let export_sha256 = if options.hash_source || options.burn_in.is_some() {
-        Some(audit::digest_file(&source_path)?)
-    } else {
-        None
-    };
-    if options.burn_in.is_some()
-        && let (Some(index), Some(current)) = (&indexed_sha256, &export_sha256)
+    let export_sha256 =
+        (indexed_sha256.is_some() || options.hash_source || options.burn_in.is_some())
+            .then(|| audit::digest_file(&source_path))
+            .transpose()?;
+    if let (Some(index), Some(current)) = (&indexed_sha256, &export_sha256)
         && !index.eq_ignore_ascii_case(current)
     {
-        return Err("source SHA-256 mismatch — 원본이 바뀌어 각인을 중단했습니다".into());
+        return Err("source SHA-256 mismatch — 원본이 바뀌어 내보내기를 중단했습니다. 다시 색인하고 영상을 확인하십시오.".into());
     }
-    // A fresh digest is the honest current-state identity, so it wins the
-    // burn-in label when present; otherwise the acquisition-time indexed
-    // hash is the evidence identity.
-    let label_sha256 = export_sha256.as_deref().or(indexed_sha256.as_deref());
 
     // C4: ffmpeg writes a pid-tagged `.part`; only a complete, non-empty
     // clip ever gets the deliverable's name (a killed export leaves the
@@ -281,7 +268,7 @@ pub fn export_video(
         options,
         clock,
         &timing,
-        label_sha256,
+        export_sha256.as_deref(),
         &codecs,
     )
     .inspect_err(|_| {
@@ -1248,7 +1235,7 @@ fn write_export_log(
         codecs,
     );
     let source_hash_mismatch = match (source_index_sha256, source_export_sha256) {
-        (Some(indexed), Some(live)) => Some(indexed != live),
+        (Some(indexed), Some(live)) => Some(!indexed.eq_ignore_ascii_case(live)),
         _ => None,
     };
     let line = format!(

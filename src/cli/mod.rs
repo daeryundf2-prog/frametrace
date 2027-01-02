@@ -253,8 +253,8 @@ pub enum Commands {
         /// Exhibit label for burn-in, e.g. "갑 제3호증"
         #[arg(long)]
         exhibit: Option<String>,
-        /// Digest the source at export time and log it as source_sha256;
-        /// a disagreement with the indexed hash is flagged, not hidden
+        /// Log source_sha256 even for unindexed files. Indexed hashes
+        /// are always checked before export
         #[arg(long)]
         hash_source: bool,
     },
