@@ -361,6 +361,8 @@ fn parse_selection(path: &Path, for_export: bool) -> Result<SelectionFile, Strin
             let action = effective_action(&parsed);
             for (key, value) in item.as_object().into_iter().flatten() {
                 let valid = match key.as_str() {
+                    // As in a marks file, null is a field left out.
+                    _ if value.is_null() => true,
                     "selector" | "notes" => true,
                     "kind" => {
                         value.is_string() && (parsed.action.is_some() || action != "unsupported")
@@ -705,6 +707,21 @@ mod tests {
                 .unwrap_err()
                 .contains("examiner")
         );
+    }
+
+    #[test]
+    fn a_null_field_of_an_export_selection_is_one_left_out() {
+        let path = crate::util::unique_dir(&std::env::temp_dir().join("ft-null-item"));
+        let file = path.join("selection.json");
+        fs::write(
+            &file,
+            r#"{"items":[{"selector":"a","kind":null,"action":null,"format":null,"time_seconds":null,"range":null}]}"#,
+        )
+        .unwrap();
+        let parsed = super::parse_export_selection(&file).unwrap();
+        assert_eq!(effective_action(&parsed.items[0]), "export");
+        assert_eq!(effective_format(&parsed.items[0]).unwrap(), "mp4");
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
