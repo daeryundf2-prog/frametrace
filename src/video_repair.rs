@@ -1044,9 +1044,11 @@ fn media_timescale(data: &[u8], mdia: (usize, usize)) -> Option<u32> {
 type BoxRange = (usize, usize);
 
 fn video_tracks(data: &[u8]) -> impl Iterator<Item = (BoxRange, BoxRange)> {
-    child(data, (0, data.len()), b"moov")
+    // mdat_ranges walks the entire file, including any later movie.
+    boxes(data, 0, data.len())
         .into_iter()
-        .flat_map(move |(start, end)| boxes(data, start, end))
+        .filter(|(kind, _, _)| kind == b"moov")
+        .flat_map(move |(_, start, end)| boxes(data, start, end))
         .filter_map(move |(kind, start, end)| {
             if &kind != b"trak" {
                 return None;

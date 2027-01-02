@@ -1061,6 +1061,34 @@ fn repair_does_not_interleave_two_cameras_as_one_recording() {
         String::from_utf8_lossy(&out.stderr).contains("트랙"),
         "{out:?}"
     );
+    // A recovered file may contain another complete movie after its first mdat.
+    let single = case.make(
+        "first.mp4",
+        &[
+            "-i",
+            source.to_str().unwrap(),
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+        ],
+    );
+    let joined = case.root.join("joined.mp4");
+    std::fs::write(
+        &joined,
+        [
+            std::fs::read(single).unwrap(),
+            std::fs::read(source).unwrap(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let out = case.run(&["repair-video"], &[joined.to_str().unwrap()]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("트랙"),
+        "{out:?}"
+    );
     assert!(files_under(&case.dir.join("artifacts/Recovery/Repaired")).is_empty());
 }
 
