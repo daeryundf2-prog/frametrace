@@ -84,12 +84,12 @@ pub fn generate_proxy(
         // (often absolute) selector itself. Not reserved: an empty
         // placeholder left by a failure would be taken for the proxy.
         let record_id = artifact_record_id(case_dir, selector, &source_path);
-        unique_available_path(&case_dir.join("artifacts/proxies").join(artifact_file_name(
+        case_dir.join("artifacts/proxies").join(artifact_file_name(
             "proxy",
             &record_id,
             &source_path,
             "mp4",
-        )))
+        ))
     };
     ensure_parent(&output_path)?;
 
@@ -130,14 +130,21 @@ pub fn generate_proxy(
     {
         return Err("proxy input differs from index, rescan before generating a proxy".into());
     }
-    let args = proxy_ffmpeg_args(&source_path, &output_path, options, &codecs, &timing);
-    let artifact = DerivedArtifact {
+    let mut args = proxy_ffmpeg_args(&source_path, &output_path, options, &codecs, &timing);
+    let mut artifact = DerivedArtifact {
         source_path,
         output_path,
         kind: "proxy".to_string(),
         created_unix,
     };
-    encode_artifact(&ffmpeg, &args, &artifact, &input_sha, options.timeout_secs)?;
+    encode_artifact(
+        &ffmpeg,
+        &mut args,
+        &mut artifact,
+        &input_sha,
+        options.timeout_secs,
+        options.output_path.is_none(),
+    )?;
     append_artifact_log(
         case_dir,
         "artifacts/proxies/proxy-log.jsonl",
@@ -159,11 +166,14 @@ pub fn generate_proxy(
 
 fn encode_artifact(
     ffmpeg: &str,
-    args: &[String],
-    artifact: &DerivedArtifact,
+    args: &mut [String],
+    artifact: &mut DerivedArtifact,
     input_sha: &str,
     timeout: Option<u64>,
+    automatic: bool,
 ) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let output = &artifact.output_path;
     let kind = &artifact.kind;
     if let Some(parent) = output.parent() {
@@ -173,13 +183,23 @@ fn encode_artifact(
             }
         }
     }
-    let mut part = crate::join::pid_part_path(output, std::process::id());
-    // FFmpeg infers the image format from the suffix.
-    if let Some(ext) = output.extension() {
-        part.add_extension(ext);
-    }
-    std::fs::File::create_new(&part)
-        .map_err(|err| format!("failed to reserve temporary {kind}: {err}"))?;
+    // A full-length final name may leave no room for the pid suffix.
+    // The muxer is explicit for proxies, so only pictures need an extension.
+    let part = loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let short = output.with_file_name(format!("{kind}-{seq}"));
+        let mut part = crate::join::pid_part_path(&short, std::process::id());
+        if kind == "thumbnail"
+            && let Some(ext) = output.extension()
+        {
+            part.add_extension(ext);
+        }
+        match std::fs::File::create_new(&part) {
+            Ok(_) => break part,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to reserve temporary {kind}: {e}")),
+        }
+    };
     let encode = || {
         let mut command = Command::new(ffmpeg);
         command.args(&args[..args.len() - 1]).arg(&part);
@@ -200,17 +220,35 @@ fn encode_artifact(
         if crate::media_receipt::review_digest(&artifact.source_path)? != input_sha {
             return Err(format!("{kind} source changed during encoding"));
         }
-        if !crate::join::publish_part_as(&part, output)? {
-            return Err(format!(
-                "output already exists: {} (choose a new --output path)",
-                output.display()
-            ));
-        }
-        Ok(())
+        publish_artifact(&part, output, automatic)
     };
-    encode().inspect_err(|_| {
+    let published = encode().inspect_err(|_| {
         let _ = crate::join::remove_file_retry(&part);
-    })
+    })?;
+    args[args.len() - 1] = audit::path_string(&published);
+    artifact.output_path = published;
+    Ok(())
+}
+
+fn publish_artifact(part: &Path, output: &Path, automatic: bool) -> Result<PathBuf, String> {
+    let mut path = output.to_owned();
+    loop {
+        if crate::join::publish_part_as(part, &path)? {
+            return Ok(path);
+        }
+        // Only an automatic name may change if another writer got there first.
+        if automatic {
+            let next = unique_available_path(output);
+            if next != path {
+                path = next;
+                continue;
+            }
+        }
+        return Err(format!(
+            "output already exists: {} (choose a new --output path)",
+            path.display()
+        ));
+    }
 }
 
 pub fn generate_thumbnail(
@@ -250,24 +288,29 @@ pub fn generate_thumbnail(
     } else {
         // D5: path-free name — `thumb_<record id>_<hash8>.jpg`.
         let record_id = artifact_record_id(case_dir, selector, &source_path);
-        unique_available_path(
-            &case_dir
-                .join("artifacts/thumbnails")
-                .join(artifact_file_name("thumb", &record_id, &source_path, "jpg")),
-        )
+        case_dir
+            .join("artifacts/thumbnails")
+            .join(artifact_file_name("thumb", &record_id, &source_path, "jpg"))
     };
     ensure_parent(&output_path)?;
 
-    let args = thumbnail_ffmpeg_args(&source_path, &output_path, seek, input_seek);
+    let mut args = thumbnail_ffmpeg_args(&source_path, &output_path, seek, input_seek);
     // Fix round 12 L2: asked before running, from the resolved path.
     let ffmpeg_version = command_version(&ffmpeg, &["ffmpeg"], "-version");
-    let artifact = DerivedArtifact {
+    let mut artifact = DerivedArtifact {
         source_path,
         output_path,
         kind: "thumbnail".to_string(),
         created_unix,
     };
-    encode_artifact(&ffmpeg, &args, &artifact, &input_sha, options.timeout_secs)?;
+    encode_artifact(
+        &ffmpeg,
+        &mut args,
+        &mut artifact,
+        &input_sha,
+        options.timeout_secs,
+        options.output_path.is_none(),
+    )?;
     append_artifact_log(
         case_dir,
         "artifacts/thumbnails/thumbnail-log.jsonl",
@@ -1232,4 +1275,24 @@ fn proxy_names_cannot_assign_a_logged_copy_to_another_recording() {
     assert!(found.contains_key("vid_000001"));
     assert!(!found.contains_key("vid_000002"));
     std::fs::remove_dir_all(case).unwrap();
+}
+
+#[test]
+fn only_automatic_artifacts_retry_a_taken_name() {
+    let dir = crate::util::unique_dir(&std::env::temp_dir().join("ft-photo-race"));
+    let output = dir.join("frame.jpg");
+    let part = dir.join("pending");
+    std::fs::write(&part, "new").unwrap();
+    std::fs::write(&output, "keep").unwrap();
+    assert!(
+        publish_artifact(&part, &output, false)
+            .unwrap_err()
+            .contains("already exists")
+    );
+    let saved = publish_artifact(&part, &output, true).unwrap();
+    assert_eq!(saved, dir.join("frame_001.jpg"));
+    assert_eq!(std::fs::read(&saved).unwrap(), b"new");
+    assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+    assert!(!part.exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }
