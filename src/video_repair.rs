@@ -72,6 +72,9 @@ pub fn repair_video(case_dir: &Path, source: &Path) -> Result<serde_json::Value,
     let data = repair_bytes(source, MAX_SOURCE_BYTES)?;
     let source_sha256 = crate::sha256::digest_bytes(&data);
     let avi = data.starts_with(b"RIFF") && data.get(8..12) == Some(b"AVI ");
+    if !avi && video_tracks(&data).nth(1).is_some() {
+        return Err("영상 트랙이 여러 개라 카메라별 프레임을 구분할 수 없습니다. 섞인 수리본을 만들지 않았습니다.".into());
+    }
     // Earlier repairs only saw the first media section. Preserve the original
     // copy but do not reuse it for a source with further sections.
     if let Some(mut previous) = previous_repair(case_dir, &source_sha256)
@@ -1031,57 +1034,56 @@ fn media_timescale(data: &[u8], mdia: (usize, usize)) -> Option<u32> {
     be32(mdhd, offset)
 }
 
+type BoxRange = (usize, usize);
+
+fn video_tracks(data: &[u8]) -> impl Iterator<Item = (BoxRange, BoxRange)> {
+    child(data, (0, data.len()), b"moov")
+        .into_iter()
+        .flat_map(move |(start, end)| boxes(data, start, end))
+        .filter_map(move |(kind, start, end)| {
+            if &kind != b"trak" {
+                return None;
+            }
+            let track = (start, end);
+            let mdia = child(data, track, b"mdia")?;
+            let (at, end) = child(data, mdia, b"hdlr")?;
+            (data[at..end].get(8..12) == Some(b"vide")).then_some((track, mdia))
+        })
+}
+
 /// The first video track's configuration from the moov in `data`.
 fn video_config(data: &[u8]) -> Option<VideoConfig> {
-    let moov = boxes(data, 0, data.len())
-        .into_iter()
-        .find(|(k, _, _)| k == b"moov")
-        .map(|(_, s, e)| (s, e))?;
-    for (kind, start, end) in boxes(data, moov.0, moov.1) {
-        if &kind != b"trak" {
-            continue;
-        }
-        let Some(mdia) = child(data, (start, end), b"mdia") else {
-            continue;
-        };
-        let Some(hdlr) = child(data, mdia, b"hdlr") else {
-            continue;
-        };
-        if data.get(hdlr.0 + 8..hdlr.0 + 12) != Some(b"vide") {
-            continue;
-        }
-        let timescale = media_timescale(data, mdia);
-        let stbl = child(data, mdia, b"minf").and_then(|minf| child(data, minf, b"stbl"))?;
-        let rate = sample_rate(data, stbl, timescale);
-        let fps = rate.unwrap_or(30.0);
-        let stsd = child(data, stbl, b"stsd")?;
-        // stsd: version/flags + entry count, then the first sample entry;
-        // its child boxes follow the 8 + 78 byte visual sample entry header.
-        let (entry_kind, entry_start, entry_end) =
-            boxes(data, stsd.0 + 8, stsd.1).into_iter().next()?;
-        let hevc = matches!(&entry_kind, b"hvc1" | b"hev1");
-        if !hevc && !matches!(&entry_kind, b"avc1" | b"avc3") {
-            return None;
-        }
-        let config_kind: &[u8; 4] = if hevc { b"hvcC" } else { b"avcC" };
-        let config = boxes(data, entry_start + 78, entry_end)
-            .into_iter()
-            .find(|(k, _, _)| k == config_kind)
-            .map(|(_, s, e)| &data[s..e])?;
-        let (length_size, parameter_sets) = if hevc {
-            parse_hvcc(config)?
-        } else {
-            parse_avcc(config)?
-        };
-        return Some(VideoConfig {
-            hevc,
-            length_size,
-            parameter_sets,
-            fps,
-            fps_assumed: rate.is_none(),
-        });
+    let (_, mdia) = video_tracks(data).next()?;
+    let timescale = media_timescale(data, mdia);
+    let stbl = child(data, mdia, b"minf").and_then(|minf| child(data, minf, b"stbl"))?;
+    let rate = sample_rate(data, stbl, timescale);
+    let fps = rate.unwrap_or(30.0);
+    let stsd = child(data, stbl, b"stsd")?;
+    // stsd: version/flags + entry count, then the first sample entry;
+    // its child boxes follow the 8 + 78 byte visual sample entry header.
+    let (entry_kind, entry_start, entry_end) =
+        boxes(data, stsd.0 + 8, stsd.1).into_iter().next()?;
+    let hevc = matches!(&entry_kind, b"hvc1" | b"hev1");
+    if !hevc && !matches!(&entry_kind, b"avc1" | b"avc3") {
+        return None;
     }
-    None
+    let config_kind: &[u8; 4] = if hevc { b"hvcC" } else { b"avcC" };
+    let config = boxes(data, entry_start + 78, entry_end)
+        .into_iter()
+        .find(|(k, _, _)| k == config_kind)
+        .map(|(_, s, e)| &data[s..e])?;
+    let (length_size, parameter_sets) = if hevc {
+        parse_hvcc(config)?
+    } else {
+        parse_avcc(config)?
+    };
+    Some(VideoConfig {
+        hevc,
+        length_size,
+        parameter_sets,
+        fps,
+        fps_assumed: rate.is_none(),
+    })
 }
 
 fn parse_avcc(config: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {

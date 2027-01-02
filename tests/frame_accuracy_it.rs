@@ -1029,3 +1029,37 @@ fn a_cut_short_old_proxy_is_not_logged_as_good() {
     assert_eq!(logged, serde_json::json!([name]), "{said}");
     assert!(said.contains("make-proxy"), "{said}");
 }
+
+#[test]
+#[ignore = "requires FRAMETRACE_IT=1 and ffmpeg/ffprobe on PATH"]
+fn repair_does_not_interleave_two_cameras_as_one_recording() {
+    let case = Case::new("two_cameras");
+    let source = case.make(
+        "both.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x120:r=25:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=160x120:r=25:d=2",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+    );
+    let out = case.run(&["repair-video"], &[source.to_str().unwrap()]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("트랙"),
+        "{out:?}"
+    );
+    assert!(files_under(&case.dir.join("artifacts/Recovery/Repaired")).is_empty());
+}
